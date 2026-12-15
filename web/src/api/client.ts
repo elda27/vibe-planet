@@ -1,0 +1,643 @@
+export interface User {
+  id: string;
+  username: string;
+  email: string;
+  display_name: string;
+  role: string;
+  oidc_issuer?: string;
+  created_at: string;
+}
+
+export interface AuthConfig {
+  oidc_enabled: boolean;
+  oidc_display_name: string;
+  passkey_enabled: boolean;
+  allow_registration: boolean;
+  cf_access_enabled: boolean;
+  trust_domain: string;
+  mtls_public_url: string;
+  agent_relay_url?: string;
+  base_url: string;
+  ca_algorithm?: string;
+  ca_post_quantum?: boolean;
+  ca_fingerprint?: string;
+  server_version?: string;
+}
+
+export interface AgentRelease {
+  os: string;
+  arch: string;
+  version: string;
+  sha256: string;
+  size: number;
+  filename: string;
+  mod_time: string;
+}
+
+export interface AgentUpdateResponse {
+  agent_id: string;
+  agent_name: string;
+  updated: boolean;
+  already_up_to_date?: boolean;
+  restarting?: boolean;
+  previous_version?: string;
+  new_version?: string;
+  previous_sha256?: string;
+  new_sha256?: string;
+}
+
+export interface AgentCertificate {
+  id: string;
+  agent_id: string;
+  serial_hex: string;
+  spiffe_id: string;
+  fingerprint: string;
+  not_before: string;
+  not_after: string;
+  revoked_at?: string;
+  revoked_reason?: string;
+  created_at: string;
+}
+
+export interface Agent {
+  id: string;
+  name: string;
+  hostname: string;
+  os: string;
+  arch: string;
+  version: string;
+  binary_sha256?: string;
+  providers: string[];
+  allowed_roots: string[];
+  status: 'pending' | 'online' | 'offline' | 'revoked';
+  connection_mode: string;
+  last_seen_at?: string;
+  last_ip?: string;
+  created_at: string;
+  active_cert?: AgentCertificate;
+  update_available?: boolean;
+  binary_available?: boolean;
+  latest_version?: string;
+  latest_sha256?: string;
+}
+
+export interface ProviderModel {
+  id: string;
+  name: string;
+  description?: string;
+  is_default?: boolean;
+  supported_efforts?: string[];
+  default_effort?: string;
+}
+
+export interface AgentModelsResponse {
+  provider: string;
+  models: ProviderModel[];
+  source?: 'live' | 'cache' | 'fallback';
+  warning?: string;
+}
+
+export interface Project {
+  id: string;
+  agent_id?: string;
+  name: string;
+  description: string;
+  repo_path: string;
+  repo_url: string;
+  default_branch: string;
+  setup_script: string;
+  default_provider: string;
+  import_source?: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface DiscoveredProject {
+  name: string;
+  repo_path: string;
+  repo_url?: string;
+  default_branch?: string;
+  default_provider?: string;
+  sources: string[];
+  is_git_repo: boolean;
+  in_allowed_roots: boolean;
+  agent_id: string;
+  agent_name: string;
+  already_imported: boolean;
+  existing_project_id?: string;
+}
+
+export interface DiscoverProjectsResponse {
+  projects: DiscoveredProject[];
+  agents_queried: number;
+  errors?: string[];
+}
+
+export interface ImportProjectsResponse {
+  imported: Project[];
+  skipped: number;
+  agents_queried?: number;
+  errors?: string[];
+}
+
+export interface Workspace {
+  id: string;
+  project_id: string;
+  agent_id: string;
+  name: string;
+  branch: string;
+  base_branch: string;
+  worktree_path: string;
+  status: string;
+  last_error?: string;
+  created_at: string;
+}
+
+export interface AgentSession {
+  id: string;
+  workspace_id?: string;
+  agent_id: string;
+  task_id?: string;
+  work_dir?: string;
+  external_session_id?: string;
+  permission_mode?: string;
+  provider: string;
+  model?: string;
+  reasoning_effort?: string;
+  title: string;
+  status: string;
+  prompt: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface SessionEvent {
+  id: number;
+  session_id: string;
+  kind: string;
+  payload: Record<string, any>;
+  created_at: string;
+}
+
+export interface LocalHistorySession {
+  id: string;
+  external_session_id?: string;
+  provider: string;
+  title: string;
+  cwd?: string;
+  branch?: string;
+  model?: string;
+  reasoning_effort?: string;
+  message_count: number;
+  source_path?: string;
+  created_at: string;
+  updated_at: string;
+  agent_id: string;
+  agent_name: string;
+}
+
+export interface LocalHistoryEvent {
+  id: number;
+  kind: string;
+  payload: Record<string, any>;
+  created_at: string;
+}
+
+export interface LocalHistoryListResponse {
+  sessions: LocalHistorySession[];
+  agents_queried: number;
+  errors?: string[];
+}
+
+export interface LocalHistoryDetailResponse {
+  session?: LocalHistorySession;
+  events?: LocalHistoryEvent[];
+  version?: string;
+  not_modified?: boolean;
+}
+
+export interface LiveEvent {
+  seq: number;
+  type: string;
+  payload: any;
+}
+
+export type TaskStatus = 'backlog' | 'todo' | 'in_progress' | 'in_review' | 'done' | 'cancelled';
+export type TaskPriority = 'low' | 'medium' | 'high' | 'urgent';
+
+export interface Task {
+  id: string;
+  project_id: string;
+  title: string;
+  description: string;
+  status: TaskStatus;
+  priority: TaskPriority;
+  position: number;
+  labels: string[];
+  target_agent_id?: string;
+  target_provider: string;
+  active_workspace_id?: string;
+  active_session_id?: string;
+  github_repo?: string;
+  github_issue_number?: number;
+  github_issue_url?: string;
+  github_issue_state?: string;
+  parent_task_id?: string;
+  parent_issue_number?: number;
+  parent_issue_title?: string;
+  parent_issue_url?: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface KanbanColumnConfig {
+  id: TaskStatus;
+  label: string;
+  hidden?: boolean;
+}
+
+export interface KanbanWorkspace {
+  id: string;
+  project_id?: string;
+  name: string;
+  description: string;
+  github_repo?: string;
+  filter_cel: string;
+  group_by_parent: boolean;
+  columns: KanbanColumnConfig[];
+  position: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CELGenerateResponse {
+  cel: string;
+  explanation: string;
+  matched_labels: string[];
+}
+
+export interface GitHubSyncResponse {
+  github_repo: string;
+  imported: number;
+  updated: number;
+  total: number;
+  tasks: Task[];
+}
+
+export interface TaskAttempt {
+  id: string;
+  task_id: string;
+  workspace_id: string;
+  session_id: string;
+  agent_id: string;
+  provider: string;
+  branch: string;
+  status: string;
+  summary: string;
+  started_at: string;
+  finished_at?: string;
+}
+
+export interface ReviewComment {
+  id: string;
+  task_id?: string;
+  workspace_id: string;
+  file_path: string;
+  line_number: number;
+  body: string;
+  status: string;
+  created_at: string;
+}
+
+export interface FileEntry {
+  path: string;
+  name: string;
+  is_dir: boolean;
+  size: number;
+}
+
+export interface BrowseDirEntry {
+  name: string;
+  path: string;
+  is_dir: boolean;
+  is_git_repo?: boolean;
+  size: number;
+}
+
+export interface BrowseDirResult {
+  path: string;
+  parent_path?: string;
+  exists: boolean;
+  is_git_repo?: boolean;
+  filter_prefix?: string;
+  truncated?: boolean;
+  allowed_roots?: string[];
+  entries: BrowseDirEntry[];
+}
+
+export interface GitDiffFile {
+  path: string;
+  additions: number;
+  deletions: number;
+  patch: string;
+}
+
+export interface GitDiffResult {
+  branch: string;
+  raw_diff: string;
+  files: GitDiffFile[];
+}
+
+export interface GitStatusResult {
+  branch: string;
+  clean: boolean;
+  files: { path: string; status: string }[];
+  commits: { hash: string; message: string; author: string; date: string }[];
+}
+
+export interface GitReviewFile {
+  path: string;
+  old_path?: string;
+  status: 'added' | 'modified' | 'deleted' | 'renamed' | 'untracked' | string;
+  staged: boolean;
+  unstaged: boolean;
+  is_new: boolean;
+  is_binary?: boolean;
+  truncated?: boolean;
+  additions: number;
+  deletions: number;
+  patch: string;
+  blocked?: boolean;
+  block_category?: string;
+  block_reason?: string;
+  block_rule?: string;
+}
+
+export interface GitReviewChangesResult {
+  is_git_repo: boolean;
+  repo_root?: string;
+  branch?: string;
+  files: GitReviewFile[];
+}
+
+export interface GitBlockedFileNotice {
+  path: string;
+  category: string;
+  reason: string;
+  rule: string;
+}
+
+export interface GitApplyResult {
+  applied_paths: string[];
+  committed: boolean;
+  commit_hash?: string;
+  commit_message?: string;
+  output?: string;
+  blocked_files?: GitBlockedFileNotice[];
+}
+
+export interface GitRevertResult {
+  reverted_paths: string[];
+}
+
+export interface FilterPresetCategory {
+  id: string;
+  name: string;
+  description: string;
+  patterns: string[];
+}
+
+export interface UserReviewSettings {
+  auto_commit_on_apply: boolean;
+  auto_commit_message_template: string;
+  sensitive_filter_enabled: boolean;
+  filter_new_files_only: boolean;
+  disabled_preset_categories: string[];
+  custom_deny_patterns: string[];
+  custom_allow_patterns: string[];
+}
+
+export interface UserSettingsResponse {
+  review: UserReviewSettings;
+  presets: FilterPresetCategory[];
+}
+
+export interface PasskeyRecord {
+  id: string;
+  name: string;
+  created_at: string;
+  last_used_at?: string;
+}
+
+export interface SessionRecord {
+  id: string;
+  user_agent: string;
+  ip_addr: string;
+  auth_method: string;
+  expires_at: string;
+  last_seen_at: string;
+  created_at: string;
+}
+
+export interface PATRecord {
+  id: string;
+  name: string;
+  prefix: string;
+  scopes: string[];
+  expires_at?: string;
+  last_used_at?: string;
+  created_at: string;
+}
+
+export interface AuditLog {
+  id: number;
+  actor_type: string;
+  action: string;
+  resource_type: string;
+  resource_id: string;
+  ip_addr: string;
+  metadata: Record<string, any>;
+  created_at: string;
+}
+
+export interface OIDCSettings {
+  enabled: boolean;
+  display_name: string;
+  issuer_url: string;
+  client_id: string;
+  client_secret_set: boolean;
+  scopes: string[];
+  admin_groups: string[];
+  allowed_groups: string[];
+  groups_claim: string;
+  auto_create: boolean;
+  callback_url: string;
+  init_error?: string;
+}
+
+export interface CFAccessSettings {
+  enabled: boolean;
+  team_domain: string;
+  audience: string;
+  auto_login: boolean;
+}
+
+export interface ServerSettingsResponse {
+  can_edit: boolean;
+  db_override: boolean;
+  allow_registration: boolean;
+  session_ttl_hours: number;
+  agent_cert_ttl_days: number;
+  oidc: OIDCSettings;
+  cloudflare_access: CFAccessSettings;
+  system: {
+    base_url: string;
+    trust_domain: string;
+    mtls_public_url: string;
+    agent_relay_url?: string;
+    ca_algorithm?: string;
+    ca_post_quantum?: boolean;
+    ca_fingerprint?: string;
+  };
+}
+
+export interface OIDCDiscoveryInfo {
+  issuer: string;
+  authorization_endpoint: string;
+  token_endpoint: string;
+  userinfo_endpoint?: string;
+  jwks_uri?: string;
+  scopes_supported?: string[];
+}
+
+type UnauthorizedListener = () => void;
+const unauthorizedListeners = new Set<UnauthorizedListener>();
+
+export function onUnauthorized(listener: UnauthorizedListener): () => void {
+  unauthorizedListeners.add(listener);
+  return () => {
+    unauthorizedListeners.delete(listener);
+  };
+}
+
+export async function apiFetch<T = any>(path: string, init?: RequestInit): Promise<T> {
+  const headers = new Headers(init?.headers);
+  if (init?.body && !headers.has('Content-Type')) {
+    headers.set('Content-Type', 'application/json');
+  }
+  const res = await fetch(path, {
+    credentials: 'same-origin',
+    ...init,
+    headers,
+  });
+  const text = await res.text();
+  let data: any = null;
+  try {
+    data = text ? JSON.parse(text) : null;
+  } catch {
+    data = { error: text };
+  }
+  if (!res.ok) {
+    if (res.status === 401 && !path.startsWith('/api/v1/auth/')) {
+      for (const fn of unauthorizedListeners) {
+        try {
+          fn();
+        } catch {
+          // ignore
+        }
+      }
+    }
+    throw new Error(data?.error || `HTTP ${res.status}`);
+  }
+  return data as T;
+}
+
+// WebAuthn base64url <-> ArrayBuffer helpers
+
+function b64urlToBuf(str: string): ArrayBuffer {
+  const pad = '='.repeat((4 - (str.length % 4)) % 4);
+  const b64 = (str + pad).replace(/-/g, '+').replace(/_/g, '/');
+  const bin = atob(b64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return bytes.buffer;
+}
+
+function bufToB64url(buf: ArrayBuffer | Uint8Array): string {
+  const bytes = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
+  let bin = '';
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+export async function loginWithPasskey(username = ''): Promise<User> {
+  if (!window.PublicKeyCredential) {
+    throw new Error('Passkeys (WebAuthn) are not supported by this browser.');
+  }
+  const opts = await apiFetch<any>('/api/v1/auth/passkeys/login/begin', {
+    method: 'POST',
+    body: JSON.stringify({ username }),
+  });
+  const pk = opts.publicKey;
+  pk.challenge = b64urlToBuf(pk.challenge);
+  if (pk.allowCredentials) {
+    pk.allowCredentials = pk.allowCredentials.map((c: any) => ({ ...c, id: b64urlToBuf(c.id) }));
+  }
+  const cred = (await navigator.credentials.get({ publicKey: pk })) as PublicKeyCredential | null;
+  if (!cred) throw new Error('Passkey sign-in cancelled.');
+  const resp = cred.response as AuthenticatorAssertionResponse;
+  const payload = {
+    id: cred.id,
+    rawId: bufToB64url(cred.rawId),
+    type: cred.type,
+    response: {
+      authenticatorData: bufToB64url(resp.authenticatorData),
+      clientDataJSON: bufToB64url(resp.clientDataJSON),
+      signature: bufToB64url(resp.signature),
+      userHandle: resp.userHandle ? bufToB64url(resp.userHandle) : undefined,
+    },
+  };
+  const finished = await apiFetch<{ user: User }>('/api/v1/auth/passkeys/login/finish', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+  return finished.user;
+}
+
+export async function registerPasskey(name: string): Promise<PasskeyRecord> {
+  if (!window.PublicKeyCredential) {
+    throw new Error('Passkeys (WebAuthn) are not supported by this browser.');
+  }
+  const opts = await apiFetch<any>('/api/v1/auth/passkeys/register/begin', {
+    method: 'POST',
+    body: JSON.stringify({ name }),
+  });
+  const pk = opts.publicKey;
+  pk.challenge = b64urlToBuf(pk.challenge);
+  pk.user.id = b64urlToBuf(pk.user.id);
+  if (pk.excludeCredentials) {
+    pk.excludeCredentials = pk.excludeCredentials.map((c: any) => ({ ...c, id: b64urlToBuf(c.id) }));
+  }
+  const cred = (await navigator.credentials.create({ publicKey: pk })) as PublicKeyCredential | null;
+  if (!cred) throw new Error('Passkey registration cancelled.');
+  const resp = cred.response as AuthenticatorAttestationResponse;
+  const payload = {
+    id: cred.id,
+    rawId: bufToB64url(cred.rawId),
+    type: cred.type,
+    response: {
+      attestationObject: bufToB64url(resp.attestationObject),
+      clientDataJSON: bufToB64url(resp.clientDataJSON),
+      transports: resp.getTransports ? resp.getTransports() : undefined,
+    },
+  };
+  return apiFetch<PasskeyRecord>('/api/v1/auth/passkeys/register/finish', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function wsBaseURL(): string {
+  const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+  return `${proto}//${window.location.host}`;
+}

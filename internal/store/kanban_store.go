@@ -1,0 +1,531 @@
+package store
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+)
+
+type Task struct {
+	ID                string    `json:"id"`
+	OwnerUserID       string    `json:"owner_user_id"`
+	ProjectID         string    `json:"project_id"`
+	Title             string    `json:"title"`
+	Description       string    `json:"description"`
+	Status            string    `json:"status"`
+	Priority          string    `json:"priority"`
+	Position          int       `json:"position"`
+	Labels            []string  `json:"labels"`
+	TargetAgentID     string    `json:"target_agent_id,omitempty"`
+	TargetProvider    string    `json:"target_provider"`
+	ActiveWorkspaceID string    `json:"active_workspace_id,omitempty"`
+	ActiveSessionID   string    `json:"active_session_id,omitempty"`
+	GitHubRepo        string    `json:"github_repo,omitempty"`
+	GitHubIssueNumber int       `json:"github_issue_number,omitempty"`
+	GitHubIssueURL    string    `json:"github_issue_url,omitempty"`
+	GitHubIssueState  string    `json:"github_issue_state,omitempty"`
+	ParentTaskID      string    `json:"parent_task_id,omitempty"`
+	ParentIssueNumber int       `json:"parent_issue_number,omitempty"`
+	ParentIssueTitle  string    `json:"parent_issue_title,omitempty"`
+	ParentIssueURL    string    `json:"parent_issue_url,omitempty"`
+	CreatedAt         time.Time `json:"created_at"`
+	UpdatedAt         time.Time `json:"updated_at"`
+}
+
+type KanbanColumnConfig struct {
+	ID     string `json:"id"`
+	Label  string `json:"label"`
+	Hidden bool   `json:"hidden,omitempty"`
+}
+
+type KanbanWorkspace struct {
+	ID            string               `json:"id"`
+	OwnerUserID   string               `json:"owner_user_id"`
+	ProjectID     string               `json:"project_id,omitempty"`
+	Name          string               `json:"name"`
+	Description   string               `json:"description"`
+	GitHubRepo    string               `json:"github_repo,omitempty"`
+	FilterCEL     string               `json:"filter_cel"`
+	GroupByParent bool                 `json:"group_by_parent"`
+	Columns       []KanbanColumnConfig `json:"columns"`
+	Position      int                  `json:"position"`
+	CreatedAt     time.Time            `json:"created_at"`
+	UpdatedAt     time.Time            `json:"updated_at"`
+}
+
+type TaskAttempt struct {
+	ID          string     `json:"id"`
+	OwnerUserID string     `json:"owner_user_id"`
+	TaskID      string     `json:"task_id"`
+	WorkspaceID string     `json:"workspace_id"`
+	SessionID   string     `json:"session_id"`
+	AgentID     string     `json:"agent_id"`
+	Provider    string     `json:"provider"`
+	Branch      string     `json:"branch"`
+	Status      string     `json:"status"`
+	Summary     string     `json:"summary"`
+	StartedAt   time.Time  `json:"started_at"`
+	FinishedAt  *time.Time `json:"finished_at,omitempty"`
+}
+
+type ReviewComment struct {
+	ID          string    `json:"id"`
+	OwnerUserID string    `json:"owner_user_id"`
+	TaskID      string    `json:"task_id,omitempty"`
+	WorkspaceID string    `json:"workspace_id"`
+	FilePath    string    `json:"file_path"`
+	LineNumber  int       `json:"line_number"`
+	Body        string    `json:"body"`
+	Status      string    `json:"status"`
+	CreatedAt   time.Time `json:"created_at"`
+}
+
+var ValidTaskStatuses = map[string]bool{
+	"backlog":     true,
+	"todo":        true,
+	"in_progress": true,
+	"in_review":   true,
+	"done":        true,
+	"cancelled":   true,
+}
+
+var ValidTaskPriorities = map[string]bool{
+	"low":    true,
+	"medium": true,
+	"high":   true,
+	"urgent": true,
+}
+
+const taskSelectCols = `id, owner_user_id, project_id, title, description, status, priority, position, labels, target_agent_id, target_provider, active_workspace_id, active_session_id, github_repo, github_issue_number, github_issue_url, github_issue_state, parent_task_id, parent_issue_number, parent_issue_title, parent_issue_url, created_at, updated_at`
+
+func scanTask(row pgx.Row, t *Task) error {
+	return row.Scan(
+		&t.ID, &t.OwnerUserID, &t.ProjectID, &t.Title, &t.Description, &t.Status, &t.Priority, &t.Position,
+		&t.Labels, &t.TargetAgentID, &t.TargetProvider, &t.ActiveWorkspaceID, &t.ActiveSessionID,
+		&t.GitHubRepo, &t.GitHubIssueNumber, &t.GitHubIssueURL, &t.GitHubIssueState,
+		&t.ParentTaskID, &t.ParentIssueNumber, &t.ParentIssueTitle, &t.ParentIssueURL,
+		&t.CreatedAt, &t.UpdatedAt,
+	)
+}
+
+func (s *Store) CreateTask(ctx context.Context, userID string, t Task) (Task, error) {
+	t.ID = uuid.NewString()
+	t.OwnerUserID = userID
+	if !ValidTaskStatuses[t.Status] {
+		t.Status = "todo"
+	}
+	if !ValidTaskPriorities[t.Priority] {
+		t.Priority = "medium"
+	}
+	if t.TargetProvider == "" {
+		t.TargetProvider = "claude"
+	}
+	if t.Labels == nil {
+		t.Labels = []string{}
+	}
+	err := s.WithUserTx(ctx, userID, func(tx pgx.Tx) error {
+		if err := ensureOwnedProject(ctx, tx, t.ProjectID, userID); err != nil {
+			return err
+		}
+		if t.TargetAgentID != "" {
+			if err := ensureOwnedAgent(ctx, tx, t.TargetAgentID, userID); err != nil {
+				return err
+			}
+		}
+		if t.ParentTaskID != "" {
+			if err := ensureOwnedTask(ctx, tx, t.ParentTaskID, userID); err != nil {
+				return err
+			}
+		}
+		var maxPos int
+		_ = tx.QueryRow(ctx, `SELECT COALESCE(MAX(position), -1) FROM tasks WHERE owner_user_id = $1 AND project_id = $2 AND status = $3`, userID, t.ProjectID, t.Status).Scan(&maxPos)
+		t.Position = maxPos + 1
+		return tx.QueryRow(ctx, `
+			INSERT INTO tasks (
+				id, owner_user_id, project_id, title, description, status, priority, position, labels,
+				target_agent_id, target_provider, active_workspace_id, active_session_id,
+				github_repo, github_issue_number, github_issue_url, github_issue_state,
+				parent_task_id, parent_issue_number, parent_issue_title, parent_issue_url
+			)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21)
+			RETURNING created_at, updated_at
+		`, t.ID, userID, t.ProjectID, t.Title, t.Description, t.Status, t.Priority, t.Position, t.Labels,
+			t.TargetAgentID, t.TargetProvider, t.ActiveWorkspaceID, t.ActiveSessionID,
+			t.GitHubRepo, t.GitHubIssueNumber, t.GitHubIssueURL, t.GitHubIssueState,
+			t.ParentTaskID, t.ParentIssueNumber, t.ParentIssueTitle, t.ParentIssueURL).
+			Scan(&t.CreatedAt, &t.UpdatedAt)
+	})
+	return t, err
+}
+
+func (s *Store) ListTasks(ctx context.Context, userID, projectID, status string) ([]Task, error) {
+	out := []Task{}
+	err := s.WithUserTx(ctx, userID, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, `
+			SELECT `+taskSelectCols+`
+			FROM tasks
+			WHERE owner_user_id = $1
+			  AND ($2 = '' OR project_id = $2)
+			  AND ($3 = '' OR status = $3)
+			ORDER BY status ASC, position ASC, updated_at DESC
+		`, userID, projectID, status)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var t Task
+			if err := scanTask(rows, &t); err != nil {
+				return err
+			}
+			out = append(out, t)
+		}
+		return rows.Err()
+	})
+	return out, err
+}
+
+func (s *Store) GetTask(ctx context.Context, userID, taskID string) (Task, error) {
+	var t Task
+	err := s.WithUserTx(ctx, userID, func(tx pgx.Tx) error {
+		err := scanTask(tx.QueryRow(ctx, `
+			SELECT `+taskSelectCols+`
+			FROM tasks WHERE id = $1 AND owner_user_id = $2
+		`, taskID, userID), &t)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrNotFound
+		}
+		return err
+	})
+	return t, err
+}
+
+func (s *Store) UpdateTask(ctx context.Context, userID string, t Task) (Task, error) {
+	if t.Labels == nil {
+		t.Labels = []string{}
+	}
+	err := s.WithUserTx(ctx, userID, func(tx pgx.Tx) error {
+		if t.ParentTaskID != "" {
+			if err := ensureOwnedTask(ctx, tx, t.ParentTaskID, userID); err != nil {
+				return err
+			}
+		}
+		err := tx.QueryRow(ctx, `
+			UPDATE tasks
+			SET title = $3, description = $4, status = $5, priority = $6, position = $7,
+			    labels = $8, target_agent_id = $9, target_provider = $10,
+			    active_workspace_id = $11, active_session_id = $12,
+			    github_repo = $13, github_issue_number = $14, github_issue_url = $15, github_issue_state = $16,
+			    parent_task_id = $17, parent_issue_number = $18, parent_issue_title = $19, parent_issue_url = $20,
+			    updated_at = NOW()
+			WHERE id = $1 AND owner_user_id = $2
+			RETURNING created_at, updated_at
+		`, t.ID, userID, t.Title, t.Description, t.Status, t.Priority, t.Position,
+			t.Labels, t.TargetAgentID, t.TargetProvider, t.ActiveWorkspaceID, t.ActiveSessionID,
+			t.GitHubRepo, t.GitHubIssueNumber, t.GitHubIssueURL, t.GitHubIssueState,
+			t.ParentTaskID, t.ParentIssueNumber, t.ParentIssueTitle, t.ParentIssueURL).
+			Scan(&t.CreatedAt, &t.UpdatedAt)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrNotFound
+		}
+		return err
+	})
+	t.OwnerUserID = userID
+	return t, err
+}
+
+func (s *Store) MoveTask(ctx context.Context, userID, taskID, status string, position int) (Task, error) {
+	if !ValidTaskStatuses[status] {
+		return Task{}, errors.New("invalid task status")
+	}
+	var t Task
+	err := s.WithUserTx(ctx, userID, func(tx pgx.Tx) error {
+		err := scanTask(tx.QueryRow(ctx, `
+			UPDATE tasks
+			SET status = $3, position = $4, updated_at = NOW()
+			WHERE id = $1 AND owner_user_id = $2
+			RETURNING `+taskSelectCols+`
+		`, taskID, userID, status, position), &t)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrNotFound
+		}
+		return err
+	})
+	return t, err
+}
+
+func (s *Store) DeleteTask(ctx context.Context, userID, taskID string) error {
+	return s.WithUserTx(ctx, userID, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, `DELETE FROM tasks WHERE id = $1 AND owner_user_id = $2`, taskID, userID)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() == 0 {
+			return ErrNotFound
+		}
+		return nil
+	})
+}
+
+// Kanban Workspaces (Saved board views with CEL filter, column config, and parent-issue aggregation)
+
+func (s *Store) ListKanbanWorkspaces(ctx context.Context, userID string) ([]KanbanWorkspace, error) {
+	out := []KanbanWorkspace{}
+	err := s.WithUserTx(ctx, userID, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, `
+			SELECT id, owner_user_id, project_id, name, description, github_repo, filter_cel, group_by_parent, columns, position, created_at, updated_at
+			FROM kanban_workspaces
+			WHERE owner_user_id = $1
+			ORDER BY position ASC, created_at ASC
+		`, userID)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var kw KanbanWorkspace
+			var rawCols []byte
+			if err := rows.Scan(&kw.ID, &kw.OwnerUserID, &kw.ProjectID, &kw.Name, &kw.Description, &kw.GitHubRepo, &kw.FilterCEL, &kw.GroupByParent, &rawCols, &kw.Position, &kw.CreatedAt, &kw.UpdatedAt); err != nil {
+				return err
+			}
+			kw.Columns = decodeKanbanColumns(rawCols)
+			out = append(out, kw)
+		}
+		return rows.Err()
+	})
+	return out, err
+}
+
+func (s *Store) GetKanbanWorkspace(ctx context.Context, userID, workspaceID string) (KanbanWorkspace, error) {
+	var kw KanbanWorkspace
+	var rawCols []byte
+	err := s.WithUserTx(ctx, userID, func(tx pgx.Tx) error {
+		err := tx.QueryRow(ctx, `
+			SELECT id, owner_user_id, project_id, name, description, github_repo, filter_cel, group_by_parent, columns, position, created_at, updated_at
+			FROM kanban_workspaces
+			WHERE id = $1 AND owner_user_id = $2
+		`, workspaceID, userID).Scan(&kw.ID, &kw.OwnerUserID, &kw.ProjectID, &kw.Name, &kw.Description, &kw.GitHubRepo, &kw.FilterCEL, &kw.GroupByParent, &rawCols, &kw.Position, &kw.CreatedAt, &kw.UpdatedAt)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrNotFound
+		}
+		return err
+	})
+	if err == nil {
+		kw.Columns = decodeKanbanColumns(rawCols)
+	}
+	return kw, err
+}
+
+func (s *Store) CreateKanbanWorkspace(ctx context.Context, userID string, kw KanbanWorkspace) (KanbanWorkspace, error) {
+	kw.ID = uuid.NewString()
+	kw.OwnerUserID = userID
+	kw.Name = strings.TrimSpace(kw.Name)
+	if kw.Columns == nil {
+		kw.Columns = []KanbanColumnConfig{}
+	}
+	rawCols, err := json.Marshal(kw.Columns)
+	if err != nil {
+		return KanbanWorkspace{}, err
+	}
+	err = s.WithUserTx(ctx, userID, func(tx pgx.Tx) error {
+		if kw.ProjectID != "" {
+			if err := ensureOwnedProject(ctx, tx, kw.ProjectID, userID); err != nil {
+				return err
+			}
+		}
+		var maxPos int
+		_ = tx.QueryRow(ctx, `SELECT COALESCE(MAX(position), -1) FROM kanban_workspaces WHERE owner_user_id = $1`, userID).Scan(&maxPos)
+		kw.Position = maxPos + 1
+		return tx.QueryRow(ctx, `
+			INSERT INTO kanban_workspaces (id, owner_user_id, project_id, name, description, github_repo, filter_cel, group_by_parent, columns, position)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+			RETURNING created_at, updated_at
+		`, kw.ID, userID, kw.ProjectID, kw.Name, kw.Description, kw.GitHubRepo, kw.FilterCEL, kw.GroupByParent, rawCols, kw.Position).
+			Scan(&kw.CreatedAt, &kw.UpdatedAt)
+	})
+	return kw, err
+}
+
+func (s *Store) UpdateKanbanWorkspace(ctx context.Context, userID string, kw KanbanWorkspace) (KanbanWorkspace, error) {
+	kw.Name = strings.TrimSpace(kw.Name)
+	if kw.Columns == nil {
+		kw.Columns = []KanbanColumnConfig{}
+	}
+	rawCols, err := json.Marshal(kw.Columns)
+	if err != nil {
+		return KanbanWorkspace{}, err
+	}
+	err = s.WithUserTx(ctx, userID, func(tx pgx.Tx) error {
+		if kw.ProjectID != "" {
+			if err := ensureOwnedProject(ctx, tx, kw.ProjectID, userID); err != nil {
+				return err
+			}
+		}
+		err := tx.QueryRow(ctx, `
+			UPDATE kanban_workspaces
+			SET project_id = $3, name = $4, description = $5, github_repo = $6,
+			    filter_cel = $7, group_by_parent = $8, columns = $9, position = $10, updated_at = NOW()
+			WHERE id = $1 AND owner_user_id = $2
+			RETURNING created_at, updated_at
+		`, kw.ID, userID, kw.ProjectID, kw.Name, kw.Description, kw.GitHubRepo, kw.FilterCEL, kw.GroupByParent, rawCols, kw.Position).
+			Scan(&kw.CreatedAt, &kw.UpdatedAt)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrNotFound
+		}
+		return err
+	})
+	kw.OwnerUserID = userID
+	return kw, err
+}
+
+func (s *Store) DeleteKanbanWorkspace(ctx context.Context, userID, workspaceID string) error {
+	return s.WithUserTx(ctx, userID, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, `DELETE FROM kanban_workspaces WHERE id = $1 AND owner_user_id = $2`, workspaceID, userID)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() == 0 {
+			return ErrNotFound
+		}
+		return nil
+	})
+}
+
+func decodeKanbanColumns(raw []byte) []KanbanColumnConfig {
+	if len(raw) == 0 {
+		return []KanbanColumnConfig{}
+	}
+	var cols []KanbanColumnConfig
+	if err := json.Unmarshal(raw, &cols); err != nil || cols == nil {
+		return []KanbanColumnConfig{}
+	}
+	return cols
+}
+
+// Task Attempts
+
+func (s *Store) CreateTaskAttempt(ctx context.Context, userID string, a TaskAttempt) (TaskAttempt, error) {
+	if a.ID == "" {
+		a.ID = uuid.NewString()
+	}
+	a.OwnerUserID = userID
+	if a.Status == "" {
+		a.Status = "running"
+	}
+	err := s.WithUserTx(ctx, userID, func(tx pgx.Tx) error {
+		if err := ensureOwnedTask(ctx, tx, a.TaskID, userID); err != nil {
+			return err
+		}
+		return tx.QueryRow(ctx, `
+			INSERT INTO task_attempts (id, owner_user_id, task_id, workspace_id, session_id, agent_id, provider, branch, status, summary)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+			RETURNING started_at
+		`, a.ID, userID, a.TaskID, a.WorkspaceID, a.SessionID, a.AgentID, a.Provider, a.Branch, a.Status, a.Summary).
+			Scan(&a.StartedAt)
+	})
+	return a, err
+}
+
+func (s *Store) ListTaskAttempts(ctx context.Context, userID, taskID string) ([]TaskAttempt, error) {
+	out := []TaskAttempt{}
+	err := s.WithUserTx(ctx, userID, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, `
+			SELECT id, owner_user_id, task_id, workspace_id, session_id, agent_id, provider, branch, status, summary, started_at, finished_at
+			FROM task_attempts WHERE owner_user_id = $1 AND task_id = $2 ORDER BY started_at DESC
+		`, userID, taskID)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var a TaskAttempt
+			if err := rows.Scan(&a.ID, &a.OwnerUserID, &a.TaskID, &a.WorkspaceID, &a.SessionID, &a.AgentID, &a.Provider, &a.Branch, &a.Status, &a.Summary, &a.StartedAt, &a.FinishedAt); err != nil {
+				return err
+			}
+			out = append(out, a)
+		}
+		return rows.Err()
+	})
+	return out, err
+}
+
+func (s *Store) FinishTaskAttemptBySession(ctx context.Context, userID, sessionID, status, summary string) error {
+	return s.WithUserTx(ctx, userID, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `
+			UPDATE task_attempts
+			SET status = $3, summary = COALESCE(NULLIF($4, ''), summary), finished_at = NOW()
+			WHERE owner_user_id = $1 AND session_id = $2
+		`, userID, sessionID, status, summary)
+		return err
+	})
+}
+
+// Review Comments (Vibe Kanban diff feedback -> send to agent)
+
+func (s *Store) CreateReviewComment(ctx context.Context, userID string, c ReviewComment) (ReviewComment, error) {
+	c.ID = uuid.NewString()
+	c.OwnerUserID = userID
+	if c.Status == "" {
+		c.Status = "open"
+	}
+	err := s.WithUserTx(ctx, userID, func(tx pgx.Tx) error {
+		if err := ensureOwnedWorkspace(ctx, tx, c.WorkspaceID, userID); err != nil {
+			return err
+		}
+		if c.TaskID != "" {
+			if err := ensureOwnedTask(ctx, tx, c.TaskID, userID); err != nil {
+				return err
+			}
+		}
+		return tx.QueryRow(ctx, `
+			INSERT INTO review_comments (id, owner_user_id, task_id, workspace_id, file_path, line_number, body, status)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+			RETURNING created_at
+		`, c.ID, userID, c.TaskID, c.WorkspaceID, c.FilePath, c.LineNumber, c.Body, c.Status).
+			Scan(&c.CreatedAt)
+	})
+	return c, err
+}
+
+func (s *Store) ListReviewComments(ctx context.Context, userID, workspaceID string) ([]ReviewComment, error) {
+	out := []ReviewComment{}
+	err := s.WithUserTx(ctx, userID, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, `
+			SELECT id, owner_user_id, task_id, workspace_id, file_path, line_number, body, status, created_at
+			FROM review_comments WHERE owner_user_id = $1 AND workspace_id = $2 ORDER BY created_at ASC
+		`, userID, workspaceID)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var c ReviewComment
+			if err := rows.Scan(&c.ID, &c.OwnerUserID, &c.TaskID, &c.WorkspaceID, &c.FilePath, &c.LineNumber, &c.Body, &c.Status, &c.CreatedAt); err != nil {
+				return err
+			}
+			out = append(out, c)
+		}
+		return rows.Err()
+	})
+	return out, err
+}
+
+func (s *Store) UpdateReviewCommentStatus(ctx context.Context, userID, commentID, status string) error {
+	return s.WithUserTx(ctx, userID, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, `
+			UPDATE review_comments SET status = $3 WHERE id = $1 AND owner_user_id = $2
+		`, commentID, userID, status)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() == 0 {
+			return ErrNotFound
+		}
+		return nil
+	})
+}

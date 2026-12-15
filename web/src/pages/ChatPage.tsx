@@ -1,0 +1,2843 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Activity,
+  AlertCircle,
+  ArrowLeft,
+  CheckCircle2,
+  ChevronDown,
+  ChevronRight,
+  Clock,
+  Cpu,
+  Download,
+  FileCode2,
+  Folder,
+  FolderGit2,
+  FolderKanban,
+  FolderPlus,
+  GitBranch,
+  GitCommit,
+  Image as ImageIcon,
+  Loader2,
+  LogIn,
+  MessageSquare,
+  Paperclip,
+  Plus,
+  RefreshCw,
+  Search,
+  Send,
+  Shield,
+  ShieldAlert,
+  Sparkles,
+  Square,
+  Terminal as TerminalIcon,
+  X,
+  XCircle,
+} from 'lucide-react';
+import {
+  Agent,
+  AgentSession,
+  LiveEvent,
+  LocalHistoryDetailResponse,
+  LocalHistoryEvent,
+  LocalHistorySession,
+  Project,
+  SessionEvent,
+  Task,
+  Workspace,
+  apiFetch,
+} from '../api/client';
+import { ChatReviewPanel } from '../components/ChatReviewPanel';
+import { ChatTimeline, TimelineItem } from '../components/ChatTimeline';
+import { ImportProjectsModal } from '../components/ImportProjectsModal';
+import { LocalPathPicker } from '../components/LocalPathPicker';
+import { ModelSelect, formatEffortLabel } from '../components/ModelSelect';
+import { ProviderLoginModal } from '../components/ProviderLoginModal';
+import { WorkDirAutocomplete, WorkDirSuggestion } from '../components/WorkDirAutocomplete';
+import { WorkspaceStudio } from '../components/WorkspaceStudio';
+import {
+  HistoryViewMode,
+  ProjectConversationGroup,
+  groupConversationsByProject,
+  readInitialHistoryViewMode,
+  relativeSubPath,
+  resolveConversationProject,
+  saveHistoryViewMode,
+  shortDirPath,
+} from '../utils/chatHistory';
+import {
+  LastChatSettings,
+  getPermissionModes,
+  readLastChatSettings,
+  saveLastChatSettings,
+} from '../utils/chatSettings';
+import { isProviderAuthErrorText, providerDisplayName, supportsProviderLogin } from '../utils/providerAuth';
+import {
+  hasPendingPermissionRequest,
+  mergeLatestTurnEvents,
+  mergeSessionEvents,
+} from '../utils/sessionEvents';
+import { ScrollDirection, ScrollDirectionTracker } from '../utils/scrollDirection';
+
+export type ChatSelection =
+  | { source: 'managed'; id: string }
+  | { source: 'local'; agentId: string; id: string }
+  | null;
+
+interface DraftAttachment {
+  id: string;
+  name: string;
+  mime_type: string;
+  size: number;
+  data_b64: string;
+  preview_url?: string;
+}
+
+interface Props {
+  projects: Project[];
+  agents: Agent[];
+  workspaces: Workspace[];
+  tasks: Task[];
+  sessions: AgentSession[];
+  localSessions: LocalHistorySession[];
+  localLoading: boolean;
+  localErrors: string[];
+  selection: ChatSelection;
+  onSelect: (sel: ChatSelection) => void;
+  sidebarOpen: boolean;
+  onSidebarOpenChange: (open: boolean) => void;
+  onScrollDirection: (dir: ScrollDirection) => void;
+  onGoBack: () => void;
+  onRefreshAll: () => void;
+  onRefreshLocal: (silent?: boolean) => void;
+  onOpenTask: (task: Task) => void;
+  onNavigateAgents: () => void;
+  onOpenReviewSettings?: () => void;
+  liveEvents: LiveEvent[];
+  wsConnected: boolean;
+  syncGeneration: number;
+}
+
+interface UnifiedItem {
+  key: string;
+  selection: NonNullable<ChatSelection>;
+  managed?: AgentSession;
+  local?: LocalHistorySession;
+  title: string;
+  provider: string;
+  agentName: string;
+  status?: string;
+  subtitle: string;
+  workDir?: string;
+  projectKey: string;
+  projectName: string;
+  projectPath?: string;
+  projectId?: string;
+  isRegisteredProject: boolean;
+  isUnassignedProject: boolean;
+  branch?: string;
+  messageCount?: number;
+  updatedAt: string;
+}
+
+const DEFAULT_PROJECT_PREVIEW_LIMIT = 3;
+
+const PROVIDERS = [
+  { id: 'agy', label: 'Antigravity (agy)' },
+  { id: 'claude', label: 'Claude Code' },
+  { id: 'codex', label: 'Codex' },
+  { id: 'opencode', label: 'OpenCode' },
+  { id: 'copilot', label: 'Copilot' },
+  { id: 'shell', label: 'Shell' },
+];
+
+const PROVIDER_BADGE: Record<string, string> = {
+  agy: 'bg-sky-500/15 text-sky-300 border-sky-500/30',
+  claude: 'bg-amber-500/15 text-amber-300 border-amber-500/30',
+  codex: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30',
+  gemini: 'bg-sky-500/15 text-sky-300 border-sky-500/30',
+  opencode: 'bg-violet-500/15 text-violet-300 border-violet-500/30',
+  copilot: 'bg-cyan-500/15 text-cyan-300 border-cyan-500/30',
+  shell: 'bg-slate-800 text-slate-300 border-slate-700',
+};
+
+function PermissionModeSelect({
+  provider,
+  value,
+  onChange,
+}: {
+  provider?: string;
+  value: string;
+  onChange: (v: string) => void;
+}) {
+  const options = getPermissionModes(provider);
+  const current = options.find((o) => o.id === value) || options[0];
+  const elevated = Boolean(current?.elevated);
+
+  return (
+    <div
+      className={`col-span-2 justify-self-start inline-flex items-center gap-1 px-2 py-1 rounded-lg border text-xs transition max-w-[180px] ${
+        elevated
+          ? 'bg-amber-500/10 border-amber-500/40 text-amber-200'
+          : 'bg-slate-950 border-slate-800 text-slate-300'
+      }`}
+      title="Engine permission mode"
+    >
+      <Shield className={`w-3.5 h-3.5 shrink-0 ${elevated ? 'text-amber-400' : 'text-slate-400'}`} />
+      <select
+        aria-label="Permission mode"
+        value={current?.id || 'default'}
+        onChange={(e) => onChange(e.target.value)}
+        className="bg-transparent text-xs focus:outline-none cursor-pointer pr-0.5 truncate min-w-0"
+      >
+        {options.map((opt) => (
+          <option key={opt.id} value={opt.id} className="bg-slate-900 text-slate-100">
+            {opt.label}
+          </option>
+        ))}
+      </select>
+    </div>
+  );
+}
+
+function relativeTime(iso?: string): string {
+  if (!iso) return '';
+  const ts = new Date(iso).getTime();
+  if (Number.isNaN(ts)) return '';
+  const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+  if (diffSec < 60) return 'now';
+  const min = Math.floor(diffSec / 60);
+  if (min < 60) return `${min}m`;
+  const hr = Math.floor(min / 60);
+  if (hr < 24) return `${hr}h`;
+  const days = Math.floor(hr / 24);
+  if (days < 30) return `${days}d`;
+  return new Date(iso).toLocaleDateString();
+}
+
+function shortPath(p?: string): string {
+  if (!p) return '';
+  const cleaned = p.replace(/\/+$/, '');
+  const parts = cleaned.split('/');
+  if (parts.length <= 2) return cleaned;
+  return parts.slice(-2).join('/');
+}
+
+function formatBytes(n: number): string {
+  if (n < 1024) return `${n}B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)}KB`;
+  return `${(n / (1024 * 1024)).toFixed(1)}MB`;
+}
+
+function StatusIcon({ status }: { status: string }) {
+  switch (status) {
+    case 'running':
+      return <Activity className="w-3.5 h-3.5 text-indigo-400 shrink-0" />;
+    case 'waiting_permission':
+      return <ShieldAlert className="w-3.5 h-3.5 text-amber-400 shrink-0" />;
+    case 'completed':
+      return <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />;
+    case 'failed':
+      return <XCircle className="w-3.5 h-3.5 text-rose-400 shrink-0" />;
+    default:
+      return <Clock className="w-3.5 h-3.5 text-slate-500 shrink-0" />;
+  }
+}
+
+function StatusBadge({ status }: { status?: string }) {
+  const style = 'shrink-0 whitespace-nowrap text-[10px] px-1.5 py-0.2 rounded border';
+  switch (status) {
+    case 'waiting_permission':
+      return <span className={`${style} bg-amber-500/20 border-amber-400/40 text-amber-200`}>承認待ち</span>;
+    case 'running':
+      return <span className={`${style} bg-indigo-500/20 border-indigo-400/40 text-indigo-200`}>処理中</span>;
+    case 'failed':
+      return <span className={`${style} bg-rose-500/15 border-rose-500/35 text-rose-300`}>失敗</span>;
+    default:
+      return null;
+  }
+}
+
+function ConversationHeading({
+  title, status, onGoBack, children,
+}: {
+  title?: string;
+  status?: string;
+  onGoBack: () => void;
+  children: React.ReactNode;
+}) {
+  return (
+    <div className="flex items-center gap-2 min-w-0 flex-1">
+      <button
+        type="button"
+        onClick={onGoBack}
+        className="p-1.5 rounded-lg hover:bg-slate-900 text-slate-400 hover:text-slate-100 shrink-0"
+        title="戻る"
+      >
+        <ArrowLeft className="w-4 h-4" />
+      </button>
+      {status ? <StatusIcon status={status} /> : <MessageSquare className="w-3.5 h-3.5 text-slate-400 shrink-0" />}
+      <div className="min-w-0 flex-1" aria-busy={!title}>
+        <div className="h-5 text-sm font-semibold text-white truncate" title={title}>
+          {title || <span className="inline-block h-3 w-40 max-w-full rounded bg-slate-800" />}
+        </div>
+        <div className="flex items-center gap-1.5 min-h-5 text-[11px] text-slate-400">
+          {/* Only the metadata scrolls on narrow screens. The status always stays in view. */}
+          <div className="flex items-center gap-1.5 min-w-0 whitespace-nowrap overflow-x-auto no-scrollbar [&>*]:shrink-0">
+            {title ? children : <span className="h-2.5 w-24 rounded bg-slate-800" />}
+          </div>
+          <StatusBadge status={status} />
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function readFileAsDraft(file: File): Promise<DraftAttachment> {
+  return new Promise((resolve, reject) => {
+    if (file.size > 10 * 1024 * 1024) {
+      reject(new Error(`"${file.name}" は 10MB を超えています`));
+      return;
+    }
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error(`"${file.name}" の読み込みに失敗しました`));
+    reader.onload = () => {
+      const dataUrl = String(reader.result || '');
+      const comma = dataUrl.indexOf(',');
+      const b64 = comma >= 0 ? dataUrl.slice(comma + 1) : dataUrl;
+      const mime = file.type || 'application/octet-stream';
+      const fallbackExt = mime.startsWith('image/') ? `.${mime.split('/')[1]?.split('+')[0] || 'png'}` : '';
+      const name = file.name && file.name !== 'image.png' ? file.name : `pasted-${Date.now()}${fallbackExt}`;
+      resolve({
+        id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+        name,
+        mime_type: mime,
+        size: file.size,
+        data_b64: b64,
+        preview_url: mime.startsWith('image/') ? dataUrl : undefined,
+      });
+    };
+    reader.readAsDataURL(file);
+  });
+}
+
+export function ChatPage({
+  projects,
+  agents,
+  workspaces,
+  tasks,
+  sessions,
+  localSessions,
+  localLoading,
+  localErrors,
+  selection,
+  onSelect,
+  sidebarOpen,
+  onSidebarOpenChange,
+  onScrollDirection,
+  onGoBack,
+  onRefreshAll,
+  onRefreshLocal,
+  onOpenTask,
+  onNavigateAgents,
+  onOpenReviewSettings,
+  liveEvents,
+  wsConnected,
+  syncGeneration,
+}: Props) {
+  const [statusFilter, setStatusFilter] = useState<'all' | 'active'>('all');
+  const [historyViewMode, setHistoryViewMode] = useState<HistoryViewMode>(() => readInitialHistoryViewMode());
+  const [collapsedProjects, setCollapsedProjects] = useState<Record<string, boolean>>({});
+  const [expandedProjects, setExpandedProjects] = useState<Record<string, boolean>>({});
+  const [search, setSearch] = useState('');
+
+  const handleHistoryViewModeChange = useCallback((mode: HistoryViewMode) => {
+    setHistoryViewMode(mode);
+    saveHistoryViewMode(mode);
+  }, []);
+
+  // Managed session active view state
+  const [managedSubView, setManagedSubView] = useState<'chat' | 'diff' | 'terminal' | 'files'>('chat');
+  const [managedEvents, setManagedEvents] = useState<SessionEvent[]>([]);
+  const [managedEventsLoading, setManagedEventsLoading] = useState(false);
+  const [reviewRefreshSignal, setReviewRefreshSignal] = useState(0);
+
+  // Local session active view state (supports inline native resume continuation!)
+  const [localDetail, setLocalDetail] = useState<LocalHistorySession | null>(null);
+  const [localEvents, setLocalEvents] = useState<LocalHistoryEvent[]>([]);
+  const [localDetailLoading, setLocalDetailLoading] = useState(false);
+  const [localDetailErr, setLocalDetailErr] = useState('');
+  const [localContinueSessionId, setLocalContinueSessionId] = useState<string>('');
+  const [localLiveEvents, setLocalLiveEvents] = useState<SessionEvent[]>([]);
+
+  // Shared always-visible composer state (New Chat / Managed Follow-up / Local Continue)
+  const lastChatSettingsRef = useRef<LastChatSettings | null>(null);
+  const lastChatSettingsInitializedRef = useRef(false);
+  if (!lastChatSettingsInitializedRef.current) {
+    lastChatSettingsRef.current = readLastChatSettings();
+    lastChatSettingsInitializedRef.current = true;
+  }
+  const initialLastSettings = lastChatSettingsRef.current;
+
+  const [prompt, setPrompt] = useState('');
+  const [attachments, setAttachments] = useState<DraftAttachment[]>([]);
+  const [dragOver, setDragOver] = useState(false);
+  const [selectedProjectId, setSelectedProjectId] = useState<string>(() => initialLastSettings?.projectId || '');
+  const [selectedAgentId, setSelectedAgentId] = useState<string>(() => initialLastSettings?.agentId || '');
+  const [workDir, setWorkDir] = useState<string>(() => initialLastSettings?.workDir || '');
+  const [provider, setProvider] = useState<string>(() => initialLastSettings?.provider || 'agy');
+  const [providerTouched, setProviderTouched] = useState<boolean>(() => Boolean(initialLastSettings?.provider));
+  const [model, setModel] = useState<string>(() => initialLastSettings?.model || '');
+  const [reasoningEffort, setReasoningEffort] = useState<string>(() => initialLastSettings?.reasoningEffort || '');
+  const [permissionMode, setPermissionMode] = useState<string>(() => initialLastSettings?.permissionMode || 'default');
+  const [busy, setBusy] = useState(false);
+  const [errMsg, setErrMsg] = useState('');
+
+  const modelTouchedKeyRef = useRef<string>('');
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const newChatScrollRef = useRef<HTMLDivElement | null>(null);
+  const newChatScrollTrackerRef = useRef<ScrollDirectionTracker>(new ScrollDirectionTracker());
+  const lastEventSeqRef = useRef<number>(0);
+  const managedEventsRef = useRef<SessionEvent[]>([]);
+  const managedEventsSessionIdRef = useRef<string>('');
+  const localLiveEventsRef = useRef<SessionEvent[]>([]);
+  const localLiveEventsSessionIdRef = useRef<string>('');
+  const localContinueSessionIdRef = useRef<string>(localContinueSessionId);
+  localContinueSessionIdRef.current = localContinueSessionId;
+  const sessionsRef = useRef<AgentSession[]>(sessions);
+  sessionsRef.current = sessions;
+  const prevActiveStatusRef = useRef<string>('');
+  const localVersionRef = useRef<string>('');
+  const localEventsLenRef = useRef<number>(0);
+  const localUpdatedAtRef = useRef<string>('');
+  const localDetailInFlightRef = useRef<boolean>(false);
+  const localHandoffTimersRef = useRef<number[]>([]);
+  const localHandoffGenRef = useRef<number>(0);
+
+  useEffect(() => {
+    managedEventsRef.current = managedEvents;
+  }, [managedEvents]);
+
+  useEffect(() => {
+    localLiveEventsRef.current = localLiveEvents;
+  }, [localLiveEvents]);
+
+  const clearLocalHandoffTimers = useCallback(() => {
+    localHandoffGenRef.current += 1;
+    for (const id of localHandoffTimersRef.current) {
+      window.clearTimeout(id);
+    }
+    localHandoffTimersRef.current = [];
+  }, []);
+
+  useEffect(() => () => clearLocalHandoffTimers(), [clearLocalHandoffTimers]);
+
+  // Quick Create & Import Project modals
+  const [showNewProject, setShowNewProject] = useState(false);
+  const [showImportProjects, setShowImportProjects] = useState(false);
+  const [projName, setProjName] = useState('');
+  const [projRepoPath, setProjRepoPath] = useState('');
+  const [projRepoURL, setProjRepoURL] = useState('');
+  const [projAgentId, setProjAgentId] = useState('');
+  const [projProvider, setProjProvider] = useState('agy');
+
+  // Interactive Provider CLI Login modal (triggered on login/auth errors)
+  const [loginModal, setLoginModal] = useState<{
+    agentId: string;
+    agentName?: string;
+    provider: string;
+    workDir?: string;
+    retrySessionId?: string;
+    retryPrompt?: string;
+  } | null>(null);
+
+  const workspaceMap = useMemo(() => new Map(workspaces.map((w) => [w.id, w])), [workspaces]);
+  const projectMap = useMemo(() => new Map(projects.map((p) => [p.id, p])), [projects]);
+  const taskMap = useMemo(() => new Map(tasks.map((t) => [t.id, t])), [tasks]);
+  const agentMap = useMemo(() => new Map(agents.map((a) => [a.id, a])), [agents]);
+
+  const targetAgent = useMemo(() => {
+    if (selectedAgentId) return agentMap.get(selectedAgentId) || null;
+    return agents.find((a) => a.status === 'online') || null;
+  }, [selectedAgentId, agentMap, agents]);
+
+  const installedProviders = useMemo(() => new Set(targetAgent?.providers || []), [targetAgent]);
+
+  // Build quick working-directory suggestions (projects + recent session folders for the target agent)
+  const recentWorkDirs = useMemo<WorkDirSuggestion[]>(() => {
+    const out: WorkDirSuggestion[] = [];
+    const seen = new Set<string>();
+    const add = (rawPath: string | undefined, label: string | undefined, kind: 'project' | 'recent') => {
+      const p = (rawPath || '').trim().replace(/\/+$/, '');
+      if (!p || !p.startsWith('/') || seen.has(p)) return;
+      seen.add(p);
+      out.push({ path: p, label, kind });
+    };
+
+    for (const proj of projects) {
+      if (targetAgent && proj.agent_id && proj.agent_id !== targetAgent.id) continue;
+      add(proj.repo_path, proj.name, 'project');
+    }
+    for (const s of sessions) {
+      if (targetAgent && s.agent_id !== targetAgent.id) continue;
+      add(s.work_dir, undefined, 'recent');
+    }
+    for (const ls of localSessions) {
+      if (targetAgent && ls.agent_id !== targetAgent.id) continue;
+      add(ls.cwd, undefined, 'recent');
+    }
+    return out;
+  }, [projects, sessions, localSessions, targetAgent]);
+
+  // Auto-select the best installed provider on the target online agent unless user picked one
+  useEffect(() => {
+    if (providerTouched || !targetAgent?.providers?.length) return;
+    const preferred = ['agy', 'claude', 'codex', 'opencode', 'copilot', 'shell'];
+    const best = preferred.find((p) => targetAgent.providers.includes(p));
+    if (best) setProvider(best);
+  }, [targetAgent, providerTouched]);
+
+  // Clear stale restored agent/project IDs once live lists finish loading
+  useEffect(() => {
+    const savedAgentId = lastChatSettingsRef.current?.agentId;
+    if (!savedAgentId || selectedAgentId !== savedAgentId || agents.length === 0) return;
+    if (!agents.some((a) => a.id === savedAgentId && a.status !== 'revoked')) {
+      setSelectedAgentId('');
+    }
+  }, [agents, selectedAgentId]);
+
+  useEffect(() => {
+    const savedProjectId = lastChatSettingsRef.current?.projectId;
+    if (!savedProjectId || selectedProjectId !== savedProjectId || projects.length === 0) return;
+    if (!projects.some((p) => p.id === savedProjectId)) {
+      setSelectedProjectId('');
+    }
+  }, [projects, selectedProjectId]);
+
+  // Close drawer on Escape
+  useEffect(() => {
+    if (!sidebarOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onSidebarOpenChange(false);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [sidebarOpen, onSidebarOpenChange]);
+
+  // Unified conversation list: merge Vibe Planet sessions with native local CLI threads
+  // by (agent_id, external_session_id) so each conversation appears exactly once.
+  const allUnifiedItems = useMemo<UnifiedItem[]>(() => {
+    const isSessionActive = (s?: AgentSession) =>
+      s?.status === 'running' || s?.status === 'waiting_permission';
+
+    // Map (agent_id, external_session_id) -> best linked managed session
+    const managedByExt = new Map<string, AgentSession>();
+    for (const s of sessions) {
+      if (!s.external_session_id) continue;
+      const extKey = `${s.agent_id}:${s.external_session_id}`;
+      const existing = managedByExt.get(extKey);
+      if (!existing) {
+        managedByExt.set(extKey, s);
+      } else if (isSessionActive(s) && !isSessionActive(existing)) {
+        managedByExt.set(extKey, s);
+      } else if (
+        isSessionActive(s) === isSessionActive(existing) &&
+        (s.updated_at || s.created_at).localeCompare(existing.updated_at || existing.created_at) > 0
+      ) {
+        managedByExt.set(extKey, s);
+      }
+    }
+
+    const consumedExtKeys = new Set<string>();
+    const items: UnifiedItem[] = [];
+
+    for (const ls of localSessions) {
+      const extKey = ls.external_session_id ? `${ls.agent_id}:${ls.external_session_id}` : '';
+      const linked = extKey ? managedByExt.get(extKey) : undefined;
+      if (linked && extKey) {
+        consumedExtKeys.add(extKey);
+      }
+      const ws = linked?.workspace_id ? workspaceMap.get(linked.workspace_id) : undefined;
+      const task = linked?.task_id ? taskMap.get(linked.task_id) : undefined;
+      const proj = ws ? projectMap.get(ws.project_id) : task ? projectMap.get(task.project_id) : undefined;
+      const ag = agentMap.get(ls.agent_id);
+      const rawWorkDir = ls.cwd || linked?.work_dir || ws?.worktree_path || '';
+      const resolvedProj = resolveConversationProject({
+        projects,
+        projectMap,
+        agentId: ls.agent_id,
+        workspace: ws,
+        task,
+        workDir: rawWorkDir,
+      });
+
+      const localUpdated = ls.updated_at || ls.created_at || '';
+      const managedUpdated = linked?.updated_at || linked?.created_at || '';
+      const updatedAt = managedUpdated > localUpdated ? managedUpdated : localUpdated;
+
+      const sel: NonNullable<ChatSelection> =
+        linked && (linked.workspace_id || linked.task_id)
+          ? { source: 'managed', id: linked.id }
+          : { source: 'local', agentId: ls.agent_id, id: ls.id };
+
+      items.push({
+        key: extKey ? `unified:${extKey}` : `local:${ls.agent_id}:${ls.id}`,
+        selection: sel,
+        managed: linked,
+        local: ls,
+        title: ls.title || linked?.title || linked?.prompt || ls.id,
+        provider: ls.provider || linked?.provider || 'agy',
+        agentName: ls.agent_name || ag?.name || '',
+        status: linked?.status,
+        subtitle:
+          proj?.name ||
+          (resolvedProj.isRegistered ? resolvedProj.projectName : undefined) ||
+          ws?.name ||
+          shortPath(rawWorkDir) ||
+          ls.agent_name ||
+          ag?.name ||
+          'Agent',
+        workDir: rawWorkDir || undefined,
+        projectKey: resolvedProj.projectKey,
+        projectName: resolvedProj.projectName,
+        projectPath: resolvedProj.projectPath,
+        projectId: resolvedProj.projectId,
+        isRegisteredProject: resolvedProj.isRegistered,
+        isUnassignedProject: resolvedProj.isUnassigned,
+        branch: ws?.branch || ls.branch,
+        messageCount: ls.message_count,
+        updatedAt,
+      });
+    }
+
+    // Add remaining managed sessions that have no matching local history file yet
+    // (e.g. shell sessions, brand-new sessions before disk flush, or offline agents).
+    const emittedStandaloneExt = new Set<string>();
+    for (const s of sessions) {
+      if (s.external_session_id) {
+        const extKey = `${s.agent_id}:${s.external_session_id}`;
+        if (consumedExtKeys.has(extKey)) continue;
+        if (emittedStandaloneExt.has(extKey)) continue;
+        // Prefer the canonical best session for this extKey
+        const best = managedByExt.get(extKey) || s;
+        if (best.id !== s.id) continue;
+        emittedStandaloneExt.add(extKey);
+      }
+      const ws = s.workspace_id ? workspaceMap.get(s.workspace_id) : undefined;
+      const task = s.task_id ? taskMap.get(s.task_id) : undefined;
+      const proj = ws ? projectMap.get(ws.project_id) : task ? projectMap.get(task.project_id) : undefined;
+      const ag = agentMap.get(s.agent_id);
+      const rawWorkDir = s.work_dir || ws?.worktree_path || '';
+      const resolvedProj = resolveConversationProject({
+        projects,
+        projectMap,
+        agentId: s.agent_id,
+        workspace: ws,
+        task,
+        workDir: rawWorkDir,
+      });
+      items.push({
+        key: `managed:${s.id}`,
+        selection: { source: 'managed', id: s.id },
+        managed: s,
+        title: s.title || s.prompt || 'Untitled session',
+        provider: s.provider || 'shell',
+        agentName: ag?.name || '',
+        status: s.status || 'idle',
+        subtitle:
+          proj?.name ||
+          (resolvedProj.isRegistered ? resolvedProj.projectName : undefined) ||
+          ws?.name ||
+          shortPath(rawWorkDir) ||
+          ag?.name ||
+          'Agent',
+        workDir: rawWorkDir || undefined,
+        projectKey: resolvedProj.projectKey,
+        projectName: resolvedProj.projectName,
+        projectPath: resolvedProj.projectPath,
+        projectId: resolvedProj.projectId,
+        isRegisteredProject: resolvedProj.isRegistered,
+        isUnassignedProject: resolvedProj.isUnassigned,
+        branch: ws?.branch,
+        updatedAt: s.updated_at || s.created_at,
+      });
+    }
+
+    items.sort((a, b) => (b.updatedAt || '').localeCompare(a.updatedAt || ''));
+    return items;
+  }, [sessions, localSessions, projects, workspaceMap, projectMap, taskMap, agentMap]);
+
+  const activeConversationCount = useMemo(
+    () =>
+      allUnifiedItems.filter((it) => it.status === 'running' || it.status === 'waiting_permission').length,
+    [allUnifiedItems]
+  );
+
+  const unifiedList = useMemo<UnifiedItem[]>(() => {
+    const q = search.trim().toLowerCase();
+    return allUnifiedItems.filter((item) => {
+      if (statusFilter === 'active' && item.status !== 'running' && item.status !== 'waiting_permission') {
+        return false;
+      }
+      if (!q) return true;
+      const hay = [
+        item.title,
+        item.provider,
+        item.subtitle,
+        item.projectName,
+        item.projectPath || '',
+        item.branch || '',
+        item.agentName,
+      ]
+        .join(' ')
+        .toLowerCase();
+      return hay.includes(q);
+    });
+  }, [allUnifiedItems, statusFilter, search]);
+
+  const projectGroups = useMemo<ProjectConversationGroup<UnifiedItem>[]>(
+    () => groupConversationsByProject(unifiedList),
+    [unifiedList]
+  );
+
+  const activeManagedSession =
+    selection?.source === 'managed' ? sessions.find((s) => s.id === selection.id) || null : null;
+  const activeWorkspace = activeManagedSession?.workspace_id
+    ? workspaceMap.get(activeManagedSession.workspace_id) || null
+    : null;
+  const activeManagedAgent = activeManagedSession
+    ? agentMap.get(activeManagedSession.agent_id) || null
+    : null;
+  const activeLinkedTask = activeManagedSession?.task_id
+    ? taskMap.get(activeManagedSession.task_id) || null
+    : null;
+
+  const selectionKey =
+    selection?.source === 'managed'
+      ? `managed:${selection.id}`
+      : selection?.source === 'local'
+        ? `local:${selection.agentId}:${selection.id}`
+        : '';
+  const activeSelectionKeyRef = useRef<string>(selectionKey);
+  activeSelectionKeyRef.current = selectionKey;
+
+  // Load managed session events (supports silent incremental catch-up via after_id)
+  const loadManagedEvents = useCallback(
+    async (sid: string, opts?: { silent?: boolean; incremental?: boolean }) => {
+      const silent = Boolean(opts?.silent);
+      const expectedKey = `managed:${sid}`;
+      if (!silent) {
+        setManagedEventsLoading(true);
+      }
+      try {
+        const sameSession = managedEventsSessionIdRef.current === sid;
+        const lastId =
+          opts?.incremental && sameSession && managedEventsRef.current.length > 0
+            ? managedEventsRef.current[managedEventsRef.current.length - 1].id
+            : 0;
+        const url =
+          lastId > 0
+            ? `/api/v1/sessions/${sid}/events?after_id=${lastId}`
+            : `/api/v1/sessions/${sid}/events`;
+        const res = await apiFetch<{ events: SessionEvent[] }>(url);
+        if (activeSelectionKeyRef.current !== expectedKey) return;
+        const incoming = res.events || [];
+        if (lastId > 0) {
+          if (incoming.length > 0) {
+            setManagedEvents((prev) => {
+              const base = managedEventsSessionIdRef.current === sid ? prev : [];
+              const next = mergeSessionEvents(base, incoming);
+              managedEventsSessionIdRef.current = sid;
+              managedEventsRef.current = next;
+              return next;
+            });
+          }
+        } else {
+          // Merge with any fresher WebSocket events already received for this same session
+          // so a slower initial/non-incremental HTTP snapshot can never wipe out live events
+          // (such as a newly arrived permission_request).
+          setManagedEvents((prev) => {
+            const base = managedEventsSessionIdRef.current === sid ? prev : [];
+            const next = mergeSessionEvents(base, incoming);
+            managedEventsSessionIdRef.current = sid;
+            managedEventsRef.current = next;
+            return next;
+          });
+        }
+      } catch {
+        if (
+          !silent &&
+          activeSelectionKeyRef.current === expectedKey &&
+          managedEventsRef.current.length === 0
+        ) {
+          managedEventsSessionIdRef.current = sid;
+          managedEventsRef.current = [];
+          setManagedEvents([]);
+        }
+      } finally {
+        if (!silent) {
+          setManagedEventsLoading(false);
+        }
+      }
+    },
+    []
+  );
+
+  // Load current in-flight turn events for a continued local conversation
+  const syncLocalLiveTurnEvents = useCallback(async (sid: string, incremental = false) => {
+    if (!sid) return;
+    const expectedKey = activeSelectionKeyRef.current;
+    try {
+      const sameSession = localLiveEventsSessionIdRef.current === sid;
+      const lastId =
+        incremental && sameSession && localLiveEventsRef.current.length > 0
+          ? localLiveEventsRef.current[localLiveEventsRef.current.length - 1].id
+          : 0;
+      const url =
+        lastId > 0
+          ? `/api/v1/sessions/${sid}/events?after_id=${lastId}`
+          : `/api/v1/sessions/${sid}/events`;
+      const res = await apiFetch<{ events: SessionEvent[] }>(url);
+      if (activeSelectionKeyRef.current !== expectedKey) return;
+      if (localContinueSessionIdRef.current && localContinueSessionIdRef.current !== sid) return;
+      const evs = res.events || [];
+      if (lastId > 0) {
+        if (evs.length > 0) {
+          setLocalLiveEvents((prev) => {
+            const base = localLiveEventsSessionIdRef.current === sid ? prev : [];
+            const next = mergeSessionEvents(base, evs);
+            localLiveEventsSessionIdRef.current = sid;
+            localLiveEventsRef.current = next;
+            return next;
+          });
+        }
+        return;
+      }
+      // Merge snapshot with any fresher WS events already received for this session before
+      // slicing to the latest turn so a slower fetch can never erase a live permission_request.
+      setLocalLiveEvents((prev) => {
+        const base = localLiveEventsSessionIdRef.current === sid ? prev : [];
+        const next = mergeLatestTurnEvents(base, evs);
+        localLiveEventsSessionIdRef.current = sid;
+        localLiveEventsRef.current = next;
+        return next;
+      });
+    } catch {
+      // ignore transient errors
+    }
+  }, []);
+
+  // Load local CLI session detail from agent host (uses lightweight version check in silent mode)
+  const loadLocalDetail = useCallback(
+    async (
+      agentId: string,
+      sessionId: string,
+      opts?: { silent?: boolean; ignoreVersion?: boolean }
+    ): Promise<{ updated: boolean; eventsLen: number }> => {
+      const silent = Boolean(opts?.silent);
+      const expectedKey = `local:${agentId}:${sessionId}`;
+      if (silent && localDetailInFlightRef.current) {
+        return { updated: false, eventsLen: localEventsLenRef.current };
+      }
+      localDetailInFlightRef.current = true;
+      if (!silent) {
+        setLocalDetailLoading(true);
+        setLocalDetailErr('');
+      }
+      try {
+        const verParam =
+          silent && !opts?.ignoreVersion && localVersionRef.current
+            ? `&version=${encodeURIComponent(localVersionRef.current)}`
+            : '';
+        const res = await apiFetch<LocalHistoryDetailResponse>(
+          `/api/v1/agents/${agentId}/local-history/session?session_id=${encodeURIComponent(sessionId)}${verParam}`
+        );
+        if (activeSelectionKeyRef.current !== expectedKey) {
+          return { updated: false, eventsLen: localEventsLenRef.current };
+        }
+        if (res.not_modified) {
+          if (res.version) localVersionRef.current = res.version;
+          return { updated: false, eventsLen: localEventsLenRef.current };
+        }
+        if (res.version) {
+          localVersionRef.current = res.version;
+        }
+        const nextEvents = res.events || [];
+        const nextUpdatedAt = res.session?.updated_at || '';
+        const changed =
+          nextEvents.length !== localEventsLenRef.current ||
+          (nextUpdatedAt !== '' && nextUpdatedAt !== localUpdatedAtRef.current);
+
+        if (res.session) {
+          setLocalDetail(res.session);
+        }
+        localEventsLenRef.current = nextEvents.length;
+        if (nextUpdatedAt) {
+          localUpdatedAtRef.current = nextUpdatedAt;
+        }
+        setLocalEvents((prev) => {
+          if (
+            silent &&
+            !changed &&
+            prev.length === nextEvents.length &&
+            prev[prev.length - 1]?.id === nextEvents[nextEvents.length - 1]?.id
+          ) {
+            return prev;
+          }
+          return nextEvents;
+        });
+        if (!silent) {
+          setLocalDetailErr('');
+        }
+        return { updated: changed, eventsLen: nextEvents.length };
+      } catch (e: any) {
+        if (!silent && activeSelectionKeyRef.current === expectedKey) {
+          setLocalDetailErr(e.message || 'Failed to load local session');
+          setLocalEvents([]);
+        }
+        return { updated: false, eventsLen: localEventsLenRef.current };
+      } finally {
+        localDetailInFlightRef.current = false;
+        if (!silent) {
+          setLocalDetailLoading(false);
+        }
+      }
+    },
+    []
+  );
+
+  const scheduleLocalTurnHandoff = useCallback(
+    (agentId: string, sessionId: string, baselineUpdatedAt: string, baselineEventsLen: number) => {
+      clearLocalHandoffTimers();
+      const handoffGen = localHandoffGenRef.current;
+      const expectedKey = `local:${agentId}:${sessionId}`;
+      const attempt = async (remainingDelays: number[]) => {
+        if (
+          localHandoffGenRef.current !== handoffGen ||
+          activeSelectionKeyRef.current !== expectedKey
+        ) {
+          return;
+        }
+        const res = await loadLocalDetail(agentId, sessionId, { silent: true, ignoreVersion: true });
+        if (
+          localHandoffGenRef.current !== handoffGen ||
+          activeSelectionKeyRef.current !== expectedKey
+        ) {
+          return;
+        }
+        // Never clear live turn events if the linked session is still active or waiting on approval.
+        const linkedId = localContinueSessionIdRef.current;
+        const linkedSession = linkedId
+          ? sessionsRef.current.find((s) => s.id === linkedId)
+          : undefined;
+        if (
+          linkedSession?.status === 'running' ||
+          linkedSession?.status === 'waiting_permission' ||
+          hasPendingPermissionRequest(localLiveEventsRef.current)
+        ) {
+          return;
+        }
+        const diskCaughtUp =
+          res.updated ||
+          res.eventsLen > baselineEventsLen ||
+          (localUpdatedAtRef.current !== '' && localUpdatedAtRef.current > baselineUpdatedAt);
+        if (diskCaughtUp) {
+          localLiveEventsRef.current = [];
+          setLocalLiveEvents([]);
+          return;
+        }
+        if (remainingDelays.length > 0) {
+          const [nextDelay, ...rest] = remainingDelays;
+          const tid = window.setTimeout(() => {
+            attempt(rest);
+          }, nextDelay);
+          localHandoffTimersRef.current.push(tid);
+        }
+      };
+      attempt([900, 2000]);
+    },
+    [clearLocalHandoffTimers, loadLocalDetail]
+  );
+
+  // Reset and load conversation when the active conversation key actually changes
+  useEffect(() => {
+    clearLocalHandoffTimers();
+    setErrMsg('');
+    setLocalContinueSessionId('');
+    localContinueSessionIdRef.current = '';
+    setLocalLiveEvents([]);
+    localLiveEventsRef.current = [];
+    localLiveEventsSessionIdRef.current = '';
+    prevActiveStatusRef.current = '';
+    localVersionRef.current = '';
+    localEventsLenRef.current = 0;
+    localUpdatedAtRef.current = '';
+    modelTouchedKeyRef.current = '';
+
+    if (selection?.source === 'managed') {
+      setManagedSubView('chat');
+      managedEventsSessionIdRef.current = selection.id;
+      managedEventsRef.current = [];
+      setManagedEvents([]);
+      const cur = sessions.find((s) => s.id === selection.id);
+      setPermissionMode(cur?.permission_mode || 'default');
+      setModel(cur?.model || '');
+      setReasoningEffort(cur?.reasoning_effort || '');
+      loadManagedEvents(selection.id);
+    } else if (selection?.source === 'local') {
+      managedEventsSessionIdRef.current = '';
+      managedEventsRef.current = [];
+      const summary = localSessions.find((s) => s.agent_id === selection.agentId && s.id === selection.id) || null;
+      setLocalDetail(summary);
+      setPermissionMode('default');
+      setModel(summary?.model || '');
+      setReasoningEffort(summary?.reasoning_effort || '');
+      loadLocalDetail(selection.agentId, selection.id);
+    } else {
+      managedEventsSessionIdRef.current = '';
+      managedEventsRef.current = [];
+      setManagedEvents([]);
+      setLocalDetail(null);
+      setLocalEvents([]);
+      const saved = lastChatSettingsRef.current;
+      if (saved) {
+        const validAgentId =
+          saved.agentId &&
+          (agents.length === 0 || agents.some((a) => a.id === saved.agentId && a.status !== 'revoked'))
+            ? saved.agentId
+            : '';
+        const validProjectId =
+          saved.projectId && (projects.length === 0 || projects.some((p) => p.id === saved.projectId))
+            ? saved.projectId
+            : '';
+        setSelectedAgentId(validAgentId);
+        setSelectedProjectId(validProjectId);
+        setWorkDir(saved.workDir);
+        setProvider(saved.provider);
+        setProviderTouched(true);
+        setModel(saved.model);
+        setReasoningEffort(saved.reasoningEffort);
+        setPermissionMode(saved.permissionMode);
+      } else {
+        setPermissionMode('default');
+        setModel('');
+        setReasoningEffort('');
+      }
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectionKey, loadManagedEvents, loadLocalDetail, clearLocalHandoffTimers]);
+
+  // Sync model & reasoning effort selector when managed/local session details arrive asynchronously (unless user already changed it)
+  useEffect(() => {
+    if (!selectionKey || modelTouchedKeyRef.current === selectionKey) return;
+    if (selection?.source === 'managed' && activeManagedSession) {
+      setModel(activeManagedSession.model || '');
+      setReasoningEffort(activeManagedSession.reasoning_effort || '');
+    } else if (selection?.source === 'local') {
+      const linked = localContinueSessionId
+        ? sessions.find((s) => s.id === localContinueSessionId)
+        : undefined;
+      const detectedModel = linked?.model || localDetail?.model || '';
+      const detectedEffort = linked?.reasoning_effort || localDetail?.reasoning_effort || '';
+      if (detectedModel) {
+        setModel(detectedModel);
+      }
+      if (detectedEffort) {
+        setReasoningEffort(detectedEffort);
+      }
+    }
+  }, [
+    selection?.source,
+    selectionKey,
+    activeManagedSession?.id,
+    activeManagedSession?.model,
+    activeManagedSession?.reasoning_effort,
+    localDetail?.model,
+    localDetail?.reasoning_effort,
+    localContinueSessionId,
+    sessions,
+  ]);
+
+  // Reactively attach any linked Vibe Planet session to an open local CLI conversation
+  // (works even if sessions finish loading after opening, or if a turn starts from another tab/device)
+  useEffect(() => {
+    if (selection?.source !== 'local') return;
+    const extId =
+      localDetail?.external_session_id ||
+      localSessions.find((s) => s.agent_id === selection.agentId && s.id === selection.id)?.external_session_id;
+    if (!extId) return;
+
+    const linkedSessions = sessions.filter(
+      (s) => s.agent_id === selection.agentId && s.external_session_id === extId
+    );
+    if (linkedSessions.length === 0) return;
+
+    const runningMatch = linkedSessions.find(
+      (s) => s.status === 'running' || s.status === 'waiting_permission'
+    );
+    const bestMatch =
+      runningMatch ||
+      [...linkedSessions].sort((a, b) =>
+        (b.updated_at || b.created_at).localeCompare(a.updated_at || a.created_at)
+      )[0];
+
+    if (bestMatch && bestMatch.id !== localContinueSessionId) {
+      setLocalContinueSessionId(bestMatch.id);
+      if (bestMatch.permission_mode) {
+        setPermissionMode(bestMatch.permission_mode);
+      }
+      if (runningMatch) {
+        syncLocalLiveTurnEvents(runningMatch.id, false);
+      }
+    } else if (runningMatch && localLiveEventsRef.current.length === 0) {
+      syncLocalLiveTurnEvents(runningMatch.id, false);
+    }
+  }, [selection, sessions, localSessions, localDetail?.external_session_id, localContinueSessionId, syncLocalLiveTurnEvents]);
+
+  // Process ALL live WebSocket events since last processed sequence (never drop React-batched events!)
+  useEffect(() => {
+    if (!liveEvents.length) return;
+    let maxSeq = lastEventSeqRef.current;
+    const newManagedEvents: SessionEvent[] = [];
+    const newLocalLiveEvents: SessionEvent[] = [];
+    let managedShouldCatchUp = false;
+    let localShouldCatchUp = false;
+    let localBecameActive = false;
+    let localFinished = false;
+    let localStatusChanged = false;
+
+    for (const ev of liveEvents) {
+      if (ev.seq <= lastEventSeqRef.current) continue;
+      if (ev.seq > maxSeq) maxSeq = ev.seq;
+
+      if (selection?.source === 'managed') {
+        if (ev.type === 'session.event' && ev.payload?.session_id === selection.id) {
+          newManagedEvents.push(ev.payload as SessionEvent);
+        } else if (ev.type === 'session.status' && ev.payload?.session_id === selection.id) {
+          const st = ev.payload?.status;
+          if (st === 'completed' || st === 'failed' || st === 'cancelled' || st === 'waiting_permission') {
+            managedShouldCatchUp = true;
+          }
+        }
+      }
+
+      if (selection?.source === 'local' && localContinueSessionId) {
+        if (ev.type === 'session.event' && ev.payload?.session_id === localContinueSessionId) {
+          newLocalLiveEvents.push(ev.payload as SessionEvent);
+        } else if (ev.type === 'session.status' && ev.payload?.session_id === localContinueSessionId) {
+          localStatusChanged = true;
+          const st = ev.payload?.status;
+          if (st === 'running' || st === 'waiting_permission') {
+            localBecameActive = true;
+            if (st === 'waiting_permission') {
+              localShouldCatchUp = true;
+            }
+          } else if (st === 'completed' || st === 'failed' || st === 'cancelled') {
+            localFinished = true;
+          }
+        }
+      }
+    }
+    lastEventSeqRef.current = maxSeq;
+
+    if (newManagedEvents.length > 0 && selection?.source === 'managed') {
+      const sid = selection.id;
+      const syncBase = managedEventsSessionIdRef.current === sid ? managedEventsRef.current : [];
+      managedEventsSessionIdRef.current = sid;
+      managedEventsRef.current = mergeSessionEvents(syncBase, newManagedEvents);
+      setManagedEvents((prev) => {
+        const base = managedEventsSessionIdRef.current === sid ? prev : [];
+        const next = mergeSessionEvents(base, newManagedEvents);
+        managedEventsRef.current = next;
+        return next;
+      });
+    }
+    if (managedShouldCatchUp && selection?.source === 'managed') {
+      loadManagedEvents(selection.id, { silent: true, incremental: true });
+    }
+
+    if (newLocalLiveEvents.length > 0 && localContinueSessionId) {
+      clearLocalHandoffTimers();
+      const sid = localContinueSessionId;
+      const syncBase = localLiveEventsSessionIdRef.current === sid ? localLiveEventsRef.current : [];
+      localLiveEventsSessionIdRef.current = sid;
+      localLiveEventsRef.current = mergeSessionEvents(syncBase, newLocalLiveEvents);
+      setLocalLiveEvents((prev) => {
+        const base = localLiveEventsSessionIdRef.current === sid ? prev : [];
+        const next = mergeSessionEvents(base, newLocalLiveEvents);
+        localLiveEventsRef.current = next;
+        return next;
+      });
+    }
+    if (localBecameActive) {
+      clearLocalHandoffTimers();
+    }
+    if (localShouldCatchUp && selection?.source === 'local' && localContinueSessionId) {
+      syncLocalLiveTurnEvents(localContinueSessionId, true);
+    }
+    if (localStatusChanged && selection?.source === 'local') {
+      onRefreshLocal(true);
+      if (localFinished) {
+        if (localContinueSessionId) {
+          syncLocalLiveTurnEvents(localContinueSessionId, true);
+        }
+        scheduleLocalTurnHandoff(
+          selection.agentId,
+          selection.id,
+          localUpdatedAtRef.current,
+          localEventsLenRef.current
+        );
+      }
+    }
+  }, [
+    liveEvents,
+    selection,
+    localContinueSessionId,
+    onRefreshLocal,
+    loadManagedEvents,
+    syncLocalLiveTurnEvents,
+    scheduleLocalTurnHandoff,
+    clearLocalHandoffTimers,
+  ]);
+
+  // Track status transitions even if they arrived via HTTP polling instead of WebSocket
+  useEffect(() => {
+    const curStatus =
+      selection?.source === 'managed'
+        ? activeManagedSession?.status || ''
+        : selection?.source === 'local' && localContinueSessionId
+          ? sessions.find((s) => s.id === localContinueSessionId)?.status || ''
+          : '';
+    const prev = prevActiveStatusRef.current;
+    prevActiveStatusRef.current = curStatus;
+
+    const wasRunning = prev === 'running' || prev === 'waiting_permission';
+    const isTerminal = curStatus === 'completed' || curStatus === 'failed' || curStatus === 'cancelled';
+    if (!wasRunning || !isTerminal) return;
+
+    if (selection?.source === 'managed') {
+      loadManagedEvents(selection.id, { silent: true, incremental: true });
+      setReviewRefreshSignal((n) => n + 1);
+    } else if (selection?.source === 'local' && localLiveEventsRef.current.length > 0) {
+      setReviewRefreshSignal((n) => n + 1);
+      if (localContinueSessionId) {
+        syncLocalLiveTurnEvents(localContinueSessionId, true);
+      }
+      scheduleLocalTurnHandoff(
+        selection.agentId,
+        selection.id,
+        localUpdatedAtRef.current,
+        localEventsLenRef.current
+      );
+    }
+  }, [
+    selection,
+    activeManagedSession?.status,
+    sessions,
+    localContinueSessionId,
+    loadManagedEvents,
+    syncLocalLiveTurnEvents,
+    scheduleLocalTurnHandoff,
+  ]);
+
+  // Silently resync the open conversation on WebSocket reconnect / tab foreground / network resume
+  useEffect(() => {
+    if (!syncGeneration || !selection) return;
+    if (selection.source === 'managed') {
+      loadManagedEvents(selection.id, { silent: true, incremental: true });
+    } else if (selection.source === 'local') {
+      const linked = localContinueSessionId
+        ? sessions.find((s) => s.id === localContinueSessionId)
+        : undefined;
+      const linkedRunning =
+        linked?.status === 'running' || linked?.status === 'waiting_permission';
+      if (linkedRunning && localContinueSessionId) {
+        syncLocalLiveTurnEvents(localContinueSessionId, true);
+      } else {
+        loadLocalDetail(selection.agentId, selection.id, { silent: true });
+      }
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [syncGeneration]);
+
+  // Background silent live sync for the open conversation:
+  // - Managed sessions: lightweight incremental catch-up while active or WS reconnecting
+  // - Local CLI sessions: lightweight version-checked poll so external CLI/IDE/Shell turns appear automatically
+  useEffect(() => {
+    if (!selection) return;
+    if (selection.source === 'managed') {
+      const cur = sessions.find((s) => s.id === selection.id);
+      const running = cur?.status === 'running' || cur?.status === 'waiting_permission';
+      if (!running && wsConnected) return;
+      const timer = window.setInterval(() => {
+        if (document.visibilityState === 'hidden') return;
+        loadManagedEvents(selection.id, { silent: true, incremental: true });
+      }, 4000);
+      return () => window.clearInterval(timer);
+    }
+    if (selection.source === 'local') {
+      const timer = window.setInterval(() => {
+        if (document.visibilityState === 'hidden') return;
+        const linked = localContinueSessionId
+          ? sessions.find((s) => s.id === localContinueSessionId)
+          : undefined;
+        const linkedRunning =
+          linked?.status === 'running' || linked?.status === 'waiting_permission';
+        if (linkedRunning && localContinueSessionId) {
+          syncLocalLiveTurnEvents(localContinueSessionId, true);
+        } else {
+          loadLocalDetail(selection.agentId, selection.id, { silent: true });
+        }
+      }, 3000);
+      return () => window.clearInterval(timer);
+    }
+  }, [selection, sessions, wsConnected, localContinueSessionId, loadManagedEvents, loadLocalDetail, syncLocalLiveTurnEvents]);
+
+  // Attachment helpers (file picker, paste, drag-drop)
+  const addFiles = useCallback(async (fileList: FileList | File[]) => {
+    const incoming = Array.from(fileList);
+    if (incoming.length === 0) return;
+    setErrMsg('');
+    const next: DraftAttachment[] = [];
+    for (const f of incoming) {
+      try {
+        const draft = await readFileAsDraft(f);
+        next.push(draft);
+      } catch (e: any) {
+        setErrMsg(e.message);
+      }
+    }
+    if (next.length > 0) {
+      setAttachments((prev) => {
+        const merged = [...prev, ...next];
+        if (merged.length > 6) {
+          setErrMsg('添付ファイルは最大 6 件までです');
+          return merged.slice(0, 6);
+        }
+        return merged;
+      });
+    }
+  }, []);
+
+  const handlePaste = useCallback(
+    (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+      const files: File[] = [];
+      const items = e.clipboardData?.items;
+      if (items) {
+        for (let i = 0; i < items.length; i++) {
+          if (items[i].kind === 'file') {
+            const f = items[i].getAsFile();
+            if (f) files.push(f);
+          }
+        }
+      }
+      if (files.length === 0 && e.clipboardData?.files?.length) {
+        for (let i = 0; i < e.clipboardData.files.length; i++) {
+          files.push(e.clipboardData.files[i]);
+        }
+      }
+      if (files.length > 0) {
+        e.preventDefault();
+        addFiles(files);
+      }
+    },
+    [addFiles]
+  );
+
+  const handleDrop = useCallback(
+    (e: React.DragEvent) => {
+      e.preventDefault();
+      setDragOver(false);
+      if (e.dataTransfer?.files?.length) {
+        addFiles(e.dataTransfer.files);
+      }
+    },
+    [addFiles]
+  );
+
+  const removeAttachment = (id: string) => {
+    setAttachments((prev) => prev.filter((a) => a.id !== id));
+  };
+
+  const toAttachmentPayload = () =>
+    attachments.map((a) => ({
+      name: a.name,
+      mime_type: a.mime_type,
+      data_b64: a.data_b64,
+    }));
+
+  const activeLocalContinueSession = localContinueSessionId
+    ? sessions.find((s) => s.id === localContinueSessionId) || null
+    : null;
+
+  const localCombinedEvents = useMemo<TimelineItem[]>(() => {
+    const base: TimelineItem[] = localEvents.map((e) => ({
+      id: e.id,
+      kind: e.kind,
+      payload: e.payload,
+      created_at: e.created_at,
+    }));
+    const live: TimelineItem[] = localLiveEvents.map((e) => ({
+      id: 1_000_000 + e.id,
+      kind: e.kind,
+      payload: e.payload,
+      created_at: e.created_at,
+    }));
+    return [...base, ...live];
+  }, [localEvents, localLiveEvents]);
+
+  const persistLastChatSettings = useCallback((next: LastChatSettings) => {
+    const saved = saveLastChatSettings(next);
+    if (saved) {
+      lastChatSettingsRef.current = saved;
+    }
+  }, []);
+
+  const canSend = !busy && (Boolean(prompt.trim()) || attachments.length > 0);
+
+  const handleSubmitMessage = async (e?: React.FormEvent) => {
+    e?.preventDefault();
+    if (!canSend) return;
+    setBusy(true);
+    setErrMsg('');
+    const text = prompt.trim();
+    const attPayload = toAttachmentPayload();
+    const effectiveMode = permissionMode === 'default' ? '' : permissionMode;
+    const effectiveModel = model.trim();
+    const effectiveEffort = reasoningEffort.trim();
+
+    try {
+      if (!selection) {
+        // CASE 1: Start New Direct Agent Chat
+        const payload: Record<string, any> = {
+          provider,
+          model: provider === 'shell' ? '' : effectiveModel,
+          reasoning_effort: provider === 'shell' ? '' : effectiveEffort,
+          prompt: text,
+          attachments: attPayload,
+          permission_mode: effectiveMode,
+          require_permission: provider === 'shell' && permissionMode === 'ask',
+        };
+        if (selectedAgentId) payload.agent_id = selectedAgentId;
+        if (workDir.trim()) payload.work_dir = workDir.trim();
+        const created = await apiFetch<AgentSession>('/api/v1/sessions', {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        });
+        persistLastChatSettings({
+          agentId: selectedAgentId,
+          projectId: selectedProjectId,
+          workDir: workDir.trim(),
+          provider,
+          model: provider === 'shell' ? '' : effectiveModel,
+          reasoningEffort: provider === 'shell' ? '' : effectiveEffort,
+          permissionMode,
+        });
+        setPrompt('');
+        setAttachments([]);
+        onRefreshAll();
+        onSelect({ source: 'managed', id: created.id });
+      } else if (selection.source === 'managed' && activeManagedSession) {
+        // CASE 2: Follow-up in Managed Session
+        await apiFetch(`/api/v1/sessions/${activeManagedSession.id}/prompt`, {
+          method: 'POST',
+          body: JSON.stringify({
+            prompt: text,
+            model: activeManagedSession.provider === 'shell' ? '' : effectiveModel,
+            reasoning_effort: activeManagedSession.provider === 'shell' ? '' : effectiveEffort,
+            attachments: attPayload,
+            permission_mode: effectiveMode,
+            require_permission: activeManagedSession.provider === 'shell' && permissionMode === 'ask',
+          }),
+        });
+        const wsProject = activeWorkspace ? projectMap.get(activeWorkspace.project_id) : undefined;
+        const managedWorkDir = wsProject?.repo_path || activeManagedSession.work_dir || '';
+        const resolvedManagedProj = wsProject
+          ? { isRegistered: true, projectId: wsProject.id }
+          : resolveConversationProject({
+              projects,
+              projectMap,
+              agentId: activeManagedSession.agent_id,
+              task: activeLinkedTask || undefined,
+              workDir: managedWorkDir,
+            });
+        persistLastChatSettings({
+          agentId: activeManagedSession.agent_id,
+          projectId: resolvedManagedProj.isRegistered && resolvedManagedProj.projectId ? resolvedManagedProj.projectId : '',
+          workDir: managedWorkDir,
+          provider: activeManagedSession.provider,
+          model: activeManagedSession.provider === 'shell' ? '' : effectiveModel,
+          reasoningEffort: activeManagedSession.provider === 'shell' ? '' : effectiveEffort,
+          permissionMode,
+        });
+        modelTouchedKeyRef.current = '';
+        setPrompt('');
+        setAttachments([]);
+        onRefreshAll();
+        loadManagedEvents(activeManagedSession.id, { silent: true, incremental: true });
+      } else if (selection.source === 'local') {
+        // CASE 3: Native Resume & Continue right inside Local History Conversation
+        clearLocalHandoffTimers();
+        const localProvider = localDetail?.provider || 'agy';
+        const localModel = localProvider === 'shell' ? '' : effectiveModel;
+        const localEffort = localProvider === 'shell' ? '' : effectiveEffort;
+        const localWorkDir = localDetail?.cwd && localDetail.cwd.startsWith('/') ? localDetail.cwd : '';
+        if (localContinueSessionId) {
+          await apiFetch(`/api/v1/sessions/${localContinueSessionId}/prompt`, {
+            method: 'POST',
+            body: JSON.stringify({
+              prompt: text,
+              model: localModel,
+              reasoning_effort: localEffort,
+              attachments: attPayload,
+              permission_mode: effectiveMode,
+              require_permission: localProvider === 'shell' && permissionMode === 'ask',
+            }),
+          });
+          syncLocalLiveTurnEvents(localContinueSessionId, localLiveEventsRef.current.length > 0);
+        } else {
+          const created = await apiFetch<AgentSession>('/api/v1/sessions', {
+            method: 'POST',
+            body: JSON.stringify({
+              agent_id: selection.agentId,
+              provider: localProvider,
+              model: localModel,
+              reasoning_effort: localEffort,
+              external_session_id: localDetail?.external_session_id || '',
+              permission_mode: effectiveMode,
+              work_dir: localWorkDir,
+              title: localDetail?.title || '',
+              prompt: text,
+              attachments: attPayload,
+              require_permission: localProvider === 'shell' && permissionMode === 'ask',
+            }),
+          });
+          localContinueSessionIdRef.current = created.id;
+          setLocalContinueSessionId(created.id);
+          syncLocalLiveTurnEvents(created.id, false);
+        }
+        const resolvedLocalProj = resolveConversationProject({
+          projects,
+          projectMap,
+          agentId: selection.agentId,
+          workDir: localWorkDir,
+        });
+        persistLastChatSettings({
+          agentId: selection.agentId,
+          projectId: resolvedLocalProj.isRegistered && resolvedLocalProj.projectId ? resolvedLocalProj.projectId : '',
+          workDir: localWorkDir,
+          provider: localProvider,
+          model: localModel,
+          reasoningEffort: localEffort,
+          permissionMode,
+        });
+        modelTouchedKeyRef.current = '';
+        setPrompt('');
+        setAttachments([]);
+        onRefreshAll();
+      }
+    } catch (e: any) {
+      setErrMsg(e.message || 'メッセージの送信に失敗しました');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleStopActive = async () => {
+    const sid =
+      selection?.source === 'managed'
+        ? activeManagedSession?.id
+        : selection?.source === 'local'
+          ? localContinueSessionId
+          : '';
+    if (!sid) return;
+    await apiFetch(`/api/v1/sessions/${sid}/stop`, { method: 'POST' }).catch(() => {});
+    onRefreshAll();
+  };
+
+  const handleRespondPermission = async (
+    requestId: string,
+    approved: boolean,
+    decision?: 'allow_once' | 'allow_always' | 'deny',
+    optionId?: string,
+    answers?: Record<string, string | string[]>
+  ) => {
+    const sid =
+      selection?.source === 'managed'
+        ? activeManagedSession?.id
+        : selection?.source === 'local'
+          ? localContinueSessionId
+          : '';
+    if (!sid) return;
+    await apiFetch(`/api/v1/sessions/${sid}/permission`, {
+      method: 'POST',
+      body: JSON.stringify({
+        request_id: requestId,
+        approved,
+        decision: decision || (approved ? 'allow_once' : 'deny'),
+        option_id: optionId || '',
+        ...(answers ? { answers } : {}),
+      }),
+    }).catch((e: any) => setErrMsg(e.message));
+  };
+
+  const openProviderLogin = useCallback(
+    (targetProvider: string) => {
+      if (!supportsProviderLogin(targetProvider)) return;
+      if (selection?.source === 'managed' && activeManagedSession) {
+        const lastUserEv = [...managedEvents].reverse().find((e) => e.kind === 'user_prompt');
+        const retryPrompt =
+          typeof lastUserEv?.payload?.text === 'string' && lastUserEv.payload.text.trim()
+            ? lastUserEv.payload.text
+            : activeManagedSession.prompt;
+        setLoginModal({
+          agentId: activeManagedSession.agent_id,
+          agentName: activeManagedAgent?.name,
+          provider: targetProvider,
+          workDir: activeWorkspace?.worktree_path || activeManagedSession.work_dir || '',
+          retrySessionId: activeManagedSession.id,
+          retryPrompt,
+        });
+        return;
+      }
+      if (selection?.source === 'local') {
+        const lastLiveUserEv = [...localLiveEvents].reverse().find((e) => e.kind === 'user_prompt');
+        const retryPrompt =
+          typeof lastLiveUserEv?.payload?.text === 'string' ? lastLiveUserEv.payload.text : '';
+        setLoginModal({
+          agentId: selection.agentId,
+          agentName: localDetail?.agent_name || agentMap.get(selection.agentId)?.name,
+          provider: targetProvider,
+          workDir: localDetail?.cwd && localDetail.cwd.startsWith('/') ? localDetail.cwd : '',
+          retrySessionId: localContinueSessionId || undefined,
+          retryPrompt: retryPrompt || undefined,
+        });
+        return;
+      }
+      if (targetAgent) {
+        setLoginModal({
+          agentId: targetAgent.id,
+          agentName: targetAgent.name,
+          provider: targetProvider,
+          workDir: workDir.trim(),
+        });
+      } else {
+        setErrMsg('ログインを実行するにはオンラインのエージェントが必要です。');
+      }
+    },
+    [
+      selection,
+      activeManagedSession,
+      activeManagedAgent,
+      activeWorkspace,
+      managedEvents,
+      localLiveEvents,
+      localDetail,
+      localContinueSessionId,
+      agentMap,
+      targetAgent,
+      workDir,
+    ]
+  );
+
+  const handleRetryAfterLogin = async () => {
+    if (!loginModal?.retrySessionId || !loginModal.retryPrompt) return;
+    setBusy(true);
+    setErrMsg('');
+    try {
+      const effectiveMode = permissionMode === 'default' ? '' : permissionMode;
+      await apiFetch(`/api/v1/sessions/${loginModal.retrySessionId}/prompt`, {
+        method: 'POST',
+        body: JSON.stringify({
+          prompt: loginModal.retryPrompt,
+          model: loginModal.provider === 'shell' ? '' : model.trim(),
+          reasoning_effort: loginModal.provider === 'shell' ? '' : reasoningEffort.trim(),
+          permission_mode: effectiveMode,
+          require_permission: loginModal.provider === 'shell' && permissionMode === 'ask',
+        }),
+      });
+      onRefreshAll();
+    } catch (e: any) {
+      setErrMsg(e.message || '再実行に失敗しました');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleCreateProject = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setBusy(true);
+    setErrMsg('');
+    try {
+      const created = await apiFetch<Project>('/api/v1/projects', {
+        method: 'POST',
+        body: JSON.stringify({
+          name: projName,
+          repo_path: projRepoPath,
+          repo_url: projRepoURL,
+          agent_id: projAgentId,
+          default_provider: projProvider,
+        }),
+      });
+      setSelectedProjectId(created.id);
+      if (created.repo_path) setWorkDir(created.repo_path);
+      if (created.agent_id) setSelectedAgentId(created.agent_id);
+      setProvider(created.default_provider || 'agy');
+      setShowNewProject(false);
+      setProjName('');
+      setProjRepoPath('');
+      setProjRepoURL('');
+      onRefreshAll();
+    } catch (e: any) {
+      setErrMsg(e.message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!selection) {
+      const el = newChatScrollRef.current;
+      if (el) {
+        newChatScrollTrackerRef.current.sync({
+          scrollTop: el.scrollTop,
+          scrollHeight: el.scrollHeight,
+          clientHeight: el.clientHeight,
+        });
+      } else {
+        newChatScrollTrackerRef.current.reset();
+      }
+    }
+  }, [selection]);
+
+  const handleNewChatScroll = () => {
+    const el = newChatScrollRef.current;
+    if (!el) return;
+    const dir = newChatScrollTrackerRef.current.update({
+      scrollTop: el.scrollTop,
+      scrollHeight: el.scrollHeight,
+      clientHeight: el.clientHeight,
+    });
+    if (dir) {
+      onScrollDirection(dir);
+    }
+  };
+
+  const handleComposerKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+      e.preventDefault();
+      handleSubmitMessage();
+    }
+  };
+
+  const onlineAgents = agents.filter((a) => a.status === 'online');
+  const totalConversations = allUnifiedItems.length;
+
+  const activeProvider =
+    selection?.source === 'managed'
+      ? activeManagedSession?.provider || 'agy'
+      : selection?.source === 'local'
+        ? localDetail?.provider || 'agy'
+        : provider;
+
+  const activeModelAgentId =
+    selection?.source === 'managed'
+      ? activeManagedSession?.agent_id
+      : selection?.source === 'local'
+        ? selection.agentId
+        : targetAgent?.id;
+
+  const isActiveRunning =
+    (selection?.source === 'managed' &&
+      (activeManagedSession?.status === 'running' || activeManagedSession?.status === 'waiting_permission')) ||
+    (selection?.source === 'local' &&
+      (activeLocalContinueSession?.status === 'running' ||
+        activeLocalContinueSession?.status === 'waiting_permission'));
+
+  const composerPlaceholder = !selection
+    ? `${activeProvider} への指示を入力...（画像・ファイルのコピペ添付可）`
+    : selection.source === 'local'
+      ? `${activeProvider} のこの会話をそのまま続ける...（画像コピペ可）`
+      : `${activeProvider} に続けて指示を送る...（画像コピペ可）`;
+
+  const showAlwaysComposer = !(selection?.source === 'managed' && managedSubView !== 'chat');
+
+  const activeReviewAgentId =
+    selection?.source === 'managed'
+      ? activeManagedSession?.agent_id
+      : selection?.source === 'local'
+        ? selection.agentId
+        : undefined;
+
+  const activeReviewWorkDir =
+    selection?.source === 'managed'
+      ? activeWorkspace?.worktree_path || activeManagedSession?.work_dir || ''
+      : selection?.source === 'local'
+        ? localDetail?.cwd || ''
+        : '';
+
+  const isUnifiedItemSelected = useCallback(
+    (item: UnifiedItem) =>
+      (selection?.source === 'managed' &&
+        (item.managed?.id === selection.id ||
+          (Boolean(item.local?.external_session_id) &&
+            activeManagedSession?.agent_id === item.local?.agent_id &&
+            activeManagedSession?.external_session_id === item.local?.external_session_id))) ||
+      (selection?.source === 'local' &&
+        item.local?.agent_id === selection.agentId &&
+        item.local?.id === selection.id),
+    [selection, activeManagedSession]
+  );
+
+  const toggleProjectCollapsed = useCallback((projectKey: string) => {
+    setCollapsedProjects((prev) => ({ ...prev, [projectKey]: !prev[projectKey] }));
+  }, []);
+
+  const toggleProjectExpanded = useCallback((projectKey: string) => {
+    setExpandedProjects((prev) => ({ ...prev, [projectKey]: !prev[projectKey] }));
+  }, []);
+
+  const renderConversationItem = (
+    item: UnifiedItem,
+    opts?: { group?: ProjectConversationGroup<UnifiedItem> }
+  ) => {
+    const isSelected = isUnifiedItemSelected(item);
+    const itemRunning = item.status === 'running' || item.status === 'waiting_permission';
+    const inGroup = Boolean(opts?.group);
+    const subPath = inGroup ? relativeSubPath(item.workDir, opts?.group?.path) : '';
+    const showSubtitleText = inGroup
+      ? subPath || (opts?.group?.isUnassigned ? item.subtitle : '')
+      : item.subtitle;
+    const hasMetaRow = Boolean(showSubtitleText) || Boolean(item.messageCount && item.messageCount > 0);
+
+    return (
+      <button
+        key={item.key}
+        type="button"
+        onClick={() => {
+          onSelect(item.selection);
+          onSidebarOpenChange(false);
+        }}
+        className={`w-full text-left px-2.5 ${inGroup ? 'py-2 rounded-lg' : 'py-2.5 rounded-xl'} border transition group ${
+          isSelected
+            ? 'bg-indigo-600/20 border-indigo-500/50 text-white'
+            : 'bg-transparent border-transparent hover:bg-slate-900/80 hover:border-slate-800/80 text-slate-300'
+        }`}
+      >
+        <div className="flex items-start justify-between gap-2">
+          <div className="flex items-center gap-1.5 min-w-0">
+            {item.status && (itemRunning || item.status === 'failed') ? (
+              <StatusIcon status={item.status} />
+            ) : (
+              <MessageSquare className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+            )}
+            <span className="text-xs font-medium truncate leading-snug">{item.title}</span>
+          </div>
+          <span className="text-[10px] text-slate-500 shrink-0">{relativeTime(item.updatedAt)}</span>
+        </div>
+
+        <div className="mt-1.5 flex items-center gap-1.5 whitespace-nowrap">
+          <span
+            className={`shrink-0 text-[10px] px-1.5 py-0.2 rounded border font-mono ${
+              PROVIDER_BADGE[item.provider] || PROVIDER_BADGE.shell
+            }`}
+          >
+            {item.provider}
+          </span>
+          {item.agentName && (
+            <span title={item.agentName} className="text-[10px] px-1.5 py-0.2 rounded bg-slate-800/90 text-slate-300 border border-slate-700/70 truncate max-w-[120px]">
+              {item.agentName}
+            </span>
+          )}
+          {item.branch && (
+            <span title={item.branch} className="text-[10px] text-indigo-300/80 font-mono min-w-0 max-w-[140px] inline-flex items-center gap-0.5">
+              <GitBranch className="w-2.5 h-2.5 shrink-0" />
+              <span className="truncate">{item.branch}</span>
+            </span>
+          )}
+          {itemRunning && <StatusBadge status={item.status} />}
+        </div>
+
+        {hasMetaRow && (
+          <div className="mt-1 text-[10px] text-slate-500 truncate flex items-center justify-between gap-2">
+            <span className="truncate">{showSubtitleText}</span>
+            {item.messageCount && item.messageCount > 0 ? (
+              <span className="shrink-0">{item.messageCount} msgs</span>
+            ) : null}
+          </div>
+        )}
+      </button>
+    );
+  };
+
+  return (
+    <div className="relative flex flex-1 min-h-0 h-full w-full overflow-hidden bg-slate-950">
+      {/* BACKDROP FOR SLIDE-OVER HISTORY DRAWER */}
+      {sidebarOpen && (
+        <div
+          onClick={() => onSidebarOpenChange(false)}
+          className="fixed inset-0 z-40 bg-black/60 backdrop-blur-[2px] transition-opacity"
+          aria-hidden="true"
+        />
+      )}
+
+      {/* SLIDE-OVER SIDEBAR DRAWER: CONVERSATION HISTORY (opened from App Bar) */}
+      <aside
+        className={`fixed inset-y-0 left-0 z-50 w-[86vw] max-w-80 bg-slate-950 border-r border-slate-800 shadow-2xl flex flex-col transform transition-transform duration-200 ease-out ${
+          sidebarOpen ? 'translate-x-0' : '-translate-x-full pointer-events-none'
+        }`}
+      >
+        <div className="p-3 space-y-2.5 border-b border-slate-800/80">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs font-semibold uppercase tracking-wider text-slate-400 px-1">
+              会話履歴
+            </span>
+            <button
+              type="button"
+              onClick={() => onSidebarOpenChange(false)}
+              className="p-1.5 rounded-lg hover:bg-slate-900 text-slate-400 hover:text-slate-100"
+              title="閉じる"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                onSelect(null);
+                setErrMsg('');
+                onSidebarOpenChange(false);
+              }}
+              className="flex-1 inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium transition shadow-sm"
+            >
+              <Plus className="w-3.5 h-3.5" /> New Chat
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                onRefreshAll();
+                onRefreshLocal();
+              }}
+              className="p-2 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-800 text-slate-400 hover:text-slate-100 transition"
+              title="会話履歴とローカル履歴を更新"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${localLoading ? 'animate-spin text-indigo-400' : ''}`} />
+            </button>
+          </div>
+
+          {/* Search */}
+          <div className="relative">
+            <Search className="w-3.5 h-3.5 text-slate-500 absolute left-2.5 top-1/2 -translate-y-1/2" />
+            <input
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="会話履歴を検索..."
+              className="w-full bg-slate-900/90 border border-slate-800 rounded-lg pl-8 pr-2.5 py-1.5 text-xs text-slate-200 placeholder:text-slate-500 focus:outline-none focus:border-indigo-500/60"
+            />
+          </div>
+
+          {/* History View Mode Toggle: Chronological Latest vs Project-Grouped Latest */}
+          <div
+            role="tablist"
+            aria-label="会話履歴の表示切替"
+            className="grid grid-cols-2 gap-1 bg-slate-900/90 p-0.5 rounded-lg border border-slate-800 text-[11px]"
+          >
+            <button
+              type="button"
+              role="tab"
+              aria-selected={historyViewMode === 'chronological'}
+              onClick={() => handleHistoryViewModeChange('chronological')}
+              title="すべての会話を最新の更新順に表示"
+              className={`inline-flex items-center justify-center gap-1 py-1 px-1.5 rounded-md truncate transition ${
+                historyViewMode === 'chronological'
+                  ? 'bg-indigo-600/90 text-white font-medium shadow-sm'
+                  : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              <Clock className="w-3 h-3 shrink-0" />
+              <span className="truncate">時系列</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={historyViewMode === 'project'}
+              onClick={() => handleHistoryViewModeChange('project')}
+              title="プロジェクト単位で最新の更新順に表示"
+              className={`inline-flex items-center justify-center gap-1 py-1 px-1.5 rounded-md truncate transition ${
+                historyViewMode === 'project'
+                  ? 'bg-indigo-600/90 text-white font-medium shadow-sm'
+                  : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              <FolderGit2 className="w-3 h-3 shrink-0" />
+              <span className="truncate">プロジェクト別</span>
+            </button>
+          </div>
+
+          {/* Unified Status Filter Pills */}
+          <div className="grid grid-cols-2 gap-1 bg-slate-900/60 p-0.5 rounded-lg border border-slate-800/80 text-[11px]">
+            {(
+              [
+                ['all', `All (${totalConversations})`],
+                ['active', `実行中 (${activeConversationCount})`],
+              ] as const
+            ).map(([id, label]) => (
+              <button
+                key={id}
+                type="button"
+                onClick={() => setStatusFilter(id)}
+                className={`py-1 px-1.5 rounded-md truncate transition ${
+                  statusFilter === id
+                    ? 'bg-slate-800 text-slate-100 font-medium'
+                    : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {/* Conversation List */}
+        <div className={`flex-1 overflow-y-auto p-2 ${historyViewMode === 'project' ? 'space-y-2' : 'space-y-1'}`}>
+          {historyViewMode === 'chronological'
+            ? unifiedList.map((item) => renderConversationItem(item))
+            : projectGroups.map((group) => {
+                const isSearching = search.trim().length > 0;
+                const isCollapsed = !isSearching && Boolean(collapsedProjects[group.key]);
+                const selectedIdx = group.items.findIndex((it) => isUnifiedItemSelected(it));
+                const showAll =
+                  isSearching ||
+                  Boolean(expandedProjects[group.key]) ||
+                  selectedIdx >= DEFAULT_PROJECT_PREVIEW_LIMIT;
+                const visibleItems = showAll
+                  ? group.items
+                  : group.items.slice(0, DEFAULT_PROJECT_PREVIEW_LIMIT);
+                const hiddenCount = group.items.length - visibleItems.length;
+                const disambiguator =
+                  group.duplicateName && group.path
+                    ? shortDirPath(group.path)
+                    : group.duplicateName && group.agentNames.length === 1
+                      ? group.agentNames[0]
+                      : '';
+
+                return (
+                  <div
+                    key={group.key}
+                    className="rounded-xl border border-slate-800/75 bg-slate-900/35 overflow-hidden"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => toggleProjectCollapsed(group.key)}
+                      title={group.path || group.name}
+                      className="w-full flex items-center justify-between gap-2 px-2.5 py-2 bg-slate-900/70 hover:bg-slate-900 text-left transition"
+                    >
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        {isCollapsed ? (
+                          <ChevronRight className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                        ) : (
+                          <ChevronDown className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                        )}
+                        {group.isUnassigned ? (
+                          <Folder className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                        ) : (
+                          <FolderGit2
+                            className={`w-3.5 h-3.5 shrink-0 ${
+                              group.isRegistered ? 'text-indigo-400' : 'text-sky-400/80'
+                            }`}
+                          />
+                        )}
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            <span className="text-xs font-semibold text-slate-100 truncate">
+                              {group.name}
+                            </span>
+                            {group.activeCount > 0 && (
+                              <span
+                                className="w-1.5 h-1.5 rounded-full bg-indigo-400 animate-pulse shrink-0"
+                                title={`実行中: ${group.activeCount}件`}
+                              />
+                            )}
+                          </div>
+                          {disambiguator && (
+                            <div className="text-[10px] font-mono text-slate-500 truncate">
+                              {disambiguator}
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <span className="text-[10px] px-1.5 py-0.2 rounded-full bg-slate-800/90 text-slate-400">
+                          {group.items.length}
+                        </span>
+                        <span className="text-[10px] text-slate-500">
+                          {relativeTime(group.latestUpdatedAt)}
+                        </span>
+                      </div>
+                    </button>
+
+                    {!isCollapsed && (
+                      <div className="p-1 space-y-0.5 border-t border-slate-800/60">
+                        {visibleItems.map((item) => renderConversationItem(item, { group }))}
+
+                        {!isSearching && group.items.length > DEFAULT_PROJECT_PREVIEW_LIMIT && (
+                          <button
+                            type="button"
+                            onClick={() => toggleProjectExpanded(group.key)}
+                            className="w-full py-1.5 px-2 rounded-lg text-[11px] text-slate-400 hover:text-indigo-300 hover:bg-slate-900/70 transition text-center"
+                          >
+                            {hiddenCount > 0
+                              ? `他 ${hiddenCount} 件を表示`
+                              : `最新 ${DEFAULT_PROJECT_PREVIEW_LIMIT} 件のみ表示`}
+                          </button>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+
+          {unifiedList.length === 0 && (
+            <div className="px-3 py-10 text-center space-y-2">
+              <MessageSquare className="w-7 h-7 text-slate-700 mx-auto" />
+              <div className="text-xs text-slate-400">
+                {statusFilter === 'active'
+                  ? '実行中の会話はありません'
+                  : onlineAgents.length === 0
+                    ? 'オンラインのエージェントがありません'
+                    : localLoading
+                      ? '会話履歴を取得中...'
+                      : '会話履歴がありません'}
+              </div>
+              {statusFilter === 'all' && onlineAgents.length === 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onSidebarOpenChange(false);
+                    onNavigateAgents();
+                  }}
+                  className="text-[11px] text-indigo-400 hover:text-indigo-300 underline"
+                >
+                  Agents タブからローカルマシンを接続する
+                </button>
+              )}
+            </div>
+          )}
+
+          {localErrors.length > 0 && (
+            <div className="mt-2 p-2 rounded-lg bg-amber-500/10 border border-amber-500/30 text-[10px] text-amber-200 space-y-0.5">
+              <div className="font-semibold flex items-center gap-1">
+                <AlertCircle className="w-3 h-3" /> Local history sync note
+              </div>
+              {localErrors.map((e, idx) => (
+                <div key={idx} className="truncate opacity-85" title={e}>
+                  {e}
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+
+        {/* Sidebar Footer: Agent Status */}
+        <div className="px-3 py-2 border-t border-slate-800/80 flex items-center justify-between text-[11px] text-slate-400">
+          <button
+            type="button"
+            onClick={() => {
+              onSidebarOpenChange(false);
+              onNavigateAgents();
+            }}
+            className="inline-flex items-center gap-1.5 hover:text-slate-200 transition"
+          >
+            <span
+              className={`w-2 h-2 rounded-full ${
+                onlineAgents.length > 0 ? 'bg-emerald-400' : 'bg-slate-600'
+              }`}
+            />
+            <span>
+              {onlineAgents.length} online agent{onlineAgents.length === 1 ? '' : 's'}
+            </span>
+          </button>
+          <span className="text-[10px] text-slate-500">AGY · Claude · Codex</span>
+        </div>
+      </aside>
+
+      {/* MAIN CHAT CANVAS */}
+      <section className="flex-1 flex flex-col w-full min-w-0 min-h-0 bg-slate-950">
+        {/* CASE 1: NEW CHAT (Scrollable target/provider area + always-visible bottom composer!) */}
+        {!selection && (
+          <div
+            ref={newChatScrollRef}
+            onScroll={handleNewChatScroll}
+            className="flex-1 min-h-0 overflow-y-auto px-3 sm:px-6 py-4 sm:py-8"
+          >
+            <div className="max-w-2xl mx-auto space-y-4 sm:space-y-5">
+              <div className="text-center space-y-2 pt-2">
+                <div className="w-10 h-10 sm:w-11 sm:h-11 rounded-2xl bg-indigo-600/20 border border-indigo-500/40 flex items-center justify-center text-indigo-400 mx-auto">
+                  <Sparkles className="w-5 h-5" />
+                </div>
+                <h1 className="text-lg sm:text-xl font-semibold text-white tracking-tight">
+                  Vibe Planet Agent Chat
+                </h1>
+                <p className="text-xs text-slate-400 max-w-md mx-auto leading-relaxed">
+                  接続中のリモートエージェント（AGY / Claude Code / Codex / Shell 等）へそのままプロンプトを送信できます。上部の「履歴」からローカル CLI の会話も継続できます。
+                </p>
+              </div>
+
+              {onlineAgents.length === 0 && (
+                <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/30 text-amber-200 text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+                  <div className="flex items-start sm:items-center gap-2">
+                    <Cpu className="w-4 h-4 shrink-0 text-amber-400 mt-0.5 sm:mt-0" />
+                    <span>現在オンラインのエージェントがありません。Agents タブから接続してください。</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={onNavigateAgents}
+                    className="px-2.5 py-1.5 rounded-md bg-amber-500/20 hover:bg-amber-500/30 text-amber-100 font-medium shrink-0 self-end sm:self-auto"
+                  >
+                    Connect Agent
+                  </button>
+                </div>
+              )}
+
+              {/* Target & Provider Selector Card */}
+              <div className="rounded-2xl bg-slate-900/70 border border-slate-800/90 p-3.5 space-y-3">
+                <div className="grid grid-cols-1 sm:flex sm:flex-wrap sm:items-center gap-2 text-xs">
+                  <select
+                    aria-label="Agent"
+                    value={selectedAgentId}
+                    onChange={(e) => setSelectedAgentId(e.target.value)}
+                    className="w-full sm:w-auto bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-slate-200"
+                  >
+                    <option value="">
+                      Agent: Auto{onlineAgents[0] ? ` (${onlineAgents[0].name})` : ''}
+                    </option>
+                    {agents
+                      .filter((a) => a.status !== 'revoked')
+                      .map((a) => (
+                        <option key={a.id} value={a.id}>
+                          {a.name} ({a.status})
+                        </option>
+                      ))}
+                  </select>
+
+                  {projects.length > 0 && (
+                    <select
+                      aria-label="Project"
+                      value={selectedProjectId}
+                      onChange={(e) => {
+                        const pid = e.target.value;
+                        setSelectedProjectId(pid);
+                        const proj = projects.find((p) => p.id === pid);
+                        if (proj) {
+                          if (proj.repo_path) setWorkDir(proj.repo_path);
+                          if (proj.agent_id) setSelectedAgentId(proj.agent_id);
+                          if (proj.default_provider) {
+                            setProvider(proj.default_provider);
+                            setProviderTouched(true);
+                            setModel('');
+                            setReasoningEffort('');
+                          }
+                        }
+                      }}
+                      className="w-full sm:w-auto bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-slate-200"
+                    >
+                      <option value="">Project: (none)</option>
+                      {projects.map((p) => (
+                        <option key={p.id} value={p.id}>
+                          Project: {p.name}
+                        </option>
+                      ))}
+                    </select>
+                  )}
+
+                  <WorkDirAutocomplete
+                    value={workDir}
+                    onChange={setWorkDir}
+                    agent={targetAgent}
+                    recentDirs={recentWorkDirs}
+                    placeholder={
+                      targetAgent?.allowed_roots?.[0]
+                        ? `Dir: ${targetAgent.allowed_roots[0]} (optional)`
+                        : 'Working directory (optional)'
+                    }
+                    className="w-full sm:flex-1 sm:min-w-[200px]"
+                  />
+
+                  <button
+                    type="button"
+                    onClick={() => setShowNewProject(true)}
+                    className="w-full sm:w-auto inline-flex items-center justify-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-950 hover:bg-slate-800 border border-slate-700 text-slate-300 hover:text-white transition shrink-0"
+                    title="プロジェクトを追加"
+                  >
+                    <FolderPlus className="w-3.5 h-3.5 text-indigo-400" />
+                    <span>Project</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setShowImportProjects(true)}
+                    className="w-full sm:w-auto inline-flex items-center justify-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-950 hover:bg-slate-800 border border-slate-700 text-slate-300 hover:text-white transition shrink-0"
+                    title="Antigravity / Codex / Claude Code のプロジェクトをインポート"
+                  >
+                    <Download className="w-3.5 h-3.5 text-emerald-400" />
+                    <span>Import</span>
+                  </button>
+                </div>
+
+                {/* Provider Pills */}
+                <div role="group" aria-label="Provider" className="flex flex-wrap items-center gap-1.5">
+                  {PROVIDERS.map((p) => {
+                    const detected = installedProviders.has(p.id);
+                    return (
+                      <button
+                        key={p.id}
+                        type="button"
+                        aria-pressed={provider === p.id}
+                        onClick={() => {
+                          setProvider(p.id);
+                          setProviderTouched(true);
+                          setModel('');
+                          setReasoningEffort('');
+                          setPermissionMode('default');
+                        }}
+                        title={detected ? `${p.label} is installed on ${targetAgent?.name}` : p.label}
+                        className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-medium border transition ${
+                          provider === p.id
+                            ? 'bg-indigo-600/25 border-indigo-500 text-indigo-100'
+                            : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-slate-200'
+                        }`}
+                      >
+                        {detected && <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />}
+                        {p.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* CASE 2: VIBE PLANET MANAGED SESSION */}
+        {selection?.source === 'managed' && (
+          <div className="flex-1 flex flex-col min-h-0">
+            {/* Compact Conversation Sub-Header */}
+            <div className="px-3 sm:px-4 py-2 border-b border-slate-800/80 flex items-center justify-between gap-2 bg-slate-950/90 shrink-0">
+              <ConversationHeading
+                title={activeManagedSession ? activeManagedSession.title || activeManagedSession.prompt || '無題の会話' : undefined}
+                status={activeManagedSession?.status}
+                onGoBack={onGoBack}
+              >
+                {activeManagedSession && (
+                  <span
+                    className={`px-1.5 py-0.2 rounded border font-mono text-[10px] ${
+                      PROVIDER_BADGE[activeManagedSession.provider] || PROVIDER_BADGE.shell
+                    }`}
+                  >
+                    {activeManagedSession.provider}
+                    {activeManagedSession.model || activeManagedSession.reasoning_effort
+                      ? ` (${[
+                          activeManagedSession.model,
+                          activeManagedSession.reasoning_effort
+                            ? formatEffortLabel(activeManagedSession.reasoning_effort)
+                            : '',
+                        ]
+                          .filter(Boolean)
+                          .join(' · ')})`
+                      : ''}
+                  </span>
+                )}
+                {activeManagedAgent && (
+                  <span className="inline-flex items-center gap-1 px-1.5 py-0.2 rounded bg-slate-900 border border-slate-800 text-slate-300 text-[10px]">
+                    <Cpu className="w-2.5 h-2.5 text-emerald-400" /> {activeManagedAgent.name}
+                  </span>
+                )}
+                {activeWorkspace ? (
+                  <span className="inline-flex items-center gap-1 font-mono text-indigo-300 truncate max-w-[140px] sm:max-w-[240px]">
+                    <GitBranch className="w-3 h-3 shrink-0" /> {activeWorkspace.branch}
+                  </span>
+                ) : (
+                  activeManagedSession?.work_dir && (
+                    <span
+                      className="inline-flex items-center gap-1 font-mono text-slate-400 truncate max-w-[140px] sm:max-w-[240px]"
+                      title={activeManagedSession.work_dir}
+                    >
+                      <FolderGit2 className="w-3 h-3 shrink-0" /> {shortPath(activeManagedSession.work_dir)}
+                    </span>
+                  )
+                )}
+                {activeLinkedTask && (
+                  <button
+                    type="button"
+                    onClick={() => onOpenTask(activeLinkedTask)}
+                    className="inline-flex items-center gap-1 h-5 px-1.5 rounded bg-slate-900 border border-slate-700 hover:border-indigo-500 text-slate-200 text-[10px] max-w-[140px] truncate"
+                  >
+                    <FolderKanban className="w-3 h-3 text-indigo-400 shrink-0" />
+                    <span className="truncate">{activeLinkedTask.title}</span>
+                  </button>
+                )}
+              </ConversationHeading>
+
+              {activeWorkspace && (
+                <div className="flex items-center gap-0.5 bg-slate-900 p-0.5 rounded-lg border border-slate-800 text-xs shrink-0">
+                  {(
+                    [
+                      ['chat', 'Chat', MessageSquare],
+                      ['diff', 'Diff', GitCommit],
+                      ['terminal', 'Terminal', TerminalIcon],
+                      ['files', 'Files', FileCode2],
+                    ] as const
+                  ).map(([id, label, Icon]) => (
+                    <button
+                      key={id}
+                      type="button"
+                      onClick={() => setManagedSubView(id)}
+                      className={`inline-flex items-center gap-1 px-2 sm:px-2.5 py-1 rounded-md transition ${
+                        managedSubView === id
+                          ? 'bg-indigo-600 text-white font-medium'
+                          : 'text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      <Icon className="w-3.5 h-3.5" />
+                      <span className="hidden sm:inline">{label}</span>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {!activeManagedSession ? (
+              <div className="flex-1 flex items-center justify-center text-slate-400 text-xs gap-2">
+                <Loader2 className="w-4 h-4 animate-spin text-indigo-400" /> セッションを読み込み中...
+              </div>
+            ) : managedSubView === 'chat' ? (
+              managedEventsLoading && managedEvents.length === 0 ? (
+                <div className="flex-1 flex items-center justify-center text-slate-400 text-xs gap-2">
+                  <Loader2 className="w-4 h-4 animate-spin" /> Loading conversation...
+                </div>
+              ) : (
+                <ChatTimeline
+                  events={managedEvents as TimelineItem[]}
+                  provider={activeManagedSession.provider}
+                  isRunning={isActiveRunning}
+                  onStop={isActiveRunning ? handleStopActive : undefined}
+                  onRespondPermission={handleRespondPermission}
+                  onRequestLogin={openProviderLogin}
+                  onScrollDirection={onScrollDirection}
+                />
+              )
+            ) : activeWorkspace ? (
+              <div className="flex-1 min-h-0 p-3 sm:p-4 overflow-hidden flex flex-col">
+                <WorkspaceStudio
+                  workspace={activeWorkspace}
+                  taskId={activeManagedSession.task_id}
+                  initialSessionId={activeManagedSession.id}
+                  initialTab={managedSubView}
+                  liveEvents={liveEvents}
+                  syncGeneration={syncGeneration}
+                />
+              </div>
+            ) : null}
+          </div>
+        )}
+
+        {/* CASE 3: LOCAL CLI HISTORY SESSION */}
+        {selection?.source === 'local' && (
+          <div className="flex-1 flex flex-col min-h-0">
+            <div className="px-3 sm:px-4 py-2 border-b border-slate-800/80 flex items-center justify-between gap-2 bg-slate-950/90 shrink-0">
+              <ConversationHeading
+                title={localDetail || localDetailErr ? localDetail?.title || selection.id : undefined}
+                status={activeLocalContinueSession?.status}
+                onGoBack={onGoBack}
+              >
+                <span className="px-1.5 py-0.2 rounded bg-slate-800 text-slate-200 border border-slate-700 text-[10px]">
+                  {localDetail?.agent_name || agentMap.get(selection.agentId)?.name || selection.agentId}
+                </span>
+                {localDetail?.provider && (
+                  <span
+                    className={`px-1.5 py-0.2 rounded border font-mono text-[10px] ${
+                      PROVIDER_BADGE[localDetail.provider] || PROVIDER_BADGE.shell
+                    }`}
+                  >
+                    {localDetail.provider}
+                    {activeLocalContinueSession?.model ||
+                    localDetail.model ||
+                    activeLocalContinueSession?.reasoning_effort ||
+                    localDetail.reasoning_effort
+                      ? ` (${[
+                          activeLocalContinueSession?.model || localDetail.model,
+                          activeLocalContinueSession?.reasoning_effort || localDetail.reasoning_effort
+                            ? formatEffortLabel(
+                                activeLocalContinueSession?.reasoning_effort || localDetail.reasoning_effort
+                              )
+                            : '',
+                        ]
+                          .filter(Boolean)
+                          .join(' · ')})`
+                      : ''}
+                  </span>
+                )}
+                {localDetail?.cwd && (
+                  <span
+                    className="inline-flex items-center gap-1 font-mono text-slate-400 truncate max-w-[140px] sm:max-w-[240px]"
+                    title={localDetail.cwd}
+                  >
+                    <FolderGit2 className="w-3 h-3 shrink-0" /> {shortPath(localDetail.cwd)}
+                  </span>
+                )}
+                {localDetail?.branch && (
+                  <span className="inline-flex items-center gap-1 font-mono text-indigo-300">
+                    <GitBranch className="w-3 h-3 shrink-0" /> {localDetail.branch}
+                  </span>
+                )}
+              </ConversationHeading>
+
+              <button
+                type="button"
+                onClick={() => {
+                  clearLocalHandoffTimers();
+                  if (isActiveRunning && localContinueSessionId) {
+                    syncLocalLiveTurnEvents(localContinueSessionId, false);
+                  } else {
+                    localLiveEventsRef.current = [];
+                    setLocalLiveEvents([]);
+                  }
+                  loadLocalDetail(selection.agentId, selection.id, { ignoreVersion: true });
+                }}
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-800 text-xs text-slate-300 shrink-0"
+                title="最新のローカルログを再読み込み"
+                aria-busy={localDetailLoading}
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${localDetailLoading ? 'text-indigo-400' : ''}`} />
+                <span className="hidden sm:inline">Refresh</span>
+              </button>
+            </div>
+
+            {localDetailErr ? (
+              <div className="flex-1 flex items-center justify-center p-6">
+                <div className="max-w-md p-4 rounded-xl bg-rose-500/10 border border-rose-500/35 text-rose-200 text-xs space-y-2 text-center">
+                  <AlertCircle className="w-5 h-5 mx-auto text-rose-400" />
+                  <div>{localDetailErr}</div>
+                </div>
+              </div>
+            ) : localDetailLoading && localCombinedEvents.length === 0 ? (
+              <div className="flex-1 flex items-center justify-center text-slate-400 text-xs gap-2">
+                <Loader2 className="w-4 h-4 animate-spin text-indigo-400" /> ローカル会話履歴を読み込み中...
+              </div>
+            ) : (
+              <ChatTimeline
+                events={localCombinedEvents}
+                provider={localDetail?.provider}
+                isRunning={isActiveRunning}
+                onStop={isActiveRunning ? handleStopActive : undefined}
+                onRespondPermission={localContinueSessionId ? handleRespondPermission : undefined}
+                onRequestLogin={openProviderLogin}
+                onScrollDirection={onScrollDirection}
+                emptyMessage="このローカルセッションに表示可能なメッセージが見つかりませんでした。"
+              />
+            )}
+          </div>
+        )}
+
+        {/* CHAT CODE REVIEW PANEL (Apply / Revert / Highlighted Diff) */}
+        {showAlwaysComposer && activeReviewAgentId && activeReviewWorkDir && (
+          <ChatReviewPanel
+            agentId={activeReviewAgentId}
+            workDir={activeReviewWorkDir}
+            refreshSignal={reviewRefreshSignal}
+            onOpenReviewSettings={onOpenReviewSettings}
+          />
+        )}
+
+        {/* ALWAYS-VISIBLE BOTTOM CHAT COMPOSER (with file picker, clipboard image paste & drag-drop) */}
+        {showAlwaysComposer && (
+          <div className="shrink-0 border-t border-slate-800/80 bg-slate-950/95 px-2.5 sm:px-4 pt-2 pb-[max(0.625rem,env(safe-area-inset-bottom))]">
+            <div className="max-w-4xl mx-auto space-y-2">
+              {errMsg && (
+                <div className="px-3 py-2 rounded-lg bg-rose-500/10 border border-rose-500/35 text-rose-200 text-xs flex flex-wrap items-center justify-between gap-2">
+                  <span className="break-words">{errMsg}</span>
+                  <div className="flex items-center gap-2 ml-auto">
+                    {isProviderAuthErrorText(activeProvider, errMsg) && (
+                      <button
+                        type="button"
+                        onClick={() => openProviderLogin(activeProvider)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-indigo-600 hover:bg-indigo-500 text-white text-[11px] font-medium shrink-0"
+                      >
+                        <LogIn className="w-3 h-3" />
+                        {providerDisplayName(activeProvider)} にログイン
+                      </button>
+                    )}
+                    <button type="button" onClick={() => setErrMsg('')} className="text-rose-300 hover:text-white">
+                      ✕
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {/* Compact sticky processing status bar right above the input while running */}
+              {isActiveRunning && (
+                <div className="px-3 py-1.5 rounded-lg bg-indigo-500/10 border border-indigo-500/30 flex items-center justify-between gap-2 text-xs text-indigo-200">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <Loader2 className="w-3.5 h-3.5 text-indigo-400 animate-spin shrink-0" />
+                    <span className="truncate">{activeProvider} が応答を処理中...</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleStopActive}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-rose-600/25 border border-rose-500/40 text-rose-200 hover:bg-rose-600/35 text-[11px] shrink-0"
+                  >
+                    <Square className="w-2.5 h-2.5" /> 停止
+                  </button>
+                </div>
+              )}
+
+              <form
+                onSubmit={handleSubmitMessage}
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  setDragOver(true);
+                }}
+                onDragLeave={() => setDragOver(false)}
+                onDrop={handleDrop}
+                className={`rounded-2xl bg-slate-900/90 border p-2 sm:p-2.5 space-y-2 transition ${
+                  dragOver
+                    ? 'border-indigo-400 ring-2 ring-indigo-500/30'
+                    : 'border-slate-800 focus-within:border-indigo-500/70'
+                }`}
+              >
+                {/* Attachment Preview Strip */}
+                {attachments.length > 0 && (
+                  <div className="flex flex-wrap gap-2 px-1 pt-0.5">
+                    {attachments.map((att) => (
+                      <div
+                        key={att.id}
+                        className="relative group flex items-center gap-2 rounded-lg bg-slate-950 border border-slate-700/80 p-1.5 pr-7 max-w-[220px]"
+                      >
+                        {att.preview_url ? (
+                          <img
+                            src={att.preview_url}
+                            alt={att.name}
+                            className="w-9 h-9 rounded object-cover shrink-0 bg-slate-900"
+                          />
+                        ) : (
+                          <div className="w-9 h-9 rounded bg-slate-900 flex items-center justify-center text-slate-400 shrink-0">
+                            <Paperclip className="w-4 h-4" />
+                          </div>
+                        )}
+                        <div className="min-w-0">
+                          <div className="text-[11px] text-slate-200 truncate">{att.name}</div>
+                          <div className="text-[10px] text-slate-500">{formatBytes(att.size)}</div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => removeAttachment(att.id)}
+                          className="absolute top-1 right-1 p-0.5 rounded-full bg-slate-800 hover:bg-rose-600 text-slate-300 hover:text-white transition"
+                          title="添付を削除"
+                        >
+                          <X className="w-3 h-3" />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                <textarea
+                  rows={2}
+                  value={prompt}
+                  onChange={(e) => setPrompt(e.target.value)}
+                  onPaste={handlePaste}
+                  onKeyDown={handleComposerKeyDown}
+                  placeholder={composerPlaceholder}
+                  className="w-full bg-transparent px-2 py-1 text-base sm:text-sm text-slate-100 placeholder:text-slate-500 focus:outline-none resize-none leading-relaxed"
+                />
+
+                <div className="flex items-center justify-between gap-2 px-1">
+                  <div className="grid grid-cols-[auto_minmax(0,1fr)] sm:flex items-center gap-1.5 sm:gap-2 min-w-0">
+                    <input
+                      ref={fileInputRef}
+                      type="file"
+                      multiple
+                      className="hidden"
+                      onChange={(e) => {
+                        if (e.target.files) addFiles(e.target.files);
+                        e.target.value = '';
+                      }}
+                    />
+                    <button
+                      type="button"
+                      onClick={() => fileInputRef.current?.click()}
+                      className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-slate-950 hover:bg-slate-800 border border-slate-800 text-xs text-slate-300 hover:text-white transition shrink-0"
+                      title="ファイル・画像を添付（貼り付けも可）"
+                    >
+                      <Paperclip className="w-3.5 h-3.5 text-slate-400" />
+                      <ImageIcon className="w-3.5 h-3.5 text-slate-400 hidden sm:inline" />
+                    </button>
+                    <ModelSelect
+                      className="min-w-0 [&>div:first-child]:min-w-0"
+                      provider={activeProvider}
+                      agentId={activeModelAgentId}
+                      value={model}
+                      effort={reasoningEffort}
+                      onChange={(nextModel, nextEffort) => {
+                        modelTouchedKeyRef.current = selectionKey || 'new';
+                        setModel(nextModel);
+                        setReasoningEffort(nextEffort);
+                      }}
+                    />
+                    <PermissionModeSelect
+                      provider={activeProvider}
+                      value={permissionMode}
+                      onChange={setPermissionMode}
+                    />
+                  </div>
+
+                  <button
+                    type="submit"
+                    disabled={!canSend}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 text-white text-xs font-medium transition shrink-0"
+                  >
+                    {busy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Send className="w-3.5 h-3.5" />}
+                    <span>{selection ? 'Send' : 'Start'}</span>
+                  </button>
+                </div>
+              </form>
+            </div>
+          </div>
+        )}
+      </section>
+
+      {/* Quick Create Project Modal */}
+      {showNewProject && (
+        <div
+          className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4"
+          onClick={() => setShowNewProject(false)}
+        >
+          <form
+            onSubmit={handleCreateProject}
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-lg max-h-[90dvh] overflow-y-auto bg-slate-900 border border-slate-700 rounded-xl p-5 space-y-3"
+          >
+            <h3 className="text-base font-semibold text-white">Add Project</h3>
+            <div>
+              <label className="block text-xs text-slate-400 mb-1">Project Name</label>
+              <input
+                required
+                value={projName}
+                onChange={(e) => setProjName(e.target.value)}
+                placeholder="vibe-planet"
+                className="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-sm text-slate-100"
+              />
+            </div>
+            <LocalPathPicker
+              label="Local Repo Path on Agent Host"
+              value={projRepoPath}
+              onChange={setProjRepoPath}
+              onSelectFolderName={(name) => {
+                if (!projName.trim()) setProjName(name);
+              }}
+              agents={agents}
+              selectedAgentId={projAgentId}
+            />
+            <div>
+              <label className="block text-xs text-slate-400 mb-1">Git Clone URL (optional fallback)</label>
+              <input
+                value={projRepoURL}
+                onChange={(e) => setProjRepoURL(e.target.value)}
+                placeholder="https://github.com/org/repo.git"
+                className="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-sm font-mono text-slate-100"
+              />
+            </div>
+            <div className="grid grid-cols-2 gap-2">
+              <div>
+                <label className="block text-xs text-slate-400 mb-1">Default Agent</label>
+                <select
+                  value={projAgentId}
+                  onChange={(e) => setProjAgentId(e.target.value)}
+                  className="w-full bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-2 text-xs text-slate-200"
+                >
+                  <option value="">Auto online</option>
+                  {agents
+                    .filter((a) => a.status !== 'revoked')
+                    .map((a) => (
+                      <option key={a.id} value={a.id}>
+                        {a.name} ({a.status})
+                      </option>
+                    ))}
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs text-slate-400 mb-1">Default Provider</label>
+                <select
+                  value={projProvider}
+                  onChange={(e) => setProjProvider(e.target.value)}
+                  className="w-full bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-2 text-xs text-slate-200"
+                >
+                  {PROVIDERS.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setShowNewProject(false)}
+                className="px-3 py-1.5 text-xs text-slate-400 hover:text-slate-200"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={busy}
+                className="px-4 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium"
+              >
+                Create Project
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Auto-Discover & Import Local Projects Modal */}
+      <ImportProjectsModal
+        open={showImportProjects}
+        onClose={() => setShowImportProjects(false)}
+        onImported={(imported) => {
+          if (imported.length > 0 && !selectedProjectId) {
+            const first = imported[0];
+            setSelectedProjectId(first.id);
+            if (first.repo_path) setWorkDir(first.repo_path);
+            if (first.agent_id) setSelectedAgentId(first.agent_id);
+            if (first.default_provider) {
+              setProvider(first.default_provider);
+              setProviderTouched(true);
+            }
+          }
+          onRefreshAll();
+        }}
+      />
+
+      {/* Interactive Provider CLI Login Modal */}
+      {loginModal && (
+        <ProviderLoginModal
+          open={Boolean(loginModal)}
+          agentId={loginModal.agentId}
+          agentName={loginModal.agentName}
+          provider={loginModal.provider}
+          workDir={loginModal.workDir}
+          onClose={() => setLoginModal(null)}
+          onSuccess={() => {
+            onRefreshAll();
+            onRefreshLocal();
+          }}
+          onRetryAfterLogin={
+            loginModal.retrySessionId && loginModal.retryPrompt ? handleRetryAfterLogin : undefined
+          }
+        />
+      )}
+    </div>
+  );
+}

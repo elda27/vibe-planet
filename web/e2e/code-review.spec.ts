@@ -1,0 +1,369 @@
+import { test, expect, Page } from '@playwright/test';
+
+const mockAuthConfig = {
+  oidc_enabled: false,
+  oidc_display_name: '',
+  passkey_enabled: false,
+  allow_registration: false,
+  cf_access_enabled: false,
+  trust_domain: 'vibe-planet.local',
+  mtls_public_url: 'https://agent.vibe-planet.local',
+  base_url: 'http://127.0.0.1:5173',
+};
+
+const mockUser = {
+  id: 'user-1',
+  username: 'admin',
+  email: 'admin@example.com',
+  display_name: 'Admin User',
+  role: 'admin',
+  created_at: '2026-01-01T00:00:00Z',
+};
+
+const mockAgent = {
+  id: 'agent-1',
+  name: 'devbox-main',
+  hostname: 'devbox-main',
+  os: 'linux',
+  arch: 'amd64',
+  version: '1.0.0',
+  providers: ['shell', 'agy', 'claude', 'codex'],
+  allowed_roots: ['/home/dev/workspace'],
+  status: 'online',
+  connection_mode: 'mtls',
+  created_at: '2026-01-01T00:00:00Z',
+};
+
+const mockPresets = [
+  {
+    id: 'env',
+    name: '環境変数・シークレット設定 (.env / Terraform)',
+    description: '.env ファイルや Terraform ステート等の機密設定を保護します。',
+    patterns: ['.env', '.env.*', '*.env', '*.tfvars', 'terraform.tfstate'],
+  },
+  {
+    id: 'private_keys',
+    name: '秘密鍵・証明書・SSH 鍵',
+    description: 'TLS/SSL 秘密鍵や SSH 鍵ファイルを弾きます。',
+    patterns: ['*.pem', '*.key', 'id_rsa', 'id_ed25519'],
+  },
+  {
+    id: 'cloud_credentials',
+    name: 'クラウド・インフラ認証情報 (AWS / GCP / Azure / K8s)',
+    description: 'クラウドプロバイダや Kubernetes の認証ファイルを保護します。',
+    patterns: ['.aws/credentials', '*service-account*.json', '.kube/config'],
+  },
+];
+
+const defaultUserReviewSettings = {
+  auto_commit_on_apply: true,
+  auto_commit_message_template: 'chore: apply reviewed changes ({count} files)',
+  sensitive_filter_enabled: true,
+  filter_new_files_only: true,
+  disabled_preset_categories: [] as string[],
+  custom_deny_patterns: [] as string[],
+  custom_allow_patterns: [] as string[],
+};
+
+const sampleTSPatch = `diff --git a/src/greet.ts b/src/greet.ts
+index 1111111..2222222 100644
+--- a/src/greet.ts
++++ b/src/greet.ts
+@@ -1,3 +1,5 @@
+ export function greet(name: string): string {
+-  return "Hello " + name;
++  const trimmed = name.trim();
++  return \`Hello, \${trimmed}!\`;
+ }`;
+
+const sampleEnvPatch = `diff --git a/.env b/.env
+new file mode 100644
+--- /dev/null
++++ b/.env
+@@ -0,0 +1,2 @@
++OPENAI_API_KEY=sk-secret-value
++DATABASE_URL=postgres://user:pass@localhost/db`;
+
+async function setupBaseMocks(page: Page) {
+  await page.route('**/api/v1/auth/config', (route) =>
+    route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(mockAuthConfig) })
+  );
+  await page.route('**/api/v1/auth/me', (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({ user: mockUser, has_password: true }),
+    })
+  );
+  await page.routeWebSocket('**/api/v1/ws**', () => {});
+  await page.route('**/api/v1/projects', (route) =>
+    route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ projects: [] }) })
+  );
+  await page.route('**/api/v1/agents', (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({ agents: [mockAgent], releases: [] }),
+    })
+  );
+  await page.route('**/api/v1/agents/*/models**', (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({ provider: 'claude', models: [], source: 'live' }),
+    })
+  );
+  await page.route('**/api/v1/workspaces', (route) =>
+    route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ workspaces: [] }) })
+  );
+  await page.route('**/api/v1/tasks', (route) =>
+    route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ tasks: [] }) })
+  );
+  await page.route('**/api/v1/local-history**', (route) =>
+    route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ sessions: [], errors: [] }) })
+  );
+}
+
+test.describe('Chat code review (Apply / Revert / Highlighted Diff) & User Review Settings', () => {
+  test('chat view displays changed files with highlighted diff viewer, apply with filter warning, and revert', async ({
+    page,
+  }) => {
+    await setupBaseMocks(page);
+
+    const session = {
+      id: 'sess-review-1',
+      agent_id: 'agent-1',
+      provider: 'claude',
+      model: 'sonnet',
+      title: 'Refactor greeter',
+      status: 'completed',
+      prompt: 'Improve greet function',
+      work_dir: '/home/dev/workspace',
+      created_at: '2026-12-15T01:00:00Z',
+      updated_at: '2026-12-15T01:05:00Z',
+    };
+
+    let currentFiles = [
+      {
+        path: 'src/greet.ts',
+        status: 'modified',
+        staged: false,
+        unstaged: true,
+        is_new: false,
+        additions: 2,
+        deletions: 1,
+        patch: sampleTSPatch,
+        blocked: false,
+      },
+      {
+        path: '.env',
+        status: 'untracked',
+        staged: false,
+        unstaged: true,
+        is_new: true,
+        additions: 2,
+        deletions: 0,
+        patch: sampleEnvPatch,
+        blocked: true,
+        block_category: 'env',
+        block_reason: '環境変数・シークレット設定 (.env / Terraform)',
+        block_rule: '.env',
+      },
+    ];
+
+    let applyRequests: any[] = [];
+    let revertRequests: any[] = [];
+
+    await page.route('**/api/v1/sessions', (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ sessions: [session] }),
+      })
+    );
+    await page.route('**/api/v1/sessions/sess-review-1/events**', (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          events: [
+            {
+              id: 1,
+              session_id: 'sess-review-1',
+              kind: 'user_prompt',
+              payload: { text: 'Improve greet function' },
+              created_at: '2026-12-15T01:00:00Z',
+            },
+            {
+              id: 2,
+              session_id: 'sess-review-1',
+              kind: 'assistant_message',
+              payload: { text: 'Updated `src/greet.ts`.' },
+              created_at: '2026-12-15T01:02:00Z',
+            },
+          ],
+        }),
+      })
+    );
+    await page.route('**/api/v1/settings/user', (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ review: defaultUserReviewSettings, presets: mockPresets }),
+      })
+    );
+    await page.route('**/api/v1/agents/agent-1/git/changes**', (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          is_git_repo: true,
+          repo_root: '/home/dev/workspace',
+          branch: 'main',
+          files: currentFiles,
+        }),
+      })
+    );
+    await page.route('**/api/v1/agents/agent-1/git/apply', async (route) => {
+      const body = route.request().postDataJSON();
+      applyRequests.push(body);
+      const requested: string[] = body.paths || [];
+      const blocked = requested.includes('.env')
+        ? [
+            {
+              path: '.env',
+              category: 'env',
+              reason: '環境変数・シークレット設定 (.env / Terraform)',
+              rule: '.env',
+            },
+          ]
+        : [];
+      const applied = requested.filter((p) => p !== '.env');
+      if (applied.includes('src/greet.ts')) {
+        currentFiles = currentFiles.filter((f) => f.path !== 'src/greet.ts');
+      }
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          applied_paths: applied,
+          committed: applied.length > 0,
+          commit_hash: applied.length > 0 ? 'abc1234' : '',
+          commit_message: 'chore: apply reviewed changes (1 files)',
+          blocked_files: blocked,
+        }),
+      });
+    });
+    await page.route('**/api/v1/agents/agent-1/git/revert', async (route) => {
+      const body = route.request().postDataJSON();
+      revertRequests.push(body);
+      const reverted: string[] = body.paths || [];
+      currentFiles = currentFiles.filter((f) => !reverted.includes(f.path));
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ reverted_paths: reverted }),
+      });
+    });
+
+    await page.goto('/#chat/s/sess-review-1');
+
+    // Review panel appears in chat view with changed files and filter indicator
+    const reviewPanel = page.getByTestId('chat-review-panel');
+    await expect(reviewPanel).toBeVisible();
+    await expect(reviewPanel.getByText('src/greet.ts')).toBeVisible();
+    await expect(reviewPanel.getByText('.env', { exact: true })).toBeVisible();
+    await expect(reviewPanel.getByText(/フィルタ除外/)).toBeVisible();
+
+    // Open code-highlighted Diff viewer for src/greet.ts
+    const greetRow = page.getByTestId('review-file-row-src/greet.ts');
+    await greetRow.getByRole('button', { name: 'Diff' }).click();
+
+    const diffModal = page.getByTestId('code-diff-modal');
+    await expect(diffModal).toBeVisible();
+    await expect(diffModal.getByText('typescript', { exact: false })).toBeVisible();
+    // Verify syntax highlighting tokens (.hljs-keyword etc.) exist inside rendered diff code
+    await expect(diffModal.locator('.hljs-keyword').first()).toBeVisible();
+    await expect(diffModal.getByText('const trimmed = name.trim();')).toBeVisible();
+
+    // Close modal
+    await diffModal.getByRole('button', { name: /閉じる|Close/ }).click();
+    await expect(diffModal).toBeHidden();
+
+    // Apply All commits safe file and reports .env blocked by filter
+    await reviewPanel.getByRole('button', { name: /Apply All|すべて Apply/ }).click();
+    await expect.poll(() => applyRequests.length).toBe(1);
+    await expect(reviewPanel.getByText(/abc1234/)).toBeVisible();
+    await expect(reviewPanel.getByRole('listitem').filter({ hasText: '.env' })).toBeVisible();
+
+    // Revert remaining .env file
+    const envRow = page.getByTestId('review-file-row-.env');
+    await envRow.getByRole('button', { name: 'Revert' }).click();
+    await expect.poll(() => revertRequests.length).toBe(1);
+    expect(revertRequests[0].paths).toEqual(['.env']);
+  });
+
+  test('user settings page allows configuring auto-commit and suspicious file filter presets', async ({
+    page,
+  }) => {
+    await setupBaseMocks(page);
+
+    let savedPayload: any = null;
+    let currentSettings = {
+      ...defaultUserReviewSettings,
+      auto_commit_on_apply: false,
+    };
+
+    await page.route('**/api/v1/sessions', (route) =>
+      route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ sessions: [] }) })
+    );
+    await page.route('**/api/v1/settings/user', async (route) => {
+      if (route.request().method() === 'PUT') {
+        savedPayload = route.request().postDataJSON();
+        currentSettings = { ...currentSettings, ...savedPayload.review };
+        return route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({ review: currentSettings, presets: mockPresets }),
+        });
+      }
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ review: currentSettings, presets: mockPresets }),
+      });
+    });
+
+    await page.goto('/#settings/review');
+
+    // Auto-commit toggle and filter switches visible
+    const autoCommitSwitch = page.getByRole('switch', { name: /Apply 時に自動で Git コミット/ });
+    await expect(autoCommitSwitch).toBeVisible();
+    await expect(autoCommitSwitch).toHaveAttribute('aria-checked', 'false');
+
+    // Enable auto-commit
+    await autoCommitSwitch.click();
+    await expect(autoCommitSwitch).toHaveAttribute('aria-checked', 'true');
+
+    // Preset categories displayed
+    await expect(page.getByText('環境変数・シークレット設定 (.env / Terraform)')).toBeVisible();
+    await expect(page.getByText('秘密鍵・証明書・SSH 鍵')).toBeVisible();
+
+    // Live filter test input verifies .env is blocked and .env.example is allowed
+    const testInput = page.getByPlaceholder(/ファイルパスを入力/);
+    await testInput.fill('.env');
+    await expect(page.getByTestId('filter-test-result')).toContainText(/ブロック|除外/);
+    await testInput.fill('.env.example');
+    await expect(page.getByTestId('filter-test-result')).toContainText(/許可/);
+
+    // Add custom deny pattern & save
+    const denyTextarea = page.getByLabel(/カスタムブロックパターン/);
+    await denyTextarea.fill('*.secret.local');
+    await page.getByRole('button', { name: /設定を保存/ }).click();
+
+    await expect.poll(() => Boolean(savedPayload)).toBe(true);
+    expect(savedPayload.review.auto_commit_on_apply).toBe(true);
+    expect(savedPayload.review.custom_deny_patterns).toEqual(['*.secret.local']);
+    await expect(page.getByText(/保存しました/)).toBeVisible();
+  });
+});

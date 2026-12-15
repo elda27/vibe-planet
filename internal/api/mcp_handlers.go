@@ -1,0 +1,143 @@
+package api
+
+import (
+	"encoding/json"
+	"errors"
+	"net/http"
+	"strings"
+
+	"github.com/elda27/vibe-planet/internal/auth"
+	"github.com/elda27/vibe-planet/internal/store"
+)
+
+// handleMCP exposes a tenant-isolated Model Context Protocol (MCP) JSON-RPC 2.0 server
+// allowing external coding agents (Claude Code, Codex, Cursor, etc.) to inspect and orchestrate
+// only the authenticated user's projects, agents, workspaces, and Kanban tasks.
+func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
+	p, _ := auth.PrincipalFrom(r.Context())
+	if !p.HasScope("mcp:access") {
+		writeError(w, http.StatusForbidden, "token lacks mcp:access scope")
+		return
+	}
+
+	var req struct {
+		JSONRPC string          `json:"jsonrpc"`
+		ID      any             `json:"id"`
+		Method  string          `json:"method"`
+		Params  json.RawMessage `json:"params"`
+	}
+	if !readJSON(w, r, &req) {
+		return
+	}
+
+	reply := func(result any) {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"jsonrpc": "2.0",
+			"id":      req.ID,
+			"result":  result,
+		})
+	}
+	replyErr := func(code int, msg string) {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"jsonrpc": "2.0",
+			"id":      req.ID,
+			"error":   map[string]any{"code": code, "message": msg},
+		})
+	}
+
+	switch req.Method {
+	case "initialize":
+		reply(map[string]any{
+			"protocolVersion": "2024-11-05",
+			"capabilities":    map[string]any{"tools": map[string]any{}},
+			"serverInfo":      map[string]string{"name": "vibe-planet-mcp", "version": "1.0.0"},
+		})
+
+	case "tools/list":
+		reply(map[string]any{
+			"tools": []map[string]any{
+				{"name": "list_projects", "description": "List the authenticated user's Paseo/Kanban projects", "inputSchema": map[string]any{"type": "object", "properties": map[string]any{}}},
+				{"name": "list_agents", "description": "List the authenticated user's enrolled mTLS agents and online status", "inputSchema": map[string]any{"type": "object", "properties": map[string]any{}}},
+				{"name": "list_tasks", "description": "List Kanban tasks (optionally filtered by project_id or status)", "inputSchema": map[string]any{"type": "object", "properties": map[string]any{"project_id": map[string]any{"type": "string"}, "status": map[string]any{"type": "string"}}}},
+				{"name": "create_task", "description": "Create a new Kanban task in a project", "inputSchema": map[string]any{"type": "object", "required": []string{"project_id", "title"}, "properties": map[string]any{"project_id": map[string]any{"type": "string"}, "title": map[string]any{"type": "string"}, "description": map[string]any{"type": "string"}, "priority": map[string]any{"type": "string"}}}},
+				{"name": "move_task", "description": "Move a Kanban task to another status column", "inputSchema": map[string]any{"type": "object", "required": []string{"task_id", "status"}, "properties": map[string]any{"task_id": map[string]any{"type": "string"}, "status": map[string]any{"type": "string"}}}},
+			},
+		})
+
+	case "tools/call":
+		var call struct {
+			Name      string         `json:"name"`
+			Arguments map[string]any `json:"arguments"`
+		}
+		if err := json.Unmarshal(req.Params, &call); err != nil {
+			replyErr(-32602, "invalid params")
+			return
+		}
+		strArg := func(k string) string {
+			v, _ := call.Arguments[k].(string)
+			return v
+		}
+		var data any
+		var err error
+		switch call.Name {
+		case "list_projects":
+			data, err = s.resources.ListProjects(r.Context(), p.User.ID)
+		case "list_agents":
+			agents, e := s.resources.ListAgents(r.Context(), p.User.ID)
+			for i := range agents {
+				if agents[i].Status != "revoked" && s.hub.IsOnline(p.User.ID, agents[i].ID) {
+					agents[i].Status = "online"
+				}
+			}
+			data, err = agents, e
+		case "list_tasks":
+			data, err = s.resources.ListTasks(r.Context(), p.User.ID, strArg("project_id"), strArg("status"))
+		case "create_task":
+			if !p.HasScope("tasks:write") {
+				replyErr(-32001, "token lacks tasks:write scope")
+				return
+			}
+			projectID := strings.TrimSpace(strArg("project_id"))
+			title := strings.TrimSpace(strArg("title"))
+			if projectID == "" || title == "" {
+				replyErr(-32602, "project_id and title are required")
+				return
+			}
+			if _, perr := s.resources.GetProject(r.Context(), p.User.ID, projectID); perr != nil {
+				if errors.Is(perr, store.ErrNotFound) {
+					replyErr(-32000, "project not found")
+				} else {
+					replyErr(-32000, perr.Error())
+				}
+				return
+			}
+			data, err = s.resources.CreateTask(r.Context(), p.User.ID, store.Task{
+				ProjectID:   projectID,
+				Title:       title,
+				Description: strArg("description"),
+				Priority:    strArg("priority"),
+				Status:      "todo",
+			})
+		case "move_task":
+			if !p.HasScope("tasks:write") {
+				replyErr(-32001, "token lacks tasks:write scope")
+				return
+			}
+			data, err = s.resources.MoveTask(r.Context(), p.User.ID, strArg("task_id"), strArg("status"), 0)
+		default:
+			replyErr(-32601, "unknown tool: "+call.Name)
+			return
+		}
+		if err != nil {
+			replyErr(-32000, err.Error())
+			return
+		}
+		raw, _ := json.MarshalIndent(data, "", "  ")
+		reply(map[string]any{
+			"content": []map[string]any{{"type": "text", "text": string(raw)}},
+		})
+
+	default:
+		replyErr(-32601, "method not found")
+	}
+}

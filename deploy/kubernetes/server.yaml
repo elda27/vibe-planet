@@ -1,0 +1,191 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: vibe-planet
+  namespace: __VP_NAMESPACE__
+data:
+  vibe-planet.json: |
+    {
+      "listen_addr": ":8080",
+      "mtls_listen_addr": ":8443",
+      "base_url": "__VP_BASE_URL__",
+      "mtls_public_url": "__VP_MTLS_PUBLIC_URL__",
+      "agent_relay_url": "__VP_AGENT_RELAY_URL__",
+      "mtls_dns_names": [
+        "__VP_MTLS_HOST__",
+        "__VP_RELAY_HOST__",
+        "__VP_BASE_HOST__",
+        "vibe-planet",
+        "vibe-planet.__VP_NAMESPACE__.svc",
+        "vibe-planet.__VP_NAMESPACE__.svc.cluster.local",
+        "localhost"
+      ],
+      "trust_domain": "__VP_TRUST_DOMAIN__",
+      "web_dir": "/app/dist",
+      "agent_bin_dir": "/app/agent-binaries",
+      "allow_registration": false,
+      "session_ttl_hours": 168,
+      "agent_cert_ttl_days": 14,
+      "trusted_proxy_cidrs": [
+        "127.0.0.0/8",
+        "::1/128",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16"
+      ]
+    }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: vibe-planet
+  namespace: __VP_NAMESPACE__
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: vibe-planet
+  template:
+    metadata:
+      labels:
+        app: vibe-planet
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: server
+          image: __VIBE_PLANET_IMAGE__
+          imagePullPolicy: Always
+          command: [/app/vibe-planet-server, -config, /config/vibe-planet.json]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          env:
+            - name: HOME
+              value: /tmp
+            - name: DATABASE_URI
+              valueFrom:
+                secretKeyRef:
+                  name: vibe-planet-db-app
+                  key: uri
+            - name: VP_DATABASE_URL
+              value: "$(DATABASE_URI)?sslmode=verify-full&sslrootcert=/db-ca/ca.crt"
+            - name: VP_MASTER_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: vibe-planet-secrets
+                  key: master_key
+            - name: VP_BOOTSTRAP_USERNAME
+              value: "__VP_BOOTSTRAP_USERNAME__"
+            - name: VP_BOOTSTRAP_EMAIL
+              value: "__VP_BOOTSTRAP_EMAIL__"
+            - name: VP_BOOTSTRAP_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: vibe-planet-admin
+                  key: password
+            - name: VP_CF_ACCESS_TEAM_DOMAIN
+              valueFrom:
+                secretKeyRef:
+                  name: vibe-planet-secrets
+                  key: cf_access_team_domain
+                  optional: true
+            - name: VP_CF_ACCESS_AUD
+              valueFrom:
+                secretKeyRef:
+                  name: vibe-planet-secrets
+                  key: cf_access_aud
+                  optional: true
+            - name: VP_OIDC_ISSUER_URL
+              valueFrom:
+                secretKeyRef:
+                  name: vibe-planet-oidc
+                  key: issuer_url
+                  optional: true
+            - name: VP_OIDC_CLIENT_ID
+              valueFrom:
+                secretKeyRef:
+                  name: vibe-planet-oidc
+                  key: client_id
+                  optional: true
+            - name: VP_OIDC_CLIENT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: vibe-planet-oidc
+                  key: client_secret
+                  optional: true
+            - name: VP_OIDC_DISPLAY_NAME
+              valueFrom:
+                secretKeyRef:
+                  name: vibe-planet-oidc
+                  key: display_name
+                  optional: true
+          ports:
+            - name: http
+              containerPort: 8080
+            - name: mtls
+              containerPort: 8443
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 20
+            periodSeconds: 20
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              memory: 512Mi
+          volumeMounts:
+            - name: config
+              mountPath: /config
+              readOnly: true
+            - name: db-ca
+              mountPath: /db-ca
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: config
+          configMap:
+            name: vibe-planet
+        - name: db-ca
+          secret:
+            secretName: vibe-planet-db-ca
+            items:
+              - key: ca.crt
+                path: ca.crt
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: vibe-planet
+  namespace: __VP_NAMESPACE__
+spec:
+  selector:
+    app: vibe-planet
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+    - name: mtls
+      port: 8443
+      targetPort: mtls

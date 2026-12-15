@@ -1,0 +1,56 @@
+# Build & test outputs
+/bin/
+/dist/
+/web/node_modules/
+/web/dist/
+/test-results/
+/web/test-results/
+/web/playwright-report/
+/web/blob-report/
+*.test
+*.out
+*.tsbuildinfo
+*.log
+.DS_Store
+
+# Environment & local config files
+.env
+.env.*
+!.env.example
+*.env
+!*.env.example
+.envrc
+vibe-planet.json
+vibe-planet.*.json
+agent.json
+agent.*.json
+*.local.json
+*.local.yaml
+*.local.yml
+deploy/kubernetes/deploy.env
+deploy/kubernetes/*.local.yaml
+deploy/kubernetes/*.local.yml
+
+# Keys, certificates, credentials & secrets
+*.pem
+*.key
+*.crt
+*.csr
+*.p12
+*.pfx
+*.jks
+*secret*.yaml
+*secret*.yml
+*secret*.json
+secrets/
+kubeconfig
+kubeconfig.*
+*.kubeconfig
+
+# Local databases & tool caches
+*.db
+*.sqlite
+*.sqlite3
+.cloudflare/
+.wrangler/
+.claude/settings.local.json

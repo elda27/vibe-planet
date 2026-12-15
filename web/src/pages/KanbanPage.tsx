@@ -1,0 +1,2036 @@
+import { Fragment, useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  ChevronDown,
+  ChevronRight,
+  ChevronsDownUp,
+  ChevronsUpDown,
+  Clock,
+  Cpu,
+  Download,
+  ExternalLink,
+  Filter,
+  FolderKanban,
+  FolderPlus,
+  GitBranch,
+  Layers,
+  LayoutGrid,
+  List,
+  Pencil,
+  Play,
+  Plus,
+  RefreshCw,
+  Save,
+  Search,
+  SlidersHorizontal,
+  Sparkles,
+  Trash2,
+  X,
+} from 'lucide-react';
+import {
+  Agent,
+  GitHubSyncResponse,
+  KanbanColumnConfig,
+  KanbanWorkspace,
+  LiveEvent,
+  Project,
+  Task,
+  TaskAttempt,
+  TaskPriority,
+  TaskStatus,
+  Workspace,
+  apiFetch,
+} from '../api/client';
+import { GitHubSyncModal } from '../components/GitHubSyncModal';
+import { ImportProjectsModal } from '../components/ImportProjectsModal';
+import { KanbanCelBuilder } from '../components/KanbanCelBuilder';
+import {
+  DEFAULT_KANBAN_COLUMNS,
+  KanbanWorkspaceModal,
+  resolveWorkspaceColumns,
+} from '../components/KanbanWorkspaceModal';
+import { LocalPathPicker } from '../components/LocalPathPicker';
+import { ModelSelect } from '../components/ModelSelect';
+import { WorkspaceStudio } from '../components/WorkspaceStudio';
+import { compileTaskCEL, evalCompiledCEL } from '../utils/cel';
+import { groupTasksByParent } from '../utils/kanbanGrouping';
+
+interface Props {
+  projects: Project[];
+  agents: Agent[];
+  tasks: Task[];
+  workspaces: Workspace[];
+  kanbanWorkspaces?: KanbanWorkspace[];
+  onKanbanWorkspacesChange?: (updater: KanbanWorkspace[] | ((prev: KanbanWorkspace[]) => KanbanWorkspace[])) => void;
+  selectedProjectId: string;
+  onSelectProject: (id: string) => void;
+  selectedTask: Task | null;
+  onSelectTask: (t: Task | null) => void;
+  onRefresh: () => void;
+  liveEvents: LiveEvent[];
+  syncGeneration?: number;
+}
+
+const PRIORITY_BADGE: Record<TaskPriority, string> = {
+  low: 'bg-slate-800 text-slate-300',
+  medium: 'bg-sky-500/15 text-sky-300',
+  high: 'bg-amber-500/15 text-amber-300',
+  urgent: 'bg-rose-500/20 text-rose-300',
+};
+
+const KANBAN_COLLAPSED_STORAGE_KEY = 'vibe_planet_kanban_collapsed_columns';
+
+function loadCollapsedColumns(): Partial<Record<TaskStatus, boolean>> {
+  if (typeof window === 'undefined') return {};
+  try {
+    const raw = window.localStorage.getItem(KANBAN_COLLAPSED_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') return {};
+    const validIds = new Set<string>(DEFAULT_KANBAN_COLUMNS.map((c) => c.id));
+    const result: Partial<Record<TaskStatus, boolean>> = {};
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      if (validIds.has(k) && v === true) {
+        result[k as TaskStatus] = true;
+      }
+    }
+    return result;
+  } catch {
+    return {};
+  }
+}
+
+export function KanbanPage({
+  projects,
+  agents,
+  tasks,
+  workspaces,
+  kanbanWorkspaces = [],
+  onKanbanWorkspacesChange,
+  selectedProjectId,
+  onSelectProject,
+  selectedTask,
+  onSelectTask,
+  onRefresh,
+  liveEvents,
+  syncGeneration,
+}: Props) {
+  const [viewMode, setViewMode] = useState<'kanban' | 'list'>('kanban');
+  const [search, setSearch] = useState('');
+  const [priorityFilter, setPriorityFilter] = useState('');
+
+  // Kanban Workspace + CEL + Parent Issue Grouping state
+  const [activeKanbanWorkspaceId, setActiveKanbanWorkspaceId] = useState<string>('');
+  const [celFilter, setCelFilter] = useState('');
+  const [showCelBuilder, setShowCelBuilder] = useState(false);
+  const [groupByParent, setGroupByParent] = useState(false);
+  const [collapsedParentGroups, setCollapsedParentGroups] = useState<Record<string, boolean>>({});
+  const [showWorkspaceModal, setShowWorkspaceModal] = useState(false);
+  const [editingWorkspace, setEditingWorkspace] = useState<KanbanWorkspace | null>(null);
+  const [showGitHubSync, setShowGitHubSync] = useState(false);
+  const [notice, setNotice] = useState('');
+
+  const [dragTaskId, setDragTaskId] = useState<string | null>(null);
+  const [dragOverCol, setDragOverCol] = useState<string | null>(null);
+  const [collapsedColumns, setCollapsedColumns] = useState<Partial<Record<TaskStatus, boolean>>>(() =>
+    loadCollapsedColumns()
+  );
+  const [showNewTask, setShowNewTask] = useState(false);
+  const [showNewProject, setShowNewProject] = useState(false);
+  const [showImportProjects, setShowImportProjects] = useState(false);
+  const [attempts, setAttempts] = useState<TaskAttempt[]>([]);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+
+  // New Project form
+  const [projName, setProjName] = useState('');
+  const [projRepoPath, setProjRepoPath] = useState('');
+  const [projRepoURL, setProjRepoURL] = useState('');
+  const [projAgentId, setProjAgentId] = useState('');
+  const [projProvider, setProjProvider] = useState('shell');
+
+  // New Task form
+  const [taskTitle, setTaskTitle] = useState('');
+  const [taskDesc, setTaskDesc] = useState('');
+  const [taskPriority, setTaskPriority] = useState<TaskPriority>('medium');
+  const [taskStatus, setTaskStatus] = useState<TaskStatus>('todo');
+  const [taskProvider, setTaskProvider] = useState('shell');
+  const [taskLabels, setTaskLabels] = useState('');
+  const [taskParentTaskId, setTaskParentTaskId] = useState('');
+  const [taskParentIssueNum, setTaskParentIssueNum] = useState('');
+  const [taskParentIssueTitle, setTaskParentIssueTitle] = useState('');
+
+  // Task Edit form (inside drawer)
+  const [isEditingTask, setIsEditingTask] = useState(false);
+  const [editTitle, setEditTitle] = useState('');
+  const [editDesc, setEditDesc] = useState('');
+  const [editStatus, setEditStatus] = useState<TaskStatus>('todo');
+  const [editPriority, setEditPriority] = useState<TaskPriority>('medium');
+  const [editProvider, setEditProvider] = useState('shell');
+  const [editAgentId, setEditAgentId] = useState('');
+  const [editLabels, setEditLabels] = useState('');
+  const [editParentTaskId, setEditParentTaskId] = useState('');
+  const [editParentIssueNum, setEditParentIssueNum] = useState('');
+  const [editParentIssueTitle, setEditParentIssueTitle] = useState('');
+
+  // Launch attempt controls
+  const [runAgentId, setRunAgentId] = useState('');
+  const [runProvider, setRunProvider] = useState('shell');
+  const [runModel, setRunModel] = useState('');
+  const [runEffort, setRunEffort] = useState('');
+  const [runPermGate, setRunPermGate] = useState(false);
+
+  const activeKanbanWorkspace = useMemo(
+    () => kanbanWorkspaces.find((w) => w.id === activeKanbanWorkspaceId) || null,
+    [kanbanWorkspaces, activeKanbanWorkspaceId]
+  );
+
+  // If the active workspace was deleted, fall back to default All Tasks view
+  useEffect(() => {
+    if (activeKanbanWorkspaceId && !kanbanWorkspaces.some((w) => w.id === activeKanbanWorkspaceId)) {
+      setActiveKanbanWorkspaceId('');
+      setCelFilter('');
+      setGroupByParent(false);
+    }
+  }, [activeKanbanWorkspaceId, kanbanWorkspaces]);
+
+  const selectKanbanWorkspace = useCallback(
+    (ws: KanbanWorkspace | null) => {
+      if (!ws) {
+        setActiveKanbanWorkspaceId('');
+        setCelFilter('');
+        setGroupByParent(false);
+        return;
+      }
+      setActiveKanbanWorkspaceId(ws.id);
+      setCelFilter(ws.filter_cel || '');
+      setGroupByParent(Boolean(ws.group_by_parent));
+      if (ws.project_id) {
+        onSelectProject(ws.project_id);
+      }
+    },
+    [onSelectProject]
+  );
+
+  const activeColumns = useMemo(() => {
+    const resolved = resolveWorkspaceColumns(activeKanbanWorkspace?.columns);
+    const visible = resolved.filter((c) => !c.hidden);
+    return visible.length > 0 ? visible : DEFAULT_KANBAN_COLUMNS.map((c) => ({ ...c, hidden: false }));
+  }, [activeKanbanWorkspace]);
+
+  const compiledCEL = useMemo(() => compileTaskCEL(celFilter), [celFilter]);
+
+  const effectiveProjectId = activeKanbanWorkspace?.project_id || selectedProjectId;
+
+  const projectScopedTasks = useMemo(
+    () => tasks.filter((t) => !effectiveProjectId || t.project_id === effectiveProjectId),
+    [tasks, effectiveProjectId]
+  );
+
+  const filteredTasks = useMemo(() => {
+    return projectScopedTasks.filter((t) => {
+      if (priorityFilter && t.priority !== priorityFilter) return false;
+      if (search.trim()) {
+        const q = search.toLowerCase();
+        const labelMatch = (t.labels || []).some((l) => l.toLowerCase().includes(q));
+        const issueMatch = t.github_issue_number ? `#${t.github_issue_number}`.includes(q) : false;
+        const parentMatch = (t.parent_issue_title || '').toLowerCase().includes(q);
+        if (
+          !t.title.toLowerCase().includes(q) &&
+          !t.description.toLowerCase().includes(q) &&
+          !labelMatch &&
+          !issueMatch &&
+          !parentMatch
+        ) {
+          return false;
+        }
+      }
+      if (celFilter.trim() && !compiledCEL.error) {
+        if (!evalCompiledCEL(compiledCEL, t)) return false;
+      }
+      return true;
+    });
+  }, [projectScopedTasks, priorityFilter, search, celFilter, compiledCEL]);
+
+  const parentGroups = useMemo(
+    () => (groupByParent ? groupTasksByParent(filteredTasks, projectScopedTasks) : []),
+    [groupByParent, filteredTasks, projectScopedTasks]
+  );
+
+  // Precompute task count badge for each Kanban workspace tab
+  const workspaceCounts = useMemo(() => {
+    const map: Record<string, number> = {};
+    for (const kw of kanbanWorkspaces) {
+      const comp = compileTaskCEL(kw.filter_cel || '');
+      let count = 0;
+      for (const t of tasks) {
+        if (kw.project_id && t.project_id !== kw.project_id) continue;
+        if (kw.filter_cel?.trim() && !comp.error && !evalCompiledCEL(comp, t)) continue;
+        count++;
+      }
+      map[kw.id] = count;
+    }
+    return map;
+  }, [kanbanWorkspaces, tasks]);
+
+  useEffect(() => {
+    if (!selectedTask) {
+      setAttempts([]);
+      setIsEditingTask(false);
+      return;
+    }
+    setRunAgentId(selectedTask.target_agent_id || '');
+    setRunProvider(selectedTask.target_provider || 'shell');
+    setIsEditingTask(false);
+    setEditTitle(selectedTask.title);
+    setEditDesc(selectedTask.description || '');
+    setEditStatus(selectedTask.status);
+    setEditPriority(selectedTask.priority);
+    setEditProvider(selectedTask.target_provider || 'shell');
+    setEditAgentId(selectedTask.target_agent_id || '');
+    setEditLabels((selectedTask.labels || []).join(', '));
+    setEditParentTaskId(selectedTask.parent_task_id || '');
+    setEditParentIssueNum(selectedTask.parent_issue_number ? String(selectedTask.parent_issue_number) : '');
+    setEditParentIssueTitle(selectedTask.parent_issue_title || '');
+    apiFetch<{ attempts: TaskAttempt[] }>(`/api/v1/tasks/${selectedTask.id}/attempts`)
+      .then((res) => setAttempts(res.attempts || []))
+      .catch(() => {});
+  }, [selectedTask?.id, selectedTask?.active_session_id]);
+
+  const openEditForTask = (task: Task) => {
+    onSelectTask(task);
+    setEditTitle(task.title);
+    setEditDesc(task.description || '');
+    setEditStatus(task.status);
+    setEditPriority(task.priority);
+    setEditProvider(task.target_provider || 'shell');
+    setEditAgentId(task.target_agent_id || '');
+    setEditLabels((task.labels || []).join(', '));
+    setEditParentTaskId(task.parent_task_id || '');
+    setEditParentIssueNum(task.parent_issue_number ? String(task.parent_issue_number) : '');
+    setEditParentIssueTitle(task.parent_issue_title || '');
+    setIsEditingTask(true);
+  };
+
+  const handleSaveTaskEdit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedTask || !editTitle.trim()) return;
+    setBusy(true);
+    setError('');
+    try {
+      const parsedParentNum = parseInt(editParentIssueNum.trim(), 10);
+      const updated = await apiFetch<Task>(`/api/v1/tasks/${selectedTask.id}`, {
+        method: 'PUT',
+        body: JSON.stringify({
+          title: editTitle.trim(),
+          description: editDesc,
+          status: editStatus,
+          priority: editPriority,
+          target_provider: editProvider,
+          target_agent_id: editAgentId,
+          labels: editLabels
+            .split(',')
+            .map((s) => s.trim())
+            .filter(Boolean),
+          parent_task_id: editParentTaskId,
+          parent_issue_number: Number.isFinite(parsedParentNum) && parsedParentNum > 0 ? parsedParentNum : 0,
+          parent_issue_title: editParentIssueTitle.trim(),
+        }),
+      });
+      onSelectTask(updated);
+      setIsEditingTask(false);
+      onRefresh();
+    } catch (err: any) {
+      setError(err.message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSaveWorkspace = async (payload: {
+    id?: string;
+    name: string;
+    description: string;
+    project_id: string;
+    github_repo: string;
+    filter_cel: string;
+    group_by_parent: boolean;
+    columns: KanbanColumnConfig[];
+  }) => {
+    setBusy(true);
+    setError('');
+    try {
+      if (payload.id) {
+        const updated = await apiFetch<KanbanWorkspace>(`/api/v1/kanban/workspaces/${payload.id}`, {
+          method: 'PUT',
+          body: JSON.stringify(payload),
+        });
+        onKanbanWorkspacesChange?.((prev) => prev.map((w) => (w.id === updated.id ? updated : w)));
+        setShowWorkspaceModal(false);
+        setEditingWorkspace(null);
+        setActiveKanbanWorkspaceId(updated.id);
+        setCelFilter(updated.filter_cel || '');
+        setGroupByParent(Boolean(updated.group_by_parent));
+        onRefresh();
+      } else {
+        const created = await apiFetch<KanbanWorkspace>('/api/v1/kanban/workspaces', {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        });
+        onKanbanWorkspacesChange?.((prev) => [...prev.filter((w) => w.id !== created.id), created]);
+        setShowWorkspaceModal(false);
+        setEditingWorkspace(null);
+        setActiveKanbanWorkspaceId(created.id);
+        setCelFilter(created.filter_cel || '');
+        setGroupByParent(Boolean(created.group_by_parent));
+        if (created.project_id) {
+          onSelectProject(created.project_id);
+        }
+        onRefresh();
+      }
+    } catch (err: any) {
+      setError(err.message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleDeleteWorkspace = async (id: string) => {
+    setBusy(true);
+    setError('');
+    try {
+      await apiFetch(`/api/v1/kanban/workspaces/${id}`, { method: 'DELETE' });
+      onKanbanWorkspacesChange?.((prev) => prev.filter((w) => w.id !== id));
+      setShowWorkspaceModal(false);
+      setEditingWorkspace(null);
+      if (activeKanbanWorkspaceId === id) {
+        selectKanbanWorkspace(null);
+      }
+      onRefresh();
+    } catch (err: any) {
+      setError(err.message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleQuickSaveWorkspaceFilter = async () => {
+    if (!activeKanbanWorkspace || compiledCEL.error) return;
+    await handleSaveWorkspace({
+      id: activeKanbanWorkspace.id,
+      name: activeKanbanWorkspace.name,
+      description: activeKanbanWorkspace.description || '',
+      project_id: activeKanbanWorkspace.project_id || '',
+      github_repo: activeKanbanWorkspace.github_repo || '',
+      filter_cel: celFilter.trim(),
+      group_by_parent: groupByParent,
+      columns: activeKanbanWorkspace.columns || [],
+    });
+    setNotice(`Workspace「${activeKanbanWorkspace.name}」の設定を保存しました`);
+  };
+
+  const handleCreateProject = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setBusy(true);
+    setError('');
+    try {
+      const p = await apiFetch<Project>('/api/v1/projects', {
+        method: 'POST',
+        body: JSON.stringify({
+          name: projName,
+          repo_path: projRepoPath,
+          repo_url: projRepoURL,
+          agent_id: projAgentId,
+          default_provider: projProvider,
+        }),
+      });
+      setProjName('');
+      setProjRepoPath('');
+      setProjRepoURL('');
+      setShowNewProject(false);
+      onSelectProject(p.id);
+      onRefresh();
+    } catch (err: any) {
+      setError(err.message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const openNewTaskModal = (prefillParent?: { taskId?: string; issueNum?: number; issueTitle?: string }) => {
+    setTaskTitle('');
+    setTaskDesc('');
+    setTaskLabels('');
+    setTaskParentTaskId(prefillParent?.taskId || '');
+    setTaskParentIssueNum(prefillParent?.issueNum ? String(prefillParent.issueNum) : '');
+    setTaskParentIssueTitle(prefillParent?.issueTitle || '');
+    setShowNewTask(true);
+  };
+
+  const handleCreateTask = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const pid = effectiveProjectId || projects[0]?.id;
+    if (!pid) {
+      setError('Create a project first.');
+      return;
+    }
+    setBusy(true);
+    setError('');
+    try {
+      const parsedParentNum = parseInt(taskParentIssueNum.trim(), 10);
+      await apiFetch('/api/v1/tasks', {
+        method: 'POST',
+        body: JSON.stringify({
+          project_id: pid,
+          title: taskTitle,
+          description: taskDesc,
+          priority: taskPriority,
+          status: taskStatus,
+          target_provider: taskProvider,
+          labels: taskLabels
+            .split(',')
+            .map((s) => s.trim())
+            .filter(Boolean),
+          parent_task_id: taskParentTaskId,
+          parent_issue_number: Number.isFinite(parsedParentNum) && parsedParentNum > 0 ? parsedParentNum : 0,
+          parent_issue_title: taskParentIssueTitle.trim(),
+        }),
+      });
+      setTaskTitle('');
+      setTaskDesc('');
+      setTaskLabels('');
+      setTaskParentTaskId('');
+      setTaskParentIssueNum('');
+      setTaskParentIssueTitle('');
+      setShowNewTask(false);
+      onRefresh();
+    } catch (err: any) {
+      setError(err.message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleMove = async (taskId: string, status: TaskStatus) => {
+    try {
+      const updated = await apiFetch<Task>(`/api/v1/tasks/${taskId}/move`, {
+        method: 'POST',
+        body: JSON.stringify({ status, position: 0 }),
+      });
+      if (selectedTask?.id === taskId) onSelectTask(updated);
+      onRefresh();
+    } catch (err: any) {
+      setError(err.message);
+    }
+  };
+
+  const handleDeleteTask = async (taskId: string) => {
+    await apiFetch(`/api/v1/tasks/${taskId}`, { method: 'DELETE' });
+    if (selectedTask?.id === taskId) onSelectTask(null);
+    onRefresh();
+  };
+
+  const handleStartAttempt = async (task: Task) => {
+    setBusy(true);
+    setError('');
+    try {
+      const effectiveProvider = runProvider || task.target_provider || 'shell';
+      const res = await apiFetch<{ task: Task; attempt: TaskAttempt }>(`/api/v1/tasks/${task.id}/attempts`, {
+        method: 'POST',
+        body: JSON.stringify({
+          agent_id: runAgentId || task.target_agent_id,
+          provider: effectiveProvider,
+          model: effectiveProvider === 'shell' ? '' : runModel.trim(),
+          reasoning_effort: effectiveProvider === 'shell' ? '' : runEffort.trim(),
+          require_permission: runPermGate,
+        }),
+      });
+      onSelectTask(res.task);
+      onRefresh();
+    } catch (err: any) {
+      setError(err.message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const activeWorkspace = selectedTask?.active_workspace_id
+    ? workspaces.find((w) => w.id === selectedTask.active_workspace_id)
+    : undefined;
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(KANBAN_COLLAPSED_STORAGE_KEY, JSON.stringify(collapsedColumns));
+    } catch {
+      // ignore storage errors
+    }
+  }, [collapsedColumns]);
+
+  const toggleColumnCollapsed = useCallback((colId: TaskStatus) => {
+    setCollapsedColumns((prev) => {
+      const next = { ...prev };
+      if (next[colId]) {
+        delete next[colId];
+      } else {
+        next[colId] = true;
+      }
+      return next;
+    });
+  }, []);
+
+  const collapsedCount = activeColumns.filter((c) => Boolean(collapsedColumns[c.id])).length;
+  const allColumnsCollapsed = collapsedCount === activeColumns.length;
+
+  const collapseAllColumns = useCallback(() => {
+    const next: Partial<Record<TaskStatus, boolean>> = {};
+    for (const c of activeColumns) {
+      next[c.id] = true;
+    }
+    setCollapsedColumns(next);
+  }, [activeColumns]);
+
+  const expandAllColumns = useCallback(() => {
+    setCollapsedColumns({});
+  }, []);
+
+  const workspaceDirty =
+    Boolean(activeKanbanWorkspace) &&
+    ((activeKanbanWorkspace?.filter_cel || '').trim() !== celFilter.trim() ||
+      Boolean(activeKanbanWorkspace?.group_by_parent) !== groupByParent);
+
+  const renderTaskCard = (t: Task) => (
+    <div
+      key={t.id}
+      draggable
+      onDragStart={() => setDragTaskId(t.id)}
+      onDragEnd={() => {
+        setDragTaskId(null);
+        setDragOverCol(null);
+      }}
+      onClick={() => onSelectTask(t)}
+      className={`p-3 rounded-lg bg-slate-900 border cursor-pointer transition hover:border-indigo-500/60 space-y-2 ${
+        selectedTask?.id === t.id ? 'border-indigo-500 ring-1 ring-indigo-500/40' : 'border-slate-800'
+      }`}
+    >
+      <div className="flex items-start justify-between gap-2">
+        <div className="min-w-0 space-y-0.5">
+          {t.github_issue_number ? (
+            <div className="flex items-center gap-1.5 text-[10px] font-mono text-slate-400">
+              <span
+                className={`inline-block w-1.5 h-1.5 rounded-full ${
+                  t.github_issue_state === 'closed' ? 'bg-purple-400' : 'bg-emerald-400'
+                }`}
+              />
+              <span>#{t.github_issue_number}</span>
+              {t.github_repo && <span className="truncate opacity-70">{t.github_repo}</span>}
+            </div>
+          ) : null}
+          <span className="text-xs font-medium text-slate-100 leading-snug block">{t.title}</span>
+        </div>
+        <div className="flex items-center gap-1 shrink-0">
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              openEditForTask(t);
+            }}
+            title="タスクを編集"
+            className="p-1 rounded text-slate-500 hover:text-indigo-300 hover:bg-slate-800"
+          >
+            <Pencil className="w-3 h-3" />
+          </button>
+          <span className={`text-[10px] px-1.5 py-0.5 rounded capitalize ${PRIORITY_BADGE[t.priority]}`}>
+            {t.priority}
+          </span>
+        </div>
+      </div>
+
+      {!groupByParent && (t.parent_issue_number || t.parent_issue_title) ? (
+        <div className="inline-flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded bg-slate-800/80 text-indigo-300 max-w-full">
+          <Layers className="w-2.5 h-2.5 shrink-0" />
+          <span className="truncate">
+            {t.parent_issue_number ? `#${t.parent_issue_number} ` : ''}
+            {t.parent_issue_title || '親Issue'}
+          </span>
+        </div>
+      ) : null}
+
+      {t.description && <p className="text-[11px] text-slate-400 line-clamp-2">{t.description}</p>}
+
+      <div className="flex flex-wrap items-center justify-between gap-1 pt-1">
+        <div className="flex flex-wrap gap-1">
+          <span className="text-[10px] px-1.5 py-0.5 rounded bg-indigo-500/15 text-indigo-300 font-mono">
+            {t.target_provider}
+          </span>
+          {t.labels?.map((l) => (
+            <span key={l} className="text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-400">
+              {l}
+            </span>
+          ))}
+        </div>
+        {t.active_workspace_id && (
+          <span className="inline-flex items-center gap-0.5 text-[10px] text-emerald-400">
+            <GitBranch className="w-3 h-3" /> active
+          </span>
+        )}
+      </div>
+    </div>
+  );
+
+  return (
+    <div className="flex flex-col h-full gap-3">
+      {/* KANBAN WORKSPACE BAR */}
+      <div
+        data-testid="kanban-workspace-bar"
+        className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-800/90"
+      >
+        <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+          <span className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-400 mr-1">
+            <FolderKanban className="w-3.5 h-3.5 text-indigo-400" />
+            Workspace:
+          </span>
+          <button
+            type="button"
+            data-testid="kanban-workspace-tab-all"
+            onClick={() => selectKanbanWorkspace(null)}
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs border transition ${
+              !activeKanbanWorkspaceId
+                ? 'bg-indigo-600 border-indigo-500 text-white font-medium'
+                : 'bg-slate-900 border-slate-800 text-slate-300 hover:bg-slate-800'
+            }`}
+          >
+            <span>All Tasks</span>
+            <span className="text-[10px] px-1.5 rounded-full bg-black/25">{projectScopedTasks.length}</span>
+          </button>
+
+          {kanbanWorkspaces.map((kw) => {
+            const active = activeKanbanWorkspaceId === kw.id;
+            return (
+              <button
+                key={kw.id}
+                type="button"
+                data-testid={`kanban-workspace-tab-${kw.id}`}
+                onClick={() => selectKanbanWorkspace(kw)}
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs border transition ${
+                  active
+                    ? 'bg-indigo-600 border-indigo-500 text-white font-medium'
+                    : 'bg-slate-900 border-slate-800 text-slate-300 hover:bg-slate-800'
+                }`}
+                title={kw.filter_cel ? `CEL: ${kw.filter_cel}` : kw.description || kw.name}
+              >
+                <span>{kw.name}</span>
+                {kw.filter_cel && <Filter className="w-3 h-3 opacity-75" />}
+                {kw.group_by_parent && <Layers className="w-3 h-3 opacity-75" />}
+                <span className="text-[10px] px-1.5 rounded-full bg-black/25">
+                  {workspaceCounts[kw.id] ?? 0}
+                </span>
+              </button>
+            );
+          })}
+
+          <button
+            type="button"
+            data-testid="kanban-new-workspace-btn"
+            onClick={() => {
+              setEditingWorkspace(null);
+              setShowWorkspaceModal(true);
+            }}
+            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs bg-slate-900 hover:bg-slate-800 border border-dashed border-slate-700 text-indigo-300"
+          >
+            <Plus className="w-3.5 h-3.5" /> Workspace
+          </button>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-1.5">
+          {activeKanbanWorkspace && workspaceDirty && (
+            <button
+              type="button"
+              onClick={handleQuickSaveWorkspaceFilter}
+              disabled={busy || Boolean(compiledCEL.error)}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-600/20 hover:bg-emerald-600/30 border border-emerald-500/40 text-emerald-300 text-xs"
+            >
+              <Save className="w-3.5 h-3.5" /> 変更をWorkspaceに保存
+            </button>
+          )}
+          {activeKanbanWorkspace && (
+            <button
+              type="button"
+              data-testid="kanban-edit-workspace-btn"
+              onClick={() => {
+                setEditingWorkspace(activeKanbanWorkspace);
+                setShowWorkspaceModal(true);
+              }}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-200 text-xs"
+            >
+              <SlidersHorizontal className="w-3.5 h-3.5 text-indigo-400" /> Workspace編集
+            </button>
+          )}
+          <button
+            type="button"
+            data-testid="kanban-github-sync-btn"
+            onClick={() => setShowGitHubSync(true)}
+            disabled={projects.length === 0}
+            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 disabled:opacity-50 border border-slate-700 text-slate-200 text-xs"
+          >
+            <RefreshCw className="w-3.5 h-3.5 text-emerald-400" /> GitHub Issues同期
+          </button>
+        </div>
+      </div>
+
+      {/* CEL FILTER BAR + AUTO-GENERATOR */}
+      <div className="space-y-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="relative flex-1 min-w-[260px]">
+            <Filter className="w-3.5 h-3.5 text-indigo-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+            <input
+              data-testid="kanban-cel-input"
+              value={celFilter}
+              onChange={(e) => setCelFilter(e.target.value)}
+              placeholder='CELフィルタ (例: "bug" in labels && !("wontfix" in labels) / labels.exists(l, l.startsWith("area:")))'
+              className={`w-full pl-8 pr-8 py-1.5 bg-slate-900 border rounded-lg text-xs font-mono text-slate-100 focus:outline-none ${
+                compiledCEL.error
+                  ? 'border-rose-500 focus:border-rose-400'
+                  : celFilter.trim()
+                  ? 'border-indigo-500/70'
+                  : 'border-slate-800 focus:border-indigo-500'
+              }`}
+            />
+            {celFilter && (
+              <button
+                type="button"
+                data-testid="kanban-cel-clear"
+                onClick={() => setCelFilter('')}
+                className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white"
+                title="CELフィルタをクリア"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            )}
+          </div>
+
+          <button
+            type="button"
+            data-testid="kanban-cel-autogen-toggle"
+            onClick={() => setShowCelBuilder((v) => !v)}
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border transition ${
+              showCelBuilder
+                ? 'bg-indigo-600 border-indigo-500 text-white'
+                : 'bg-slate-900 hover:bg-slate-800 border-indigo-500/40 text-indigo-300'
+            }`}
+          >
+            <Sparkles className="w-3.5 h-3.5" /> CEL自動生成
+          </button>
+
+          <button
+            type="button"
+            data-testid="kanban-group-by-parent-toggle"
+            aria-pressed={groupByParent}
+            onClick={() => setGroupByParent((v) => !v)}
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border transition ${
+              groupByParent
+                ? 'bg-emerald-600/25 border-emerald-500/60 text-emerald-200'
+                : 'bg-slate-900 hover:bg-slate-800 border-slate-800 text-slate-300'
+            }`}
+          >
+            <Layers className="w-3.5 h-3.5" /> 親Issue集約
+          </button>
+        </div>
+
+        {compiledCEL.error && (
+          <div
+            data-testid="kanban-cel-error"
+            className="px-3 py-1.5 rounded-lg bg-rose-500/10 border border-rose-500/30 text-rose-300 text-xs font-mono"
+          >
+            CELエラー: {compiledCEL.error}
+          </div>
+        )}
+
+        {showCelBuilder && (
+          <KanbanCelBuilder tasks={projectScopedTasks} value={celFilter} onChange={setCelFilter} />
+        )}
+      </div>
+
+      {/* Main Toolbar */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-2">
+          <select
+            value={selectedProjectId}
+            onChange={(e) => onSelectProject(e.target.value)}
+            className="bg-slate-900 border border-slate-700 rounded-lg px-3 py-1.5 text-sm text-slate-100"
+          >
+            <option value="">All Projects ({projects.length})</option>
+            {projects.map((p) => (
+              <option key={p.id} value={p.id}>
+                {p.name}
+              </option>
+            ))}
+          </select>
+          <button
+            onClick={() => setShowNewProject(true)}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium border border-slate-700"
+          >
+            <FolderPlus className="w-3.5 h-3.5" /> New Project
+          </button>
+          <button
+            onClick={() => setShowImportProjects(true)}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium border border-slate-700"
+            title="Antigravity / Codex / Claude Code のプロジェクトをインポート"
+          >
+            <Download className="w-3.5 h-3.5 text-emerald-400" /> Import
+          </button>
+
+          <div className="relative">
+            <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+            <input
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="Filter tasks..."
+              className="pl-8 pr-3 py-1.5 bg-slate-900 border border-slate-800 rounded-lg text-xs text-slate-200 w-44 focus:outline-none focus:border-indigo-500"
+            />
+          </div>
+
+          <select
+            value={priorityFilter}
+            onChange={(e) => setPriorityFilter(e.target.value)}
+            className="bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-1.5 text-xs text-slate-300"
+          >
+            <option value="">All Priorities</option>
+            <option value="urgent">Urgent</option>
+            <option value="high">High</option>
+            <option value="medium">Medium</option>
+            <option value="low">Low</option>
+          </select>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          {projects.length > 0 && viewMode === 'kanban' && !groupByParent && (
+            <div className="flex items-center gap-1.5">
+              {collapsedCount > 0 && !allColumnsCollapsed && (
+                <button
+                  type="button"
+                  onClick={expandAllColumns}
+                  data-testid="kanban-expand-all"
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-slate-300 hover:text-white text-xs border border-slate-800 transition"
+                  title="すべてのカラムを展開"
+                >
+                  <ChevronsUpDown className="w-3.5 h-3.5 text-indigo-400" />
+                  <span>すべて展開 ({collapsedCount})</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={allColumnsCollapsed ? expandAllColumns : collapseAllColumns}
+                data-testid="kanban-toggle-all"
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-slate-300 hover:text-white text-xs border border-slate-800 transition"
+                title={allColumnsCollapsed ? 'すべてのカラムを展開' : 'すべてのカラムを折りたたむ'}
+              >
+                {allColumnsCollapsed ? (
+                  <>
+                    <ChevronsUpDown className="w-3.5 h-3.5 text-indigo-400" />
+                    <span>すべて展開</span>
+                  </>
+                ) : (
+                  <>
+                    <ChevronsDownUp className="w-3.5 h-3.5 text-slate-400" />
+                    <span>すべて折りたたむ</span>
+                  </>
+                )}
+              </button>
+            </div>
+          )}
+          <div className="flex bg-slate-900 p-1 rounded-lg border border-slate-800">
+            <button
+              onClick={() => setViewMode('kanban')}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded text-xs ${
+                viewMode === 'kanban' ? 'bg-indigo-600 text-white font-medium' : 'text-slate-400 hover:text-white'
+              }`}
+            >
+              <LayoutGrid className="w-3.5 h-3.5" /> Kanban
+            </button>
+            <button
+              onClick={() => setViewMode('list')}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded text-xs ${
+                viewMode === 'list' ? 'bg-indigo-600 text-white font-medium' : 'text-slate-400 hover:text-white'
+              }`}
+            >
+              <List className="w-3.5 h-3.5" /> Task List
+            </button>
+          </div>
+          <button
+            onClick={() => openNewTaskModal()}
+            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium shadow-lg shadow-indigo-900/30"
+          >
+            <Plus className="w-4 h-4" /> New Task
+          </button>
+        </div>
+      </div>
+
+      {notice && (
+        <div className="p-2.5 rounded-lg bg-emerald-500/10 border border-emerald-500/30 text-emerald-300 text-xs flex justify-between">
+          <span>{notice}</span>
+          <button onClick={() => setNotice('')}>✕</button>
+        </div>
+      )}
+
+      {error && (
+        <div className="p-2.5 rounded-lg bg-rose-500/10 border border-rose-500/30 text-rose-300 text-xs flex justify-between">
+          <span>{error}</span>
+          <button onClick={() => setError('')}>✕</button>
+        </div>
+      )}
+
+      {projects.length === 0 && (
+        <div className="p-8 text-center rounded-xl border border-dashed border-slate-800 bg-slate-900/40 space-y-3">
+          <div className="text-slate-200 font-medium">Create your first Project to start orchestrating agents</div>
+          <p className="text-xs text-slate-400 max-w-md mx-auto">
+            Each project links a repository on your mTLS-connected Agent to coding agent sessions and Kanban cards.
+          </p>
+          <div className="flex flex-wrap items-center justify-center gap-2">
+            <button
+              onClick={() => setShowImportProjects(true)}
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium"
+            >
+              <Download className="w-4 h-4" /> Import from Antigravity / Codex
+            </button>
+            <button
+              onClick={() => setShowNewProject(true)}
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium"
+            >
+              <FolderPlus className="w-4 h-4" /> Create First Project
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* KANBAN BOARD VIEW - FLAT */}
+      {projects.length > 0 && viewMode === 'kanban' && !groupByParent && (
+        <div
+          data-testid="kanban-board"
+          className="flex flex-col lg:flex-row gap-3 flex-1 min-h-0 overflow-x-auto pb-2"
+        >
+          {activeColumns.map((col) => {
+            const colTasks = filteredTasks.filter((t) => t.status === col.id);
+            const isCollapsed = Boolean(collapsedColumns[col.id]);
+            const isDragTarget = dragOverCol === col.id && dragTaskId !== null;
+            return (
+              <div
+                key={col.id}
+                data-testid={`kanban-col-${col.id}`}
+                data-collapsed={isCollapsed ? 'true' : 'false'}
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  if (dragOverCol !== col.id) setDragOverCol(col.id);
+                }}
+                onDragLeave={(e) => {
+                  if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                    setDragOverCol((prev) => (prev === col.id ? null : prev));
+                  }
+                }}
+                onDrop={() => {
+                  if (dragTaskId) {
+                    handleMove(dragTaskId, col.id);
+                    setDragTaskId(null);
+                  }
+                  setDragOverCol(null);
+                }}
+                className={`flex flex-col rounded-xl border ${col.accent} transition-colors duration-150 ${
+                  isDragTarget
+                    ? 'ring-2 ring-indigo-500/70 bg-indigo-500/10'
+                    : isCollapsed
+                    ? 'bg-slate-900/35 hover:bg-slate-900/65'
+                    : 'bg-slate-900/50'
+                } ${
+                  isCollapsed
+                    ? 'lg:w-12 lg:flex-none lg:min-h-[340px]'
+                    : 'lg:flex-1 lg:min-w-[180px] xl:min-w-[210px] min-h-[140px] lg:min-h-[340px] p-2.5 gap-2'
+                }`}
+              >
+                {isCollapsed ? (
+                  <button
+                    type="button"
+                    onClick={() => toggleColumnCollapsed(col.id)}
+                    aria-expanded={false}
+                    aria-controls={`kanban-col-body-${col.id}`}
+                    aria-label={`${col.label} を展開 (${colTasks.length}件)`}
+                    title={`${col.label} を展開 (${colTasks.length}件)`}
+                    data-testid={`kanban-col-toggle-${col.id}`}
+                    className="w-full h-full flex flex-row lg:flex-col items-center justify-between lg:justify-start gap-2 px-3 py-2 lg:px-1.5 lg:py-3 text-left cursor-pointer rounded-xl focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
+                  >
+                    <span className="inline-flex lg:flex-col items-center gap-2 min-w-0">
+                      <ChevronRight className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                      <span className="hidden lg:inline-flex text-[11px] px-1.5 py-0.5 rounded-full bg-slate-800 text-slate-300 shrink-0">
+                        {colTasks.length}
+                      </span>
+                      <span className="text-xs font-semibold text-slate-300 lg:[writing-mode:vertical-rl] lg:tracking-wide whitespace-nowrap">
+                        {col.label}
+                      </span>
+                    </span>
+                    <span className="lg:hidden text-[11px] px-1.5 py-0.5 rounded-full bg-slate-800 text-slate-300 shrink-0">
+                      {colTasks.length}
+                    </span>
+                  </button>
+                ) : (
+                  <>
+                    <div className="flex items-center justify-between gap-1 px-1 pb-1 border-b border-slate-800/80">
+                      <button
+                        type="button"
+                        onClick={() => toggleColumnCollapsed(col.id)}
+                        aria-expanded={true}
+                        aria-controls={`kanban-col-body-${col.id}`}
+                        aria-label={`${col.label} を折りたたむ`}
+                        title={`${col.label} を折りたたむ`}
+                        data-testid={`kanban-col-toggle-${col.id}`}
+                        className="flex items-center gap-1.5 min-w-0 flex-1 text-left group py-0.5 rounded hover:text-white focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
+                      >
+                        <ChevronDown className="w-3.5 h-3.5 text-slate-400 group-hover:text-slate-200 shrink-0 transition-colors" />
+                        <span className="text-xs font-semibold text-slate-200 group-hover:text-white truncate">
+                          {col.label}
+                        </span>
+                      </button>
+                      <span className="text-[11px] px-1.5 py-0.5 rounded-full bg-slate-800 text-slate-400 shrink-0">
+                        {colTasks.length}
+                      </span>
+                    </div>
+                    <div
+                      id={`kanban-col-body-${col.id}`}
+                      data-testid={`kanban-col-body-${col.id}`}
+                      className="flex-1 space-y-2 overflow-y-auto"
+                    >
+                      {colTasks.map(renderTaskCard)}
+                    </div>
+                  </>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      {/* KANBAN BOARD VIEW - PARENT ISSUE AGGREGATED SWIMLANES */}
+      {projects.length > 0 && viewMode === 'kanban' && groupByParent && (
+        <div data-testid="kanban-parent-board" className="space-y-4 pb-4">
+          {parentGroups.length === 0 ? (
+            <div className="p-8 text-center rounded-xl border border-dashed border-slate-800 text-slate-500 text-xs">
+              条件に一致するタスクがありません。
+            </div>
+          ) : (
+            parentGroups.map((group) => {
+              const isCollapsed = Boolean(collapsedParentGroups[group.key]);
+              return (
+                <div
+                  key={group.key}
+                  data-testid={`parent-group-${group.key}`}
+                  className="rounded-xl border border-slate-800 bg-slate-900/45 overflow-hidden"
+                >
+                  {/* Parent Issue Group Header */}
+                  <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 bg-slate-900/90 border-b border-slate-800">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <button
+                        type="button"
+                        data-testid={`parent-group-toggle-${group.key}`}
+                        onClick={() =>
+                          setCollapsedParentGroups((prev) => ({ ...prev, [group.key]: !prev[group.key] }))
+                        }
+                        className="p-1 rounded hover:bg-slate-800 text-slate-400 hover:text-white"
+                      >
+                        {isCollapsed ? <ChevronRight className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
+                      </button>
+                      <Layers className={`w-4 h-4 shrink-0 ${group.isStandalone ? 'text-slate-500' : 'text-indigo-400'}`} />
+                      {group.issueNumber && (
+                        <span className="text-xs font-mono px-1.5 py-0.5 rounded bg-indigo-500/20 text-indigo-300 shrink-0">
+                          #{group.issueNumber}
+                        </span>
+                      )}
+                      {group.parentTask ? (
+                        <button
+                          type="button"
+                          onClick={() => onSelectTask(group.parentTask!)}
+                          className="text-sm font-semibold text-white hover:text-indigo-300 truncate text-left"
+                        >
+                          {group.title}
+                        </button>
+                      ) : (
+                        <span className="text-sm font-semibold text-slate-200 truncate">{group.title}</span>
+                      )}
+                      {group.issueUrl && (
+                        <a
+                          href={group.issueUrl}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="text-slate-400 hover:text-indigo-300 shrink-0"
+                          title="GitHub Issue を開く"
+                        >
+                          <ExternalLink className="w-3.5 h-3.5" />
+                        </a>
+                      )}
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-3">
+                      <div className="flex items-center gap-2">
+                        <div className="w-24 h-1.5 rounded-full bg-slate-800 overflow-hidden">
+                          <div
+                            className="h-full bg-emerald-500 transition-all duration-200"
+                            style={{ width: `${group.progressPercent}%` }}
+                          />
+                        </div>
+                        <span className="text-xs font-mono text-emerald-300">
+                          {group.doneCount}/{group.totalCount} ({group.progressPercent}%)
+                        </span>
+                      </div>
+                      {!group.isStandalone && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            openNewTaskModal({
+                              taskId: group.parentTask?.id,
+                              issueNum: group.issueNumber,
+                              issueTitle: group.title,
+                            })
+                          }
+                          className="inline-flex items-center gap-1 px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 text-[11px]"
+                        >
+                          <Plus className="w-3 h-3" /> 子タスク追加
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Swimlane Columns */}
+                  {!isCollapsed && (
+                    <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-5 gap-2.5 p-3">
+                      {activeColumns.map((col) => {
+                        const laneKey = `${group.key}:${col.id}`;
+                        const colTasks = group.children.filter((t) => t.status === col.id);
+                        const isDragTarget = dragOverCol === laneKey && dragTaskId !== null;
+                        return (
+                          <div
+                            key={col.id}
+                            data-testid={`parent-lane-col-${col.id}`}
+                            onDragOver={(e) => {
+                              e.preventDefault();
+                              if (dragOverCol !== laneKey) setDragOverCol(laneKey);
+                            }}
+                            onDragLeave={(e) => {
+                              if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                                setDragOverCol((prev) => (prev === laneKey ? null : prev));
+                              }
+                            }}
+                            onDrop={() => {
+                              if (dragTaskId) {
+                                handleMove(dragTaskId, col.id);
+                                setDragTaskId(null);
+                              }
+                              setDragOverCol(null);
+                            }}
+                            className={`rounded-lg border ${col.accent} p-2 min-h-[110px] space-y-2 transition-colors ${
+                              isDragTarget ? 'ring-2 ring-indigo-500/70 bg-indigo-500/10' : 'bg-slate-950/50'
+                            }`}
+                          >
+                            <div className="flex items-center justify-between text-[11px] text-slate-400 px-1 pb-1 border-b border-slate-800/70">
+                              <span className="font-medium text-slate-300">{col.label}</span>
+                              <span className="px-1.5 rounded-full bg-slate-800 text-[10px]">{colTasks.length}</span>
+                            </div>
+                            <div className="space-y-2">{colTasks.map(renderTaskCard)}</div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              );
+            })
+          )}
+        </div>
+      )}
+
+      {/* TASK LIST VIEW */}
+      {projects.length > 0 && viewMode === 'list' && (
+        <div className="rounded-xl border border-slate-800 bg-slate-900/50 overflow-hidden">
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-xs">
+              <thead className="bg-slate-900 text-slate-400 border-b border-slate-800">
+                <tr>
+                  <th className="px-4 py-2.5 font-medium">Task</th>
+                  <th className="px-4 py-2.5 font-medium">Status</th>
+                  <th className="px-4 py-2.5 font-medium">Priority</th>
+                  <th className="px-4 py-2.5 font-medium">Provider</th>
+                  <th className="px-4 py-2.5 font-medium text-right">Actions</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-800/80">
+                {groupByParent
+                  ? parentGroups.map((group) => (
+                      <Fragment key={group.key}>
+                        <tr
+                          data-testid={`parent-list-group-${group.key}`}
+                          className="bg-slate-900/90 text-slate-200 font-medium"
+                        >
+                          <td colSpan={5} className="px-4 py-2">
+                            <div className="flex items-center justify-between gap-2">
+                              <div className="flex items-center gap-2">
+                                <Layers className="w-3.5 h-3.5 text-indigo-400" />
+                                {group.issueNumber && (
+                                  <span className="font-mono text-[11px] px-1.5 py-0.5 rounded bg-indigo-500/20 text-indigo-300">
+                                    #{group.issueNumber}
+                                  </span>
+                                )}
+                                <span>{group.title}</span>
+                              </div>
+                              <span className="font-mono text-[11px] text-emerald-300">
+                                {group.doneCount}/{group.totalCount} ({group.progressPercent}%)
+                              </span>
+                            </div>
+                          </td>
+                        </tr>
+                        {group.children.map((t) => (
+                          <tr
+                            key={t.id}
+                            onClick={() => onSelectTask(t)}
+                            className="hover:bg-slate-800/40 cursor-pointer"
+                          >
+                            <td className="px-4 py-3 pl-9">
+                              <div className="font-medium text-slate-100">
+                                {t.github_issue_number ? `#${t.github_issue_number} ` : ''}
+                                {t.title}
+                              </div>
+                              {t.description && <div className="text-slate-500 truncate max-w-md">{t.description}</div>}
+                            </td>
+                            <td className="px-4 py-3" onClick={(e) => e.stopPropagation()}>
+                              <select
+                                value={t.status}
+                                onChange={(e) => handleMove(t.id, e.target.value as TaskStatus)}
+                                className="bg-slate-950 border border-slate-700 rounded px-2 py-1 text-xs"
+                              >
+                                {activeColumns.map((c) => (
+                                  <option key={c.id} value={c.id}>
+                                    {c.label}
+                                  </option>
+                                ))}
+                              </select>
+                            </td>
+                            <td className="px-4 py-3">
+                              <span className={`px-2 py-0.5 rounded capitalize ${PRIORITY_BADGE[t.priority]}`}>
+                                {t.priority}
+                              </span>
+                            </td>
+                            <td className="px-4 py-3 font-mono text-indigo-300">{t.target_provider}</td>
+                            <td className="px-4 py-3 text-right" onClick={(e) => e.stopPropagation()}>
+                              <div className="inline-flex items-center gap-1.5">
+                                <button
+                                  onClick={() => openEditForTask(t)}
+                                  className="p-1 rounded text-slate-400 hover:text-indigo-300"
+                                  title="編集"
+                                >
+                                  <Pencil className="w-3.5 h-3.5" />
+                                </button>
+                                <button
+                                  onClick={() => handleStartAttempt(t)}
+                                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-indigo-600 hover:bg-indigo-500 text-white"
+                                >
+                                  <Play className="w-3 h-3" /> Run
+                                </button>
+                                <button
+                                  onClick={() => handleDeleteTask(t.id)}
+                                  className="p-1 rounded text-slate-500 hover:text-rose-400"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
+                            </td>
+                          </tr>
+                        ))}
+                      </Fragment>
+                    ))
+                  : filteredTasks.map((t) => (
+                      <tr
+                        key={t.id}
+                        onClick={() => onSelectTask(t)}
+                        className="hover:bg-slate-800/40 cursor-pointer"
+                      >
+                        <td className="px-4 py-3">
+                          <div className="font-medium text-slate-100">
+                            {t.github_issue_number ? `#${t.github_issue_number} ` : ''}
+                            {t.title}
+                          </div>
+                          {t.description && <div className="text-slate-500 truncate max-w-md">{t.description}</div>}
+                        </td>
+                        <td className="px-4 py-3" onClick={(e) => e.stopPropagation()}>
+                          <select
+                            value={t.status}
+                            onChange={(e) => handleMove(t.id, e.target.value as TaskStatus)}
+                            className="bg-slate-950 border border-slate-700 rounded px-2 py-1 text-xs"
+                          >
+                            {activeColumns.map((c) => (
+                              <option key={c.id} value={c.id}>
+                                {c.label}
+                              </option>
+                            ))}
+                          </select>
+                        </td>
+                        <td className="px-4 py-3">
+                          <span className={`px-2 py-0.5 rounded capitalize ${PRIORITY_BADGE[t.priority]}`}>
+                            {t.priority}
+                          </span>
+                        </td>
+                        <td className="px-4 py-3 font-mono text-indigo-300">{t.target_provider}</td>
+                        <td className="px-4 py-3 text-right" onClick={(e) => e.stopPropagation()}>
+                          <div className="inline-flex items-center gap-1.5">
+                            <button
+                              onClick={() => openEditForTask(t)}
+                              className="p-1 rounded text-slate-400 hover:text-indigo-300"
+                              title="編集"
+                            >
+                              <Pencil className="w-3.5 h-3.5" />
+                            </button>
+                            <button
+                              onClick={() => handleStartAttempt(t)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-indigo-600 hover:bg-indigo-500 text-white"
+                            >
+                              <Play className="w-3 h-3" /> Run
+                            </button>
+                            <button
+                              onClick={() => handleDeleteTask(t.id)}
+                              className="p-1 rounded text-slate-500 hover:text-rose-400"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    ))}
+                {filteredTasks.length === 0 && (
+                  <tr>
+                    <td colSpan={5} className="px-4 py-10 text-center text-slate-500">
+                      No tasks match your filters.
+                    </td>
+                  </tr>
+                )}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {/* VIBE KANBAN + PASEO SPLIT STUDIO DRAWER (WITH FULL TASK EDITING) */}
+      {selectedTask && (
+        <div
+          className="fixed inset-0 z-40 bg-black/60 backdrop-blur-xs flex justify-end"
+          onClick={() => onSelectTask(null)}
+        >
+          <div
+            className="w-full max-w-4xl bg-slate-950 border-l border-slate-800 h-full flex flex-col p-5 gap-4 overflow-y-auto"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div className="space-y-1 flex-1 min-w-0">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className={`text-[10px] px-2 py-0.5 rounded capitalize ${PRIORITY_BADGE[selectedTask.priority]}`}>
+                    {selectedTask.priority}
+                  </span>
+                  <select
+                    value={selectedTask.status}
+                    onChange={(e) => handleMove(selectedTask.id, e.target.value as TaskStatus)}
+                    className="bg-slate-900 border border-slate-700 rounded px-2 py-0.5 text-xs"
+                  >
+                    {DEFAULT_KANBAN_COLUMNS.map((c) => (
+                      <option key={c.id} value={c.id}>
+                        {c.label}
+                      </option>
+                    ))}
+                  </select>
+                  {selectedTask.github_issue_number ? (
+                    <a
+                      href={selectedTask.github_issue_url || '#'}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="inline-flex items-center gap-1 text-[11px] font-mono px-2 py-0.5 rounded bg-slate-900 border border-slate-700 text-indigo-300 hover:border-indigo-500"
+                    >
+                      <span>
+                        {selectedTask.github_repo ? `${selectedTask.github_repo}#` : '#'}
+                        {selectedTask.github_issue_number}
+                      </span>
+                      <ExternalLink className="w-3 h-3" />
+                    </a>
+                  ) : null}
+                  {selectedTask.parent_issue_number ? (
+                    <span className="inline-flex items-center gap-1 text-[11px] px-2 py-0.5 rounded bg-indigo-500/15 text-indigo-300">
+                      <Layers className="w-3 h-3" /> 親Issue #{selectedTask.parent_issue_number}
+                      {selectedTask.parent_issue_title ? `: ${selectedTask.parent_issue_title}` : ''}
+                    </span>
+                  ) : null}
+                </div>
+                <h2 className="text-lg font-semibold text-white">{selectedTask.title}</h2>
+                {selectedTask.description && !isEditingTask && (
+                  <p className="text-xs text-slate-400 whitespace-pre-wrap">{selectedTask.description}</p>
+                )}
+                {!isEditingTask && selectedTask.labels?.length > 0 && (
+                  <div className="flex flex-wrap gap-1 pt-1">
+                    {selectedTask.labels.map((l) => (
+                      <span key={l} className="text-[10px] px-2 py-0.5 rounded bg-slate-800 text-slate-300">
+                        {l}
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  data-testid="task-edit-toggle-btn"
+                  onClick={() => setIsEditingTask((v) => !v)}
+                  className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs border transition ${
+                    isEditingTask
+                      ? 'bg-indigo-600 border-indigo-500 text-white'
+                      : 'bg-slate-900 hover:bg-slate-800 border-slate-700 text-slate-200'
+                  }`}
+                >
+                  <Pencil className="w-3.5 h-3.5" /> {isEditingTask ? '編集を閉じる' : '編集'}
+                </button>
+                <button
+                  onClick={() => handleDeleteTask(selectedTask.id)}
+                  className="p-1.5 rounded-lg bg-slate-900 hover:bg-rose-950 text-slate-400 hover:text-rose-400"
+                  title="Delete task"
+                >
+                  <Trash2 className="w-4 h-4" />
+                </button>
+                <button
+                  data-testid="task-drawer-close"
+                  onClick={() => onSelectTask(null)}
+                  className="p-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-slate-300"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+
+            {/* Inline Task Editor */}
+            {isEditingTask && (
+              <form
+                data-testid="task-edit-form"
+                onSubmit={handleSaveTaskEdit}
+                className="p-4 rounded-xl bg-slate-900 border border-indigo-500/40 space-y-3"
+              >
+                <div>
+                  <label className="block text-xs text-slate-400 mb-1">タイトル *</label>
+                  <input
+                    required
+                    data-testid="task-edit-title"
+                    value={editTitle}
+                    onChange={(e) => setEditTitle(e.target.value)}
+                    className="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-1.5 text-sm text-white"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs text-slate-400 mb-1">説明 / プロンプト</label>
+                  <textarea
+                    rows={3}
+                    data-testid="task-edit-description"
+                    value={editDesc}
+                    onChange={(e) => setEditDesc(e.target.value)}
+                    className="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-1.5 text-xs text-slate-100"
+                  />
+                </div>
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                  <div>
+                    <label className="block text-xs text-slate-400 mb-1">カラム</label>
+                    <select
+                      data-testid="task-edit-status"
+                      value={editStatus}
+                      onChange={(e) => setEditStatus(e.target.value as TaskStatus)}
+                      className="w-full bg-slate-950 border border-slate-700 rounded-lg px-2 py-1.5 text-xs"
+                    >
+                      {DEFAULT_KANBAN_COLUMNS.map((c) => (
+                        <option key={c.id} value={c.id}>
+                          {c.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-xs text-slate-400 mb-1">優先度</label>
+                    <select
+                      data-testid="task-edit-priority"
+                      value={editPriority}
+                      onChange={(e) => setEditPriority(e.target.value as TaskPriority)}
+                      className="w-full bg-slate-950 border border-slate-700 rounded-lg px-2 py-1.5 text-xs"
+                    >
+                      <option value="low">Low</option>
+                      <option value="medium">Medium</option>
+                      <option value="high">High</option>
+                      <option value="urgent">Urgent</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-xs text-slate-400 mb-1">Provider</label>
+                    <select
+                      value={editProvider}
+                      onChange={(e) => setEditProvider(e.target.value)}
+                      className="w-full bg-slate-950 border border-slate-700 rounded-lg px-2 py-1.5 text-xs"
+                    >
+                      <option value="shell">shell</option>
+                      <option value="claude">claude</option>
+                      <option value="codex">codex</option>
+                      <option value="opencode">opencode</option>
+                      <option value="agy">agy</option>
+                      <option value="copilot">copilot</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-xs text-slate-400 mb-1">Agent</label>
+                    <select
+                      value={editAgentId}
+                      onChange={(e) => setEditAgentId(e.target.value)}
+                      className="w-full bg-slate-950 border border-slate-700 rounded-lg px-2 py-1.5 text-xs"
+                    >
+                      <option value="">Auto</option>
+                      {agents
+                        .filter((a) => a.status !== 'revoked')
+                        .map((a) => (
+                          <option key={a.id} value={a.id}>
+                            {a.name}
+                          </option>
+                        ))}
+                    </select>
+                  </div>
+                </div>
+                <div>
+                  <label className="block text-xs text-slate-400 mb-1">タグ / Labels (カンマ区切り)</label>
+                  <input
+                    data-testid="task-edit-labels"
+                    value={editLabels}
+                    onChange={(e) => setEditLabels(e.target.value)}
+                    placeholder="bug, area:frontend"
+                    className="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-1.5 text-xs"
+                  />
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                  <div>
+                    <label className="block text-xs text-slate-400 mb-1">親タスク（ボード内）</label>
+                    <select
+                      value={editParentTaskId}
+                      onChange={(e) => setEditParentTaskId(e.target.value)}
+                      className="w-full bg-slate-950 border border-slate-700 rounded-lg px-2 py-1.5 text-xs"
+                    >
+                      <option value="">なし</option>
+                      {tasks
+                        .filter((other) => other.id !== selectedTask.id)
+                        .map((other) => (
+                          <option key={other.id} value={other.id}>
+                            {other.github_issue_number ? `#${other.github_issue_number} ` : ''}
+                            {other.title}
+                          </option>
+                        ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-xs text-slate-400 mb-1">親Issue番号 (GitHub)</label>
+                    <input
+                      type="number"
+                      min={0}
+                      value={editParentIssueNum}
+                      onChange={(e) => setEditParentIssueNum(e.target.value)}
+                      placeholder="例: 42"
+                      className="w-full bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs font-mono"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs text-slate-400 mb-1">親Issueタイトル</label>
+                    <input
+                      value={editParentIssueTitle}
+                      onChange={(e) => setEditParentIssueTitle(e.target.value)}
+                      placeholder="例: Epic: Auth Redesign"
+                      className="w-full bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs"
+                    />
+                  </div>
+                </div>
+                <div className="flex justify-end gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => setIsEditingTask(false)}
+                    className="px-3 py-1.5 text-xs text-slate-400"
+                  >
+                    キャンセル
+                  </button>
+                  <button
+                    type="submit"
+                    data-testid="task-edit-save-btn"
+                    disabled={busy}
+                    className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium"
+                  >
+                    <Save className="w-3.5 h-3.5" /> 保存
+                  </button>
+                </div>
+              </form>
+            )}
+
+            {/* Run Agent Attempt Launcher */}
+            <div className="p-3 rounded-xl bg-slate-900/90 border border-slate-800 flex flex-wrap items-center gap-2.5">
+              <div className="flex items-center gap-1.5 text-xs text-slate-300">
+                <Cpu className="w-4 h-4 text-indigo-400" />
+                <select
+                  value={runAgentId}
+                  onChange={(e) => setRunAgentId(e.target.value)}
+                  className="bg-slate-950 border border-slate-700 rounded px-2 py-1 text-xs"
+                >
+                  <option value="">Auto-select online agent</option>
+                  {agents
+                    .filter((a) => a.status !== 'revoked')
+                    .map((a) => (
+                      <option key={a.id} value={a.id}>
+                        {a.name} ({a.status})
+                      </option>
+                    ))}
+                </select>
+              </div>
+              <select
+                value={runProvider}
+                onChange={(e) => {
+                  setRunProvider(e.target.value);
+                  setRunModel('');
+                  setRunEffort('');
+                }}
+                className="bg-slate-950 border border-slate-700 rounded px-2 py-1 text-xs"
+              >
+                <option value="shell">shell (Built-in)</option>
+                <option value="claude">claude</option>
+                <option value="codex">codex</option>
+                <option value="opencode">opencode</option>
+                <option value="agy">agy (Antigravity)</option>
+                <option value="copilot">copilot</option>
+              </select>
+              <ModelSelect
+                provider={runProvider}
+                agentId={
+                  runAgentId ||
+                  selectedTask.target_agent_id ||
+                  agents.find((a) => a.status === 'online')?.id
+                }
+                value={runModel}
+                effort={runEffort}
+                onChange={(nextModel, nextEffort) => {
+                  setRunModel(nextModel);
+                  setRunEffort(nextEffort);
+                }}
+              />
+              <label className="flex items-center gap-1 text-xs text-slate-400 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={runPermGate}
+                  onChange={(e) => setRunPermGate(e.target.checked)}
+                />
+                Approval gate
+              </label>
+              <button
+                onClick={() => handleStartAttempt(selectedTask)}
+                disabled={busy}
+                className="ml-auto inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white text-xs font-medium"
+              >
+                <Play className="w-3.5 h-3.5" /> Launch Agent Attempt
+              </button>
+            </div>
+
+            {attempts.length > 0 && (
+              <div className="flex flex-wrap gap-2 text-[11px]">
+                {attempts.map((a) => (
+                  <span
+                    key={a.id}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-slate-900 border border-slate-800 text-slate-300"
+                  >
+                    <Clock className="w-3 h-3 text-slate-500" />
+                    <span className="font-mono text-indigo-300">{a.branch}</span>
+                    <span>• {a.provider}</span>
+                    <span className="text-emerald-400">({a.status})</span>
+                  </span>
+                ))}
+              </div>
+            )}
+
+            <div className="flex-1 min-h-[420px]">
+              {activeWorkspace ? (
+                <WorkspaceStudio
+                  workspace={activeWorkspace}
+                  taskId={selectedTask.id}
+                  initialSessionId={selectedTask.active_session_id}
+                  liveEvents={liveEvents}
+                  syncGeneration={syncGeneration}
+                />
+              ) : (
+                <div className="h-full flex flex-col items-center justify-center rounded-xl border border-dashed border-slate-800 text-slate-500 text-xs p-8 text-center gap-2">
+                  <GitBranch className="w-6 h-6 text-slate-600" />
+                  <div>No agent session attached yet.</div>
+                  <div>Click &ldquo;Launch Agent Attempt&rdquo; above to start an agent for this task!</div>
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* NEW PROJECT MODAL */}
+      {showNewProject && (
+        <div className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4" onClick={() => setShowNewProject(false)}>
+          <form
+            onSubmit={handleCreateProject}
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-lg max-h-[90dvh] overflow-y-auto bg-slate-900 border border-slate-700 rounded-xl p-5 space-y-3"
+          >
+            <h3 className="text-base font-semibold text-white">Create Project</h3>
+            <div>
+              <label className="block text-xs text-slate-400 mb-1">Project Name</label>
+              <input
+                required
+                value={projName}
+                onChange={(e) => setProjName(e.target.value)}
+                placeholder="vibe-planet"
+                className="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-sm"
+              />
+            </div>
+            <LocalPathPicker
+              label="Local Repo Path on Agent (optional)"
+              value={projRepoPath}
+              onChange={setProjRepoPath}
+              onSelectFolderName={(name) => {
+                if (!projName.trim()) setProjName(name);
+              }}
+              agents={agents}
+              selectedAgentId={projAgentId}
+              placeholder="/workspace/my-repo (leave empty for managed repo)"
+            />
+            <div>
+              <label className="block text-xs text-slate-400 mb-1">HTTPS Git Repo URL (optional)</label>
+              <input
+                value={projRepoURL}
+                onChange={(e) => setProjRepoURL(e.target.value)}
+                placeholder="https://github.com/org/repo.git"
+                className="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-sm font-mono"
+              />
+            </div>
+            <div className="grid grid-cols-2 gap-2">
+              <div>
+                <label className="block text-xs text-slate-400 mb-1">Default Agent</label>
+                <select
+                  value={projAgentId}
+                  onChange={(e) => setProjAgentId(e.target.value)}
+                  className="w-full bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-2 text-xs"
+                >
+                  <option value="">Auto</option>
+                  {agents.map((a) => (
+                    <option key={a.id} value={a.id}>
+                      {a.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs text-slate-400 mb-1">Default Provider</label>
+                <select
+                  value={projProvider}
+                  onChange={(e) => setProjProvider(e.target.value)}
+                  className="w-full bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-2 text-xs"
+                >
+                  <option value="shell">shell</option>
+                  <option value="claude">claude</option>
+                  <option value="codex">codex</option>
+                  <option value="opencode">opencode</option>
+                  <option value="agy">agy (Antigravity)</option>
+                </select>
+              </div>
+            </div>
+            <div className="flex justify-end gap-2 pt-2">
+              <button type="button" onClick={() => setShowNewProject(false)} className="px-3 py-1.5 text-xs text-slate-400">
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={busy}
+                className="px-4 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium"
+              >
+                Create Project
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* NEW TASK MODAL */}
+      {showNewTask && (
+        <div className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4" onClick={() => setShowNewTask(false)}>
+          <form
+            onSubmit={handleCreateTask}
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-lg max-h-[90dvh] overflow-y-auto bg-slate-900 border border-slate-700 rounded-xl p-5 space-y-3"
+          >
+            <h3 className="text-base font-semibold text-white">Create Kanban Task</h3>
+            <div>
+              <label className="block text-xs text-slate-400 mb-1">Title</label>
+              <input
+                required
+                value={taskTitle}
+                onChange={(e) => setTaskTitle(e.target.value)}
+                placeholder="Implement feature / fix bug..."
+                className="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-sm"
+              />
+            </div>
+            <div>
+              <label className="block text-xs text-slate-400 mb-1">Prompt / Acceptance Criteria / Shell Script</label>
+              <textarea
+                rows={4}
+                value={taskDesc}
+                onChange={(e) => setTaskDesc(e.target.value)}
+                placeholder="Describe what the coding agent should build or run..."
+                className="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-sm"
+              />
+            </div>
+            <div className="grid grid-cols-3 gap-2">
+              <div>
+                <label className="block text-xs text-slate-400 mb-1">Column</label>
+                <select
+                  value={taskStatus}
+                  onChange={(e) => setTaskStatus(e.target.value as TaskStatus)}
+                  className="w-full bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-2 text-xs"
+                >
+                  {DEFAULT_KANBAN_COLUMNS.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs text-slate-400 mb-1">Priority</label>
+                <select
+                  value={taskPriority}
+                  onChange={(e) => setTaskPriority(e.target.value as TaskPriority)}
+                  className="w-full bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-2 text-xs"
+                >
+                  <option value="low">Low</option>
+                  <option value="medium">Medium</option>
+                  <option value="high">High</option>
+                  <option value="urgent">Urgent</option>
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs text-slate-400 mb-1">Provider</label>
+                <select
+                  value={taskProvider}
+                  onChange={(e) => setTaskProvider(e.target.value)}
+                  className="w-full bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-2 text-xs"
+                >
+                  <option value="shell">shell</option>
+                  <option value="claude">claude</option>
+                  <option value="codex">codex</option>
+                  <option value="opencode">opencode</option>
+                  <option value="agy">agy (Antigravity)</option>
+                  <option value="copilot">copilot</option>
+                </select>
+              </div>
+            </div>
+            <div>
+              <label className="block text-xs text-slate-400 mb-1">Labels (comma-separated)</label>
+              <input
+                value={taskLabels}
+                onChange={(e) => setTaskLabels(e.target.value)}
+                placeholder="backend, security, mtls"
+                className="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-xs"
+              />
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+              <div>
+                <label className="block text-xs text-slate-400 mb-1">親タスク（任意）</label>
+                <select
+                  value={taskParentTaskId}
+                  onChange={(e) => setTaskParentTaskId(e.target.value)}
+                  className="w-full bg-slate-950 border border-slate-700 rounded-lg px-2 py-2 text-xs"
+                >
+                  <option value="">なし</option>
+                  {projectScopedTasks.map((t) => (
+                    <option key={t.id} value={t.id}>
+                      {t.github_issue_number ? `#${t.github_issue_number} ` : ''}
+                      {t.title}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs text-slate-400 mb-1">親Issue番号</label>
+                <input
+                  type="number"
+                  min={0}
+                  value={taskParentIssueNum}
+                  onChange={(e) => setTaskParentIssueNum(e.target.value)}
+                  placeholder="#42"
+                  className="w-full bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-2 text-xs font-mono"
+                />
+              </div>
+              <div>
+                <label className="block text-xs text-slate-400 mb-1">親Issueタイトル</label>
+                <input
+                  value={taskParentIssueTitle}
+                  onChange={(e) => setTaskParentIssueTitle(e.target.value)}
+                  placeholder="Epic名"
+                  className="w-full bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-2 text-xs"
+                />
+              </div>
+            </div>
+            <div className="flex justify-end gap-2 pt-2">
+              <button type="button" onClick={() => setShowNewTask(false)} className="px-3 py-1.5 text-xs text-slate-400">
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={busy}
+                className="px-4 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium"
+              >
+                Create Task
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* KANBAN WORKSPACE MODAL */}
+      <KanbanWorkspaceModal
+        open={showWorkspaceModal}
+        workspace={editingWorkspace}
+        projects={projects}
+        tasks={projectScopedTasks}
+        initialProjectId={effectiveProjectId}
+        initialFilterCEL={celFilter}
+        initialGroupByParent={groupByParent}
+        busy={busy}
+        onClose={() => {
+          setShowWorkspaceModal(false);
+          setEditingWorkspace(null);
+        }}
+        onSave={handleSaveWorkspace}
+        onDelete={handleDeleteWorkspace}
+      />
+
+      {/* GITHUB ISSUE SYNC MODAL */}
+      <GitHubSyncModal
+        open={showGitHubSync}
+        projects={projects}
+        defaultProjectId={effectiveProjectId}
+        defaultRepo={activeKanbanWorkspace?.github_repo}
+        defaultCEL={celFilter}
+        onClose={() => setShowGitHubSync(false)}
+        onSynced={(res: GitHubSyncResponse) => {
+          setNotice(
+            `GitHub (${res.github_repo}) から同期完了: 新規 ${res.imported}件 / 更新 ${res.updated}件`
+          );
+          onRefresh();
+        }}
+      />
+
+      <ImportProjectsModal
+        open={showImportProjects}
+        onClose={() => setShowImportProjects(false)}
+        onImported={(imported) => {
+          if (imported.length > 0 && !selectedProjectId) {
+            onSelectProject(imported[0].id);
+          }
+          onRefresh();
+        }}
+      />
+    </div>
+  );
+}

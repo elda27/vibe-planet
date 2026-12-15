@@ -1,0 +1,488 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Cpu,
+  GitBranch,
+  Maximize2,
+  Minimize2,
+  Plus,
+  Terminal as TerminalIcon,
+  X,
+} from 'lucide-react';
+import { Agent, Workspace } from '../api/client';
+import { TerminalPane, TerminalStatus } from '../components/TerminalPane';
+import { WorkDirAutocomplete, WorkDirSuggestion } from '../components/WorkDirAutocomplete';
+
+export interface ShellLaunchRequest {
+  kind: 'agent' | 'workspace';
+  agentId?: string;
+  workspaceId?: string;
+  workDir?: string;
+  label?: string;
+  nonce: number;
+}
+
+interface ShellTab {
+  id: string;
+  kind: 'agent' | 'workspace';
+  agentId?: string;
+  workspaceId?: string;
+  workDir?: string;
+  label: string;
+  subtitle?: string;
+  status: TerminalStatus;
+}
+
+interface Props {
+  agents: Agent[];
+  workspaces: Workspace[];
+  visible?: boolean;
+  launchRequest?: ShellLaunchRequest | null;
+  onConsumeLaunchRequest?: () => void;
+  fullscreen: boolean;
+  onFullscreenChange: (fs: boolean) => void;
+  onNavigateAgents: () => void;
+}
+
+function makeTabId(): string {
+  return `sh-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
+}
+
+function shortenPath(p?: string): string {
+  if (!p) return '';
+  const parts = p.split('/').filter(Boolean);
+  if (parts.length <= 2) return p;
+  return `…/${parts.slice(-2).join('/')}`;
+}
+
+export function ShellPage({
+  agents,
+  workspaces,
+  visible = true,
+  launchRequest,
+  onConsumeLaunchRequest,
+  fullscreen,
+  onFullscreenChange,
+  onNavigateAgents,
+}: Props) {
+  const onlineAgents = useMemo(() => agents.filter((a) => a.status === 'online'), [agents]);
+
+  const [tabs, setTabs] = useState<ShellTab[]>([]);
+  const [activeTabId, setActiveTabId] = useState<string>('');
+  const [showNewModal, setShowNewModal] = useState(false);
+
+  // New-session modal form state
+  const [selectedAgentId, setSelectedAgentId] = useState('');
+  const [customWorkDir, setCustomWorkDir] = useState('');
+
+  // Dynamic height tracking for mobile soft keyboards via visualViewport
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const [viewportHeight, setViewportHeight] = useState<number | null>(null);
+  const [softKeyboardOpen, setSoftKeyboardOpen] = useState(false);
+  const autoOpenedRef = useRef(false);
+
+  useEffect(() => {
+    if (!visible) return;
+    const vv = window.visualViewport;
+    if (!vv) return;
+    const syncHeight = () => {
+      // Only override when virtual keyboard visibly shrinks the viewport compared to window.innerHeight
+      // or when in fullscreen mobile mode so the toolbar always docks right above the soft keyboard.
+      const top = containerRef.current?.getBoundingClientRect().top ?? 0;
+      const visibleTop = Math.max(0, top - vv.offsetTop);
+      const keyboardVisible = vv.height < window.innerHeight - 80;
+      setSoftKeyboardOpen(keyboardVisible);
+      if (keyboardVisible || fullscreen) {
+        const avail = Math.max(140, Math.floor(vv.height - visibleTop));
+        setViewportHeight(avail);
+      } else {
+        setViewportHeight(null);
+      }
+    };
+    syncHeight();
+    vv.addEventListener('resize', syncHeight);
+    vv.addEventListener('scroll', syncHeight);
+    window.addEventListener('resize', syncHeight);
+    return () => {
+      vv.removeEventListener('resize', syncHeight);
+      vv.removeEventListener('scroll', syncHeight);
+      window.removeEventListener('resize', syncHeight);
+    };
+  }, [fullscreen, visible]);
+
+  const openAgentTab = useCallback(
+    (agentId: string, workDir?: string, labelOverride?: string) => {
+      const ag = agents.find((a) => a.id === agentId);
+      const dir = (workDir || '').trim();
+      const baseName = labelOverride || ag?.name || 'Agent';
+      const label = dir ? `${baseName}:${shortenPath(dir)}` : baseName;
+      const tab: ShellTab = {
+        id: makeTabId(),
+        kind: 'agent',
+        agentId,
+        workDir: dir || undefined,
+        label,
+        subtitle: dir || ag?.allowed_roots?.[0] || ag?.hostname || '',
+        status: 'connecting',
+      };
+      setTabs((prev) => [...prev, tab]);
+      setActiveTabId(tab.id);
+    },
+    [agents]
+  );
+
+  const openWorkspaceTab = useCallback(
+    (workspaceId: string) => {
+      const ws = workspaces.find((w) => w.id === workspaceId);
+      const ag = ws ? agents.find((a) => a.id === ws.agent_id) : undefined;
+      const tab: ShellTab = {
+        id: makeTabId(),
+        kind: 'workspace',
+        workspaceId,
+        agentId: ws?.agent_id,
+        label: ws ? `${ws.branch || ws.name}` : 'Workspace',
+        subtitle: ws ? `${ag ? ag.name + ' • ' : ''}${ws.worktree_path}` : '',
+        status: 'connecting',
+      };
+      setTabs((prev) => [...prev, tab]);
+      setActiveTabId(tab.id);
+    },
+    [workspaces, agents]
+  );
+
+  // Consume external launch request (e.g. clicking "Shell" from AgentsPage or deep-link hash)
+  useEffect(() => {
+    if (!launchRequest) return;
+    if (launchRequest.kind === 'workspace' && launchRequest.workspaceId) {
+      openWorkspaceTab(launchRequest.workspaceId);
+      autoOpenedRef.current = true;
+      onConsumeLaunchRequest?.();
+      return;
+    }
+    if (launchRequest.kind === 'agent' && launchRequest.agentId) {
+      openAgentTab(launchRequest.agentId, launchRequest.workDir, launchRequest.label);
+      autoOpenedRef.current = true;
+      onConsumeLaunchRequest?.();
+    }
+  }, [launchRequest, openAgentTab, openWorkspaceTab, onConsumeLaunchRequest]);
+
+  // Auto-open a default shell tab on first visit when an online agent is available
+  useEffect(() => {
+    if (autoOpenedRef.current) return;
+    if (tabs.length > 0) {
+      autoOpenedRef.current = true;
+      return;
+    }
+    if (onlineAgents.length > 0) {
+      autoOpenedRef.current = true;
+      openAgentTab(onlineAgents[0].id);
+    }
+  }, [onlineAgents, tabs.length, openAgentTab]);
+
+  // Keep modal defaults populated
+  useEffect(() => {
+    if (!selectedAgentId && onlineAgents.length > 0) {
+      setSelectedAgentId(onlineAgents[0].id);
+    }
+  }, [onlineAgents, selectedAgentId]);
+
+  // Exit fullscreen when hiding or unmounting ShellPage
+  useEffect(() => {
+    if (!visible && fullscreen) {
+      onFullscreenChange(false);
+    }
+  }, [visible, fullscreen, onFullscreenChange]);
+
+  useEffect(() => {
+    return () => {
+      onFullscreenChange(false);
+    };
+  }, [onFullscreenChange]);
+
+  const handleCloseTab = (id: string) => {
+    setTabs((prev) => {
+      const idx = prev.findIndex((t) => t.id === id);
+      const next = prev.filter((t) => t.id !== id);
+      if (activeTabId === id) {
+        const fallback = next[Math.min(idx, next.length - 1)];
+        setActiveTabId(fallback?.id || '');
+      }
+      return next;
+    });
+  };
+
+  const handleStatusChange = useCallback((tabId: string, status: TerminalStatus) => {
+    setTabs((prev) => prev.map((t) => (t.id === tabId ? { ...t, status } : t)));
+  }, []);
+
+  const handleCreateSession = (e: React.FormEvent) => {
+    e.preventDefault();
+    const agId = selectedAgentId || onlineAgents[0]?.id;
+    if (!agId) return;
+    openAgentTab(agId, customWorkDir);
+    setShowNewModal(false);
+    setCustomWorkDir('');
+  };
+
+  const selectedModalAgent = onlineAgents.find((a) => a.id === selectedAgentId) || onlineAgents[0] || null;
+
+  const modalRecentDirs = useMemo<WorkDirSuggestion[]>(() => {
+    const out: WorkDirSuggestion[] = [];
+    const seen = new Set<string>();
+    const add = (rawPath: string | undefined, label: string | undefined, kind: 'project' | 'recent') => {
+      const p = (rawPath || '').trim().replace(/\/+$/, '');
+      if (!p || !p.startsWith('/') || seen.has(p)) return;
+      seen.add(p);
+      out.push({ path: p, label, kind });
+    };
+
+    for (const tab of tabs) {
+      if (selectedModalAgent && tab.agentId && tab.agentId !== selectedModalAgent.id) continue;
+      add(tab.workDir, undefined, 'recent');
+    }
+    for (const ws of workspaces) {
+      if (selectedModalAgent && ws.agent_id && ws.agent_id !== selectedModalAgent.id) continue;
+      add(ws.worktree_path, ws.name, 'project');
+    }
+    return out;
+  }, [tabs, workspaces, selectedModalAgent]);
+
+  return (
+    <div
+      ref={containerRef}
+      style={viewportHeight !== null ? { height: `${viewportHeight}px` } : undefined}
+      className={`${viewportHeight !== null ? 'flex-none' : 'flex-1'} flex flex-col min-h-0 overflow-hidden bg-slate-950`}
+    >
+      {/* Slim Shell Session Tab Bar */}
+      <div className="flex items-center gap-1.5 px-2 sm:px-3 py-1.5 bg-slate-950 border-b border-slate-800/90 shrink-0">
+        <div className="flex items-center gap-1 overflow-x-auto no-scrollbar flex-1 min-w-0">
+          {tabs.map((tab) => {
+            const isActive = tab.id === activeTabId;
+            return (
+              <div
+                key={tab.id}
+                onClick={() => setActiveTabId(tab.id)}
+                className={`group inline-flex items-center gap-1.5 pl-2.5 pr-1.5 py-1 rounded-lg border text-xs cursor-pointer transition shrink-0 max-w-[200px] sm:max-w-[240px] ${
+                  isActive
+                    ? 'bg-slate-900 border-indigo-500/60 text-white shadow-sm'
+                    : 'bg-slate-900/40 border-slate-800/80 text-slate-400 hover:text-slate-200 hover:border-slate-700'
+                }`}
+              >
+                <span
+                  className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                    tab.status === 'connected'
+                      ? 'bg-emerald-400'
+                      : tab.status === 'connecting'
+                        ? 'bg-amber-400 animate-pulse'
+                        : 'bg-rose-400'
+                  }`}
+                />
+                {tab.kind === 'workspace' ? (
+                  <GitBranch className="w-3 h-3 text-indigo-400 shrink-0" />
+                ) : (
+                  <TerminalIcon className="w-3 h-3 text-indigo-400 shrink-0" />
+                )}
+                <span className="font-mono text-[11px] truncate">{tab.label}</span>
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    handleCloseTab(tab.id);
+                  }}
+                  className="p-0.5 rounded hover:bg-slate-800 text-slate-500 hover:text-rose-300 shrink-0"
+                  title="セッションを閉じる"
+                >
+                  <X className="w-3 h-3" />
+                </button>
+              </div>
+            );
+          })}
+
+          <button
+            type="button"
+            onClick={() => setShowNewModal(true)}
+            disabled={onlineAgents.length === 0}
+            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-indigo-600/20 hover:bg-indigo-600/35 disabled:opacity-40 border border-indigo-500/40 text-indigo-200 text-xs font-medium shrink-0 transition"
+            title="新しいシェルタブを開く"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            <span className="hidden xs:inline">New Shell</span>
+          </button>
+        </div>
+
+        <button
+          type="button"
+          onClick={() => onFullscreenChange(!fullscreen)}
+          className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-800 text-slate-300 text-xs shrink-0"
+          title={fullscreen ? 'ヘッダーを表示' : '全画面モード (ヘッダーを隠す)'}
+        >
+          {fullscreen ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
+          <span className="hidden sm:inline">{fullscreen ? '通常表示' : '最大化'}</span>
+        </button>
+      </div>
+
+      {/* Live Terminal Stack (inactive tabs stay mounted to preserve running processes) */}
+      <div
+        className={`flex-1 flex flex-col min-h-0 overflow-hidden ${
+          softKeyboardOpen ? 'p-0 sm:p-2' : 'p-1 sm:p-2'
+        }`}
+      >
+        {tabs.length > 0 ? (
+          tabs.map((tab) => {
+            const isActive = tab.id === activeTabId;
+            return (
+              <div
+                key={tab.id}
+                className={isActive ? 'flex-1 flex flex-col min-h-0' : 'hidden'}
+              >
+                <TerminalPane
+                  workspaceId={tab.kind === 'workspace' ? tab.workspaceId : undefined}
+                  agentId={tab.kind === 'agent' ? tab.agentId : undefined}
+                  workDir={tab.workDir}
+                  title={tab.label}
+                  subtitle={tab.subtitle}
+                  active={visible && isActive}
+                  softKeyboardOpen={softKeyboardOpen}
+                  onStatusChange={(st) => handleStatusChange(tab.id, st)}
+                />
+              </div>
+            );
+          })
+        ) : (
+          <div className="flex-1 flex items-center justify-center p-6">
+            <div className="max-w-md w-full text-center space-y-4 p-6 rounded-2xl bg-slate-900/60 border border-slate-800">
+              <div className="w-12 h-12 mx-auto rounded-2xl bg-indigo-600/20 border border-indigo-500/40 flex items-center justify-center text-indigo-400">
+                <TerminalIcon className="w-6 h-6" />
+              </div>
+              {onlineAgents.length === 0 ? (
+                <>
+                  <div className="space-y-1">
+                    <h2 className="text-base font-semibold text-white">オンラインのエージェントがありません</h2>
+                    <p className="text-xs text-slate-400 leading-relaxed">
+                      シェルを開くには、少なくとも1台の mTLS エージェントを接続してください。接続後、スマホからでも SSH
+                      アプリのように対話シェルを操作できます。
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={onNavigateAgents}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium"
+                  >
+                    <Cpu className="w-4 h-4" /> Agents を設定する
+                  </button>
+                </>
+              ) : (
+                <>
+                  <div className="space-y-1">
+                    <h2 className="text-base font-semibold text-white">インタラクティブ Shell</h2>
+                    <p className="text-xs text-slate-400 leading-relaxed">
+                      オンラインのエージェントへ PTY シェルで直接接続します。ESC / TAB / CTRL / ALT /
+                      ^C / 矢印キーなどのスマホ向け拡張キーバーに対応しています。
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center justify-center gap-2">
+                    {onlineAgents.slice(0, 3).map((ag) => (
+                      <button
+                        key={ag.id}
+                        type="button"
+                        onClick={() => openAgentTab(ag.id)}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium"
+                      >
+                        <TerminalIcon className="w-3.5 h-3.5" /> {ag.name} に接続
+                      </button>
+                    ))}
+                    <button
+                      type="button"
+                      onClick={() => setShowNewModal(true)}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs"
+                    >
+                      <Plus className="w-3.5 h-3.5" /> 接続先を選択...
+                    </button>
+                  </div>
+                </>
+              )}
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* New Shell Session Modal */}
+      {showNewModal && (
+        <div
+          className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-start sm:items-center justify-center pt-14 sm:pt-4 px-3 sm:px-4"
+          onClick={() => setShowNewModal(false)}
+        >
+          <form
+            onSubmit={handleCreateSession}
+            onClick={(e) => e.stopPropagation()}
+            className="w-full sm:max-w-md bg-slate-900 border border-slate-700 rounded-2xl p-5 space-y-4 shadow-2xl"
+          >
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <TerminalIcon className="w-4 h-4 text-indigo-400" />
+                <h3 className="text-sm font-semibold text-white">新しいシェルセッション</h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowNewModal(false)}
+                className="p-1 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="space-y-3">
+              <div>
+                <label className="block text-xs text-slate-400 mb-1">接続先エージェント</label>
+                <select
+                  required
+                  value={selectedAgentId || onlineAgents[0]?.id || ''}
+                  onChange={(e) => {
+                    setSelectedAgentId(e.target.value);
+                    setCustomWorkDir('');
+                  }}
+                  className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-sm text-slate-100 focus:outline-none focus:border-indigo-500"
+                >
+                  {onlineAgents.map((a) => (
+                    <option key={a.id} value={a.id}>
+                      {a.name} ({a.hostname} • {a.os}/{a.arch})
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-xs text-slate-400 mb-1">
+                  作業ディレクトリ (任意・空欄でデフォルト)
+                </label>
+                <WorkDirAutocomplete
+                  value={customWorkDir}
+                  onChange={setCustomWorkDir}
+                  agent={selectedModalAgent}
+                  recentDirs={modalRecentDirs}
+                  placeholder={selectedModalAgent?.allowed_roots?.[0] || 'エージェント既定ディレクトリ'}
+                  size="md"
+                />
+              </div>
+            </div>
+
+            <div className="flex justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setShowNewModal(false)}
+                className="px-3.5 py-2 rounded-xl text-xs text-slate-400 hover:text-white"
+              >
+                キャンセル
+              </button>
+              <button
+                type="submit"
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium"
+              >
+                <TerminalIcon className="w-3.5 h-3.5" /> シェルを開く
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+    </div>
+  );
+}
