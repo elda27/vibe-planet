@@ -44,6 +44,17 @@ func TestUnauthenticatedRequestsRejectedAcrossProtectedEndpoints(t *testing.T) {
 		{http.MethodPost, "/api/v1/settings/oidc/test"},
 		{http.MethodGet, "/api/v1/settings/user"},
 		{http.MethodPut, "/api/v1/settings/user"},
+		{http.MethodGet, "/api/v1/notifications"},
+		{http.MethodPost, "/api/v1/notifications/read-all"},
+		{http.MethodPost, "/api/v1/notifications/n-1/read"},
+		{http.MethodDelete, "/api/v1/notifications/n-1"},
+		{http.MethodDelete, "/api/v1/notifications"},
+		{http.MethodGet, "/api/v1/notifications/settings"},
+		{http.MethodPut, "/api/v1/notifications/settings"},
+		{http.MethodPost, "/api/v1/notifications/push/subscribe"},
+		{http.MethodPost, "/api/v1/notifications/push/unsubscribe"},
+		{http.MethodDelete, "/api/v1/notifications/push/subscriptions/sub-1"},
+		{http.MethodPost, "/api/v1/notifications/test"},
 
 		// Agent Fleet & PKI Management
 		{http.MethodGet, "/api/v1/agents"},
@@ -526,6 +537,15 @@ func TestAuthedRouteTableInteractiveAndPATScopeEnforcement(t *testing.T) {
 		{http.MethodPost, "/api/v1/settings/server/reset"},
 		{http.MethodPost, "/api/v1/settings/oidc/test"},
 		{http.MethodPut, "/api/v1/settings/user"},
+		{http.MethodPost, "/api/v1/notifications/read-all"},
+		{http.MethodPost, "/api/v1/notifications/n-1/read"},
+		{http.MethodDelete, "/api/v1/notifications/n-1"},
+		{http.MethodDelete, "/api/v1/notifications"},
+		{http.MethodPut, "/api/v1/notifications/settings"},
+		{http.MethodPost, "/api/v1/notifications/push/subscribe"},
+		{http.MethodPost, "/api/v1/notifications/push/unsubscribe"},
+		{http.MethodDelete, "/api/v1/notifications/push/subscriptions/sub-1"},
+		{http.MethodPost, "/api/v1/notifications/test"},
 		{http.MethodGet, "/api/v1/agents/ag-1/provider-login/ws"},
 	}
 	for _, tc := range interactiveOnlyRoutes {

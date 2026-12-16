@@ -259,6 +259,56 @@ export interface LiveEvent {
   payload: any;
 }
 
+export interface NotificationRecord {
+  id: string;
+  owner_user_id?: string;
+  kind: 'session.completed' | 'session.failed' | 'permission.requested' | 'notification.test' | string;
+  severity: 'info' | 'success' | 'warning' | 'error' | string;
+  title: string;
+  body: string;
+  session_id?: string;
+  task_id?: string;
+  agent_id?: string;
+  url: string;
+  metadata?: Record<string, any>;
+  read_at?: string | null;
+  created_at: string;
+}
+
+export interface NotificationListResponse {
+  notifications: NotificationRecord[];
+  unread_count: number;
+}
+
+export interface UserNotificationSettings {
+  in_app_enabled: boolean;
+  toast_enabled: boolean;
+  browser_push_enabled: boolean;
+  web_push_enabled: boolean;
+  notify_on_completed: boolean;
+  notify_on_failed: boolean;
+  notify_on_permission: boolean;
+  sound_enabled: boolean;
+}
+
+export interface PushSubscriptionView {
+  id: string;
+  endpoint_host: string;
+  device_label: string;
+  user_agent: string;
+  last_used_at?: string | null;
+  last_error?: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface NotificationSettingsResponse {
+  settings: UserNotificationSettings;
+  vapid_public_key: string;
+  web_push_ready: boolean;
+  push_subscriptions: PushSubscriptionView[];
+}
+
 export interface TerminalSession {
   terminal_id: string;
   agent_id: string;

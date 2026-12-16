@@ -20,6 +20,7 @@ import (
 	vpcrypto "github.com/elda27/vibe-planet/internal/crypto"
 	"github.com/elda27/vibe-planet/internal/hub"
 	"github.com/elda27/vibe-planet/internal/store"
+	"github.com/elda27/vibe-planet/internal/webpush"
 	"github.com/jackc/pgx/v5/pgconn"
 )
 
@@ -51,8 +52,11 @@ type Server struct {
 	store            *store.Store
 	sec              securityStore
 	resources        tenantResourceStore
-	userSettings     userSettingsStore
-	hookRuns         hookRunStore
+	userSettings      userSettingsStore
+	notifications     notificationStore
+	webPush           *webpush.Client
+	syncNotifications bool
+	hookRuns          hookRunStore
 	hookLauncher     hookSessionLauncher
 	syncHooks        bool
 	rpc              agentRPCCaller
@@ -68,11 +72,13 @@ func NewServer(cfg config.ServerConfig, st *store.Store, authSvc *auth.Service, 
 	var sec securityStore
 	var res tenantResourceStore
 	var us userSettingsStore
+	var ns notificationStore
 	var hrs hookRunStore
 	if st != nil {
 		sec = st
 		res = st
 		us = st
+		ns = st
 		hrs = st
 	}
 	var caller agentRPCCaller
@@ -89,8 +95,9 @@ func NewServer(cfg config.ServerConfig, st *store.Store, authSvc *auth.Service, 
 		store:        st,
 		sec:          sec,
 		resources:    res,
-		userSettings: us,
-		hookRuns:     hrs,
+		userSettings:  us,
+		notifications: ns,
+		hookRuns:      hrs,
 		rpc:          caller,
 		auth:         authSvc,
 		ca:           ca,
@@ -100,6 +107,9 @@ func NewServer(cfg config.ServerConfig, st *store.Store, authSvc *auth.Service, 
 	if h != nil {
 		h.SetTaskTransitionCallback(func(userID string, before, after store.Task) {
 			srv.triggerKanbanColumnHooks(userID, &before, after, hookDispatchOptions{Source: "hub"})
+		})
+		h.SetSessionNotificationCallback(func(ev hub.SessionNotificationEvent) {
+			srv.handleSessionNotification(ev)
 		})
 	}
 	return srv
@@ -179,6 +189,19 @@ func (s *Server) authedMux() *http.ServeMux {
 	authed.HandleFunc("POST /api/v1/settings/oidc/test", requireInteractive(s.handleTestOIDC))
 	authed.HandleFunc("GET /api/v1/settings/user", requireScope("workspace:read", s.handleGetUserSettings))
 	authed.HandleFunc("PUT /api/v1/settings/user", requireInteractive(s.handleUpdateUserSettings))
+
+	// Notifications & Web Push (RFC 8291 / VAPID, tenant-isolated via RLS)
+	authed.HandleFunc("GET /api/v1/notifications", requireScope("workspace:read", s.handleListNotifications))
+	authed.HandleFunc("POST /api/v1/notifications/read-all", requireInteractive(s.handleMarkAllNotificationsRead))
+	authed.HandleFunc("POST /api/v1/notifications/{id}/read", requireInteractive(s.handleMarkNotificationRead))
+	authed.HandleFunc("DELETE /api/v1/notifications/{id}", requireInteractive(s.handleDeleteNotification))
+	authed.HandleFunc("DELETE /api/v1/notifications", requireInteractive(s.handleClearNotifications))
+	authed.HandleFunc("GET /api/v1/notifications/settings", requireScope("workspace:read", s.handleGetNotificationSettings))
+	authed.HandleFunc("PUT /api/v1/notifications/settings", requireInteractive(s.handleUpdateNotificationSettings))
+	authed.HandleFunc("POST /api/v1/notifications/push/subscribe", requireInteractive(s.handleSubscribeWebPush))
+	authed.HandleFunc("POST /api/v1/notifications/push/unsubscribe", requireInteractive(s.handleUnsubscribeWebPush))
+	authed.HandleFunc("DELETE /api/v1/notifications/push/subscriptions/{id}", requireInteractive(s.handleDeletePushSubscription))
+	authed.HandleFunc("POST /api/v1/notifications/test", requireInteractive(s.handleTestNotification))
 
 	// Agent Fleet & PKI Management
 	authed.HandleFunc("GET /api/v1/agents", requireAnyScope([]string{"workspace:read", "agents:manage"}, s.handleListAgents))
@@ -409,6 +432,8 @@ func (s *Server) spaHandler() http.Handler {
 		if info, err := os.Stat(absFull); err == nil && !info.IsDir() {
 			if strings.HasPrefix(cleaned, "assets/") {
 				w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+			} else if cleaned == "sw.js" || cleaned == "manifest.webmanifest" {
+				w.Header().Set("Cache-Control", "no-cache")
 			}
 			http.ServeFile(w, r, absFull)
 			return

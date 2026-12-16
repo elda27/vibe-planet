@@ -62,6 +62,18 @@ type Hub struct {
 
 	hookMu           sync.RWMutex
 	onTaskTransition func(userID string, before, after store.Task)
+	onSessionNotify  func(ev SessionNotificationEvent)
+}
+
+// SessionNotificationEvent describes a user-notifiable agent session milestone
+// (completion, failure, or permission approval request).
+type SessionNotificationEvent struct {
+	UserID    string
+	Session   store.AgentSession
+	Kind      string // "session.completed" | "session.failed" | "permission.requested"
+	Detail    string
+	ToolName  string
+	RequestID string
 }
 
 type popChallenge struct {
@@ -92,6 +104,21 @@ func (h *Hub) SetTaskTransitionCallback(fn func(userID string, before, after sto
 	h.hookMu.Lock()
 	h.onTaskTransition = fn
 	h.hookMu.Unlock()
+}
+
+func (h *Hub) SetSessionNotificationCallback(fn func(ev SessionNotificationEvent)) {
+	h.hookMu.Lock()
+	h.onSessionNotify = fn
+	h.hookMu.Unlock()
+}
+
+func (h *Hub) emitSessionNotification(ev SessionNotificationEvent) {
+	h.hookMu.RLock()
+	fn := h.onSessionNotify
+	h.hookMu.RUnlock()
+	if fn != nil {
+		go fn(ev)
+	}
 }
 
 func (h *Hub) notifyTaskTransition(userID string, before, after store.Task) {
@@ -392,6 +419,8 @@ func (h *Hub) handleSessionEvent(ident vpcrypto.AgentIdentity, raw json.RawMessa
 			h.events.Publish(ident.UserID, "session.updated", updated)
 		}
 	}
+	prevStatus := sess.Status
+	permissionNotified := false
 	if f.Kind != "" && f.Kind != "session_meta" {
 		var payloadAny any
 		_ = json.Unmarshal(f.Payload, &payloadAny)
@@ -401,6 +430,18 @@ func (h *Hub) handleSessionEvent(ident vpcrypto.AgentIdentity, raw json.RawMessa
 		ev, err := h.store.AppendSessionEvent(ctx, ident.UserID, f.SessionID, f.Kind, payloadAny)
 		if err == nil {
 			h.events.Publish(ident.UserID, "session.event", ev)
+		}
+		if f.Kind == "permission_request" {
+			permissionNotified = true
+			toolName, reqID, detail := extractPermissionDetails(f.Payload)
+			h.emitSessionNotification(SessionNotificationEvent{
+				UserID:    ident.UserID,
+				Session:   sess,
+				Kind:      "permission.requested",
+				Detail:    detail,
+				ToolName:  toolName,
+				RequestID: reqID,
+			})
 		}
 	}
 	if f.Status != "" {
@@ -414,7 +455,64 @@ func (h *Hub) handleSessionEvent(ident vpcrypto.AgentIdentity, raw json.RawMessa
 		if sess.TaskID != "" {
 			h.applyTaskAutomationTransition(ctx, h.store, ident.UserID, sess.TaskID, f.SessionID, f.Status, f.Payload)
 		}
+		switch f.Status {
+		case "waiting_permission":
+			if !permissionNotified && prevStatus != "waiting_permission" {
+				toolName, reqID, detail := extractPermissionDetails(f.Payload)
+				h.emitSessionNotification(SessionNotificationEvent{
+					UserID:    ident.UserID,
+					Session:   sess,
+					Kind:      "permission.requested",
+					Detail:    detail,
+					ToolName:  toolName,
+					RequestID: reqID,
+				})
+			}
+		case "completed":
+			if prevStatus != "completed" {
+				h.emitSessionNotification(SessionNotificationEvent{
+					UserID:  ident.UserID,
+					Session: sess,
+					Kind:    "session.completed",
+					Detail:  extractSessionPayloadNote(f.Payload, ""),
+				})
+			}
+		case "failed":
+			if prevStatus != "failed" {
+				h.emitSessionNotification(SessionNotificationEvent{
+					UserID:  ident.UserID,
+					Session: sess,
+					Kind:    "session.failed",
+					Detail:  extractSessionPayloadNote(f.Payload, ""),
+				})
+			}
+		}
 	}
+}
+
+func extractPermissionDetails(payload json.RawMessage) (toolName, reqID, detail string) {
+	if len(payload) == 0 {
+		return "", "", ""
+	}
+	var m map[string]any
+	if err := json.Unmarshal(payload, &m); err != nil {
+		return "", "", ""
+	}
+	if v, ok := m["tool"].(string); ok {
+		toolName = strings.TrimSpace(v)
+	} else if v, ok := m["tool_name"].(string); ok {
+		toolName = strings.TrimSpace(v)
+	}
+	if v, ok := m["request_id"].(string); ok {
+		reqID = strings.TrimSpace(v)
+	}
+	for _, key := range []string{"question", "command", "message", "reason", "description", "path"} {
+		if v, ok := m[key].(string); ok && strings.TrimSpace(v) != "" {
+			detail = store.SanitizeAutomationNote(v)
+			break
+		}
+	}
+	return toolName, reqID, detail
 }
 
 type taskAutomationStore interface {

@@ -1,0 +1,86 @@
+package store
+
+import (
+	"encoding/json"
+	"strings"
+	"testing"
+)
+
+func TestUserNotificationSettingsDefaultsAndNormalization(t *testing.T) {
+	def := DefaultUserNotificationSettings()
+	if !def.InAppEnabled || !def.ToastEnabled || !def.WebPushEnabled || !def.BrowserPushEnabled {
+		t.Fatalf("expected notification channels enabled by default, got %+v", def)
+	}
+	if !def.NotifyOnCompleted || !def.NotifyOnFailed || !def.NotifyOnPermission {
+		t.Fatalf("expected session/permission notification triggers enabled by default, got %+v", def)
+	}
+	if def.SoundEnabled {
+		t.Fatalf("expected sound disabled by default, got %+v", def)
+	}
+
+	// Verify envelope JSON round-trip preserves both review and notifications fields
+	rev := DefaultUserReviewSettings()
+	rev.AutoCommitOnApply = true
+	notif := def
+	notif.NotifyOnCompleted = false
+	notif.SoundEnabled = true
+
+	raw, err := json.Marshal(userSettingsEnvelope{
+		Review:        &rev,
+		Notifications: &notif,
+	})
+	if err != nil {
+		t.Fatalf("marshal envelope: %v", err)
+	}
+	var decoded userSettingsEnvelope
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("unmarshal envelope: %v", err)
+	}
+	if decoded.Review == nil || !decoded.Review.AutoCommitOnApply {
+		t.Fatalf("expected review settings preserved, got %+v", decoded.Review)
+	}
+	if decoded.Notifications == nil || decoded.Notifications.NotifyOnCompleted || !decoded.Notifications.SoundEnabled {
+		t.Fatalf("expected notification settings preserved, got %+v", decoded.Notifications)
+	}
+}
+
+func TestSanitizeNotificationURL(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"/#chat/s/sess-123", "/#chat/s/sess-123"},
+		{"/#settings/notifications", "/#settings/notifications"},
+		{"/chat", "/chat"},
+		{"", "/"},
+		{"https://evil.example/phish", "/"},
+		{"http://evil.example", "/"},
+		{"//evil.example/phish", "/"},
+		{"javascript:alert(1)", "/"},
+		{"/#chat\r\nX-Injected: 1", "/"},
+		{"/\\evil.example", "/"},
+	}
+	for _, tc := range cases {
+		got := SanitizeNotificationURL(tc.in)
+		if got != tc.want {
+			t.Errorf("SanitizeNotificationURL(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestNotificationTablesPresentWithRLSInMigrations(t *testing.T) {
+	for _, tbl := range []string{"notifications", "push_subscriptions"} {
+		if !strings.Contains(migrationsSQL, "CREATE TABLE IF NOT EXISTS "+tbl) {
+			t.Errorf("migrations.sql missing table %q", tbl)
+		}
+		if !strings.Contains(migrationsSQL, "ALTER TABLE "+tbl+" ENABLE ROW LEVEL SECURITY") {
+			t.Errorf("migrations.sql missing ENABLE RLS for %q", tbl)
+		}
+		if !strings.Contains(migrationsSQL, "ALTER TABLE "+tbl+" FORCE ROW LEVEL SECURITY") {
+			t.Errorf("migrations.sql missing FORCE RLS for %q", tbl)
+		}
+		if !strings.Contains(migrationsSQL, "CREATE POLICY tenant_isolation ON "+tbl) {
+			t.Errorf("migrations.sql missing tenant_isolation policy for %q", tbl)
+		}
+	}
+}

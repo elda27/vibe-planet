@@ -1,0 +1,546 @@
+package api
+
+import (
+	"bytes"
+	"context"
+	"crypto/ecdh"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/elda27/vibe-planet/internal/auth"
+	"github.com/elda27/vibe-planet/internal/config"
+	vpcrypto "github.com/elda27/vibe-planet/internal/crypto"
+	"github.com/elda27/vibe-planet/internal/hub"
+	"github.com/elda27/vibe-planet/internal/store"
+	"github.com/elda27/vibe-planet/internal/webpush"
+)
+
+type fakeNotificationStore struct {
+	mu       sync.Mutex
+	notifs   map[string][]store.Notification
+	subs     map[string][]store.PushSubscription
+	settings map[string]store.UserNotificationSettings
+	seq      int
+}
+
+func newFakeNotificationStore() *fakeNotificationStore {
+	return &fakeNotificationStore{
+		notifs:   map[string][]store.Notification{},
+		subs:     map[string][]store.PushSubscription{},
+		settings: map[string]store.UserNotificationSettings{},
+	}
+}
+
+func (f *fakeNotificationStore) CreateNotification(ctx context.Context, userID string, n store.Notification) (store.Notification, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.seq++
+	if n.ID == "" {
+		n.ID = "notif-" + time.Now().Format("150405") + "-" + string(rune('a'+f.seq%26))
+	}
+	n.OwnerUserID = userID
+	n.Title = store.SanitizeNotificationText(n.Title, 160)
+	n.Body = store.SanitizeNotificationText(n.Body, 400)
+	n.URL = store.SanitizeNotificationURL(n.URL)
+	n.CreatedAt = time.Now().UTC()
+	f.notifs[userID] = append([]store.Notification{n}, f.notifs[userID]...)
+	return n, nil
+}
+
+func (f *fakeNotificationStore) ListNotifications(ctx context.Context, userID string, limit int, unreadOnly bool) ([]store.Notification, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]store.Notification, 0)
+	for _, n := range f.notifs[userID] {
+		if unreadOnly && n.ReadAt != nil {
+			continue
+		}
+		out = append(out, n)
+		if limit > 0 && len(out) >= limit {
+			break
+		}
+	}
+	return out, nil
+}
+
+func (f *fakeNotificationStore) CountUnreadNotifications(ctx context.Context, userID string) (int, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	c := 0
+	for _, n := range f.notifs[userID] {
+		if n.ReadAt == nil {
+			c++
+		}
+	}
+	return c, nil
+}
+
+func (f *fakeNotificationStore) MarkNotificationRead(ctx context.Context, userID, id string) (store.Notification, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	list := f.notifs[userID]
+	for i := range list {
+		if list[i].ID == id {
+			now := time.Now().UTC()
+			if list[i].ReadAt == nil {
+				list[i].ReadAt = &now
+			}
+			f.notifs[userID] = list
+			return list[i], nil
+		}
+	}
+	return store.Notification{}, store.ErrNotFound
+}
+
+func (f *fakeNotificationStore) MarkAllNotificationsRead(ctx context.Context, userID string) (int64, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	now := time.Now().UTC()
+	var n int64
+	list := f.notifs[userID]
+	for i := range list {
+		if list[i].ReadAt == nil {
+			list[i].ReadAt = &now
+			n++
+		}
+	}
+	f.notifs[userID] = list
+	return n, nil
+}
+
+func (f *fakeNotificationStore) MarkSessionPermissionNotificationsRead(ctx context.Context, userID, sessionID string) (int64, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	now := time.Now().UTC()
+	var n int64
+	list := f.notifs[userID]
+	for i := range list {
+		if list[i].SessionID == sessionID && list[i].Kind == "permission.requested" && list[i].ReadAt == nil {
+			list[i].ReadAt = &now
+			n++
+		}
+	}
+	f.notifs[userID] = list
+	return n, nil
+}
+
+func (f *fakeNotificationStore) DeleteNotification(ctx context.Context, userID, id string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	list := f.notifs[userID]
+	for i := range list {
+		if list[i].ID == id {
+			f.notifs[userID] = append(list[:i], list[i+1:]...)
+			return nil
+		}
+	}
+	return store.ErrNotFound
+}
+
+func (f *fakeNotificationStore) ClearNotifications(ctx context.Context, userID string, readOnly bool) (int64, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	list := f.notifs[userID]
+	kept := make([]store.Notification, 0)
+	var removed int64
+	for _, item := range list {
+		if readOnly && item.ReadAt == nil {
+			kept = append(kept, item)
+		} else {
+			removed++
+		}
+	}
+	f.notifs[userID] = kept
+	return removed, nil
+}
+
+func (f *fakeNotificationStore) UpsertPushSubscription(ctx context.Context, userID string, sub store.PushSubscription) (store.PushSubscription, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	now := time.Now().UTC()
+	list := f.subs[userID]
+	for i := range list {
+		if list[i].Endpoint == sub.Endpoint {
+			list[i].P256DH = sub.P256DH
+			list[i].AuthSecret = sub.AuthSecret
+			list[i].UserAgent = sub.UserAgent
+			if sub.DeviceLabel != "" {
+				list[i].DeviceLabel = sub.DeviceLabel
+			}
+			list[i].LastError = ""
+			list[i].UpdatedAt = now
+			f.subs[userID] = list
+			return list[i], nil
+		}
+	}
+	f.seq++
+	if sub.ID == "" {
+		sub.ID = "sub-" + string(rune('a'+f.seq%26))
+	}
+	sub.OwnerUserID = userID
+	sub.CreatedAt = now
+	sub.UpdatedAt = now
+	f.subs[userID] = append([]store.PushSubscription{sub}, list...)
+	return sub, nil
+}
+
+func (f *fakeNotificationStore) ListPushSubscriptions(ctx context.Context, userID string) ([]store.PushSubscription, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]store.PushSubscription, len(f.subs[userID]))
+	copy(out, f.subs[userID])
+	return out, nil
+}
+
+func (f *fakeNotificationStore) DeletePushSubscription(ctx context.Context, userID, id string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	list := f.subs[userID]
+	for i := range list {
+		if list[i].ID == id {
+			f.subs[userID] = append(list[:i], list[i+1:]...)
+			return nil
+		}
+	}
+	return store.ErrNotFound
+}
+
+func (f *fakeNotificationStore) DeletePushSubscriptionByEndpoint(ctx context.Context, userID, endpoint string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	list := f.subs[userID]
+	kept := make([]store.PushSubscription, 0, len(list))
+	for _, s := range list {
+		if s.Endpoint != endpoint {
+			kept = append(kept, s)
+		}
+	}
+	f.subs[userID] = kept
+	return nil
+}
+
+func (f *fakeNotificationStore) UpdatePushSubscriptionDeliveryStatus(ctx context.Context, userID, id, lastError string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	list := f.subs[userID]
+	for i := range list {
+		if list[i].ID == id {
+			if lastError == "" {
+				now := time.Now().UTC()
+				list[i].LastUsedAt = &now
+				list[i].LastError = ""
+			} else {
+				list[i].LastError = lastError
+			}
+			f.subs[userID] = list
+			return nil
+		}
+	}
+	return nil
+}
+
+func (f *fakeNotificationStore) GetUserNotificationSettings(ctx context.Context, userID string) (store.UserNotificationSettings, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if s, ok := f.settings[userID]; ok {
+		return s, nil
+	}
+	return store.DefaultUserNotificationSettings(), nil
+}
+
+func (f *fakeNotificationStore) PutUserNotificationSettings(ctx context.Context, userID string, settings store.UserNotificationSettings) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.settings[userID] = settings
+	return nil
+}
+
+func newNotificationTestServer(t *testing.T, allowLoopbackPush bool) (*Server, *fakeNotificationStore, *hub.Hub) {
+	t.Helper()
+	cfg := config.ServerConfig{
+		BaseURL:     "https://vibe-planet.example",
+		TrustDomain: "vibe-planet.example",
+	}
+	ca, err := vpcrypto.GenerateCA(cfg.TrustDomain)
+	if err != nil {
+		t.Fatalf("GenerateCA: %v", err)
+	}
+	authSvc, err := auth.NewService(context.Background(), cfg, nil)
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	h := hub.NewHub(nil)
+	srv := NewServer(cfg, nil, authSvc, ca, h)
+	ns := newFakeNotificationStore()
+	srv.notifications = ns
+	kp, err := webpush.GenerateVAPIDKeys("mailto:test@vibe-planet.example")
+	if err != nil {
+		t.Fatalf("GenerateVAPIDKeys: %v", err)
+	}
+	if allowLoopbackPush {
+		srv.SetWebPushClient(webpush.NewClientWithLoopbackForTest(kp))
+	} else {
+		srv.SetWebPushClient(webpush.NewClient(kp))
+	}
+	srv.syncNotifications = true
+	return srv, ns, h
+}
+
+func makeValidPushKeys(t *testing.T) (string, string) {
+	t.Helper()
+	priv, err := ecdh.P256().GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("ecdh: %v", err)
+	}
+	authRaw := make([]byte, 16)
+	_, _ = io.ReadFull(rand.Reader, authRaw)
+	return base64.RawURLEncoding.EncodeToString(priv.PublicKey().Bytes()), base64.RawURLEncoding.EncodeToString(authRaw)
+}
+
+// @owasp OWASP-A01-02, ASVS-V08-01
+func TestNotificationHandlersTenantIsolationAndReadLifecycle(t *testing.T) {
+	srv, ns, h := newNotificationTestServer(t, false)
+	authed := srv.authedMux()
+
+	alice := auth.Principal{User: store.User{ID: "u-alice", Username: "alice", Role: "member"}, AuthMethod: "session"}
+	bob := auth.Principal{User: store.User{ID: "u-bob", Username: "bob", Role: "member"}, AuthMethod: "session"}
+
+	// Subscribe to real-time WS events for alice and bob
+	aliceCh, unsubAlice := h.Events().Subscribe("u-alice")
+	defer unsubAlice()
+	bobCh, unsubBob := h.Events().Subscribe("u-bob")
+	defer unsubBob()
+
+	// Dispatch a session completed notification for alice
+	srv.handleSessionNotification(hub.SessionNotificationEvent{
+		UserID: "u-alice",
+		Session: store.AgentSession{
+			ID:       "sess-1",
+			Title:    "Fix login bug",
+			Provider: "claude",
+		},
+		Kind:   "session.completed",
+		Detail: "All unit tests passed",
+	})
+
+	// Alice receives notification.created over WS; Bob receives nothing
+	select {
+	case ev := <-aliceCh:
+		if ev.Type != "notification.created" {
+			t.Fatalf("expected notification.created, got %q", ev.Type)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for alice notification.created event")
+	}
+	select {
+	case ev := <-bobCh:
+		t.Fatalf("tenant leak! bob received alice's event: %+v", ev)
+	default:
+	}
+
+	// Alice sees 1 unread notification
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/notifications", nil)
+	req = req.WithContext(auth.WithPrincipal(req.Context(), alice))
+	rec := httptest.NewRecorder()
+	authed.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var listResp struct {
+		Notifications []store.Notification `json:"notifications"`
+		UnreadCount   int                  `json:"unread_count"`
+	}
+	if err := json.NewDecoder(rec.Body).Decode(&listResp); err != nil {
+		t.Fatalf("decode list: %v", err)
+	}
+	if listResp.UnreadCount != 1 || len(listResp.Notifications) != 1 {
+		t.Fatalf("expected 1 unread notification, got %+v", listResp)
+	}
+	notifID := listResp.Notifications[0].ID
+
+	// Bob CANNOT mark read or delete Alice's notification (404)
+	for _, tc := range []struct {
+		method string
+		path   string
+	}{
+		{http.MethodPost, "/api/v1/notifications/" + notifID + "/read"},
+		{http.MethodDelete, "/api/v1/notifications/" + notifID},
+	} {
+		r := httptest.NewRequest(tc.method, tc.path, nil)
+		r = r.WithContext(auth.WithPrincipal(r.Context(), bob))
+		w := httptest.NewRecorder()
+		authed.ServeHTTP(w, r)
+		if w.Code != http.StatusNotFound {
+			t.Fatalf("cross-tenant %s %s: expected 404, got %d", tc.method, tc.path, w.Code)
+		}
+	}
+
+	// Alice marks notification read -> unread_count becomes 0
+	readReq := httptest.NewRequest(http.MethodPost, "/api/v1/notifications/"+notifID+"/read", nil)
+	readReq = readReq.WithContext(auth.WithPrincipal(readReq.Context(), alice))
+	readRec := httptest.NewRecorder()
+	authed.ServeHTTP(readRec, readReq)
+	if readRec.Code != http.StatusOK {
+		t.Fatalf("mark read failed: %d %s", readRec.Code, readRec.Body.String())
+	}
+	if cnt, _ := ns.CountUnreadNotifications(context.Background(), "u-alice"); cnt != 0 {
+		t.Fatalf("expected unread count 0 after read, got %d", cnt)
+	}
+}
+
+// @owasp OWASP-A01-16, ASVS-V04-06
+func TestPushSubscriptionValidationSSRFAndKeyRedaction(t *testing.T) {
+	srv, _, _ := newNotificationTestServer(t, false)
+	authed := srv.authedMux()
+	alice := auth.Principal{User: store.User{ID: "u-alice", Username: "alice", Role: "member"}, AuthMethod: "session"}
+	p256dh, authSecret := makeValidPushKeys(t)
+
+	// SSRF endpoint rejected with 400
+	ssrfBody, _ := json.Marshal(map[string]any{
+		"endpoint": "https://169.254.169.254/latest/meta-data/",
+		"keys":     map[string]string{"p256dh": p256dh, "auth": authSecret},
+	})
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/notifications/push/subscribe", bytes.NewReader(ssrfBody))
+	req = req.WithContext(auth.WithPrincipal(req.Context(), alice))
+	rec := httptest.NewRecorder()
+	authed.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for SSRF push endpoint, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// Valid public HTTPS endpoint accepted
+	validBody, _ := json.Marshal(map[string]any{
+		"endpoint":     "https://fcm.googleapis.com/fcm/send/token-xyz",
+		"device_label": "MacBook Chrome",
+		"keys":         map[string]string{"p256dh": p256dh, "auth": authSecret},
+	})
+	req2 := httptest.NewRequest(http.MethodPost, "/api/v1/notifications/push/subscribe", bytes.NewReader(validBody))
+	req2 = req2.WithContext(auth.WithPrincipal(req2.Context(), alice))
+	rec2 := httptest.NewRecorder()
+	authed.ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("expected 200 for valid push subscription, got %d: %s", rec2.Code, rec2.Body.String())
+	}
+
+	// Settings GET must return vapid_public_key and redacted subscriptions (NEVER p256dh or auth_secret)
+	getReq := httptest.NewRequest(http.MethodGet, "/api/v1/notifications/settings", nil)
+	getReq = getReq.WithContext(auth.WithPrincipal(getReq.Context(), alice))
+	getRec := httptest.NewRecorder()
+	authed.ServeHTTP(getRec, getReq)
+	if getRec.Code != http.StatusOK {
+		t.Fatalf("GET settings failed: %d %s", getRec.Code, getRec.Body.String())
+	}
+	rawBody := getRec.Body.String()
+	if bytes.Contains([]byte(rawBody), []byte(p256dh)) || bytes.Contains([]byte(rawBody), []byte(authSecret)) {
+		t.Fatalf("push subscription cryptographic keys leaked in settings response: %s", rawBody)
+	}
+}
+
+func TestNotificationPreferencesAndTestPushDeliveryWithAutoPrune(t *testing.T) {
+	srv, ns, _ := newNotificationTestServer(t, true)
+	authed := srv.authedMux()
+	alice := auth.Principal{User: store.User{ID: "u-alice", Username: "alice", Role: "member"}, AuthMethod: "session"}
+
+	var delivered int
+	var mu sync.Mutex
+	pushSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/ok":
+			mu.Lock()
+			delivered++
+			mu.Unlock()
+			w.WriteHeader(http.StatusCreated)
+		case "/expired":
+			w.WriteHeader(http.StatusGone)
+		}
+	}))
+	defer pushSrv.Close()
+
+	p256dh, authSecret := makeValidPushKeys(t)
+	_, _ = ns.UpsertPushSubscription(context.Background(), "u-alice", store.PushSubscription{
+		Endpoint:    pushSrv.URL + "/ok",
+		P256DH:      p256dh,
+		AuthSecret:  authSecret,
+		DeviceLabel: "Active Browser",
+	})
+	_, _ = ns.UpsertPushSubscription(context.Background(), "u-alice", store.PushSubscription{
+		Endpoint:    pushSrv.URL + "/expired",
+		P256DH:      p256dh,
+		AuthSecret:  authSecret,
+		DeviceLabel: "Old Browser",
+	})
+
+	// Disable NotifyOnCompleted via PUT /api/v1/notifications/settings
+	prefsBody, _ := json.Marshal(store.UserNotificationSettings{
+		InAppEnabled:       true,
+		ToastEnabled:       true,
+		BrowserPushEnabled: true,
+		WebPushEnabled:     true,
+		NotifyOnCompleted:  false,
+		NotifyOnFailed:     true,
+		NotifyOnPermission: true,
+	})
+	putReq := httptest.NewRequest(http.MethodPut, "/api/v1/notifications/settings", bytes.NewReader(prefsBody))
+	putReq = putReq.WithContext(auth.WithPrincipal(putReq.Context(), alice))
+	putRec := httptest.NewRecorder()
+	authed.ServeHTTP(putRec, putReq)
+	if putRec.Code != http.StatusOK {
+		t.Fatalf("PUT settings failed: %d %s", putRec.Code, putRec.Body.String())
+	}
+
+	// Completed event should be suppressed by preference
+	srv.handleSessionNotification(hub.SessionNotificationEvent{
+		UserID:  "u-alice",
+		Session: store.AgentSession{ID: "sess-suppressed", Title: "Suppressed"},
+		Kind:    "session.completed",
+	})
+	if cnt, _ := ns.CountUnreadNotifications(context.Background(), "u-alice"); cnt != 0 {
+		t.Fatalf("expected completed notification to be suppressed, got unread=%d", cnt)
+	}
+
+	// Permission request should fire and deliver Web Push + auto-prune 410 Gone subscription
+	srv.handleSessionNotification(hub.SessionNotificationEvent{
+		UserID:   "u-alice",
+		Session:  store.AgentSession{ID: "sess-perm", Title: "Deploy"},
+		Kind:     "permission.requested",
+		ToolName: "bash",
+		Detail:   "kubectl apply -f prod.yaml",
+	})
+	if cnt, _ := ns.CountUnreadNotifications(context.Background(), "u-alice"); cnt != 1 {
+		t.Fatalf("expected 1 permission notification, got %d", cnt)
+	}
+	mu.Lock()
+	gotDelivered := delivered
+	mu.Unlock()
+	if gotDelivered != 1 {
+		t.Fatalf("expected 1 push delivery to /ok, got %d", gotDelivered)
+	}
+	remainingSubs, _ := ns.ListPushSubscriptions(context.Background(), "u-alice")
+	if len(remainingSubs) != 1 || remainingSubs[0].Endpoint != pushSrv.URL+"/ok" {
+		t.Fatalf("expected 410 Gone subscription to be pruned automatically, remaining: %+v", remainingSubs)
+	}
+
+	// Explicit test notification endpoint delivers and returns summary
+	testReq := httptest.NewRequest(http.MethodPost, "/api/v1/notifications/test", nil)
+	testReq = testReq.WithContext(auth.WithPrincipal(testReq.Context(), alice))
+	testRec := httptest.NewRecorder()
+	authed.ServeHTTP(testRec, testReq)
+	if testRec.Code != http.StatusOK {
+		t.Fatalf("POST /notifications/test failed: %d %s", testRec.Code, testRec.Body.String())
+	}
+	var testResp struct {
+		PushSent   int `json:"push_sent"`
+		PushFailed int `json:"push_failed"`
+	}
+	_ = json.NewDecoder(testRec.Body).Decode(&testResp)
+	if testResp.PushSent != 1 || testResp.PushFailed != 0 {
+		t.Fatalf("expected push_sent=1 push_failed=0, got %+v", testResp)
+	}
+}

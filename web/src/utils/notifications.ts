@@ -1,0 +1,204 @@
+import { NotificationRecord, PushSubscriptionView, apiFetch } from '../api/client';
+
+export type BrowserPushPermission = NotificationPermission | 'unsupported';
+
+export function sanitizeNotificationURL(raw?: string): string {
+  if (!raw || typeof raw !== 'string') return '/';
+  const s = raw.trim();
+  if (!s.startsWith('/') || s.startsWith('//') || s.startsWith('/\\') || s.includes('\\')) {
+    return '/';
+  }
+  if (/[\r\n\x00]/.test(s)) {
+    return '/';
+  }
+  if (typeof window !== 'undefined') {
+    try {
+      const resolved = new URL(s, window.location.origin);
+      if (resolved.origin !== window.location.origin) {
+        return '/';
+      }
+      return resolved.pathname + resolved.search + resolved.hash;
+    } catch {
+      return '/';
+    }
+  }
+  return s;
+}
+
+export function isWebPushSupported(): boolean {
+  return (
+    typeof window !== 'undefined' &&
+    typeof navigator !== 'undefined' &&
+    'serviceWorker' in navigator &&
+    'PushManager' in window &&
+    'Notification' in window
+  );
+}
+
+export function getBrowserNotificationPermission(): BrowserPushPermission {
+  if (typeof window === 'undefined' || !('Notification' in window)) {
+    return 'unsupported';
+  }
+  return window.Notification.permission;
+}
+
+export function urlBase64ToUint8Array(base64String: string): Uint8Array<ArrayBuffer> {
+  const padding = '='.repeat((4 - (base64String.length % 4)) % 4);
+  const base64 = (base64String + padding).replace(/-/g, '+').replace(/_/g, '/');
+  const rawData = window.atob(base64);
+  const buffer = new ArrayBuffer(rawData.length);
+  const outputArray = new Uint8Array(buffer);
+  for (let i = 0; i < rawData.length; i++) {
+    outputArray[i] = rawData.charCodeAt(i);
+  }
+  return outputArray;
+}
+
+export function detectDeviceLabel(): string {
+  if (typeof navigator === 'undefined') return 'Browser';
+  const ua = navigator.userAgent || '';
+  const os = /iPhone|iPad|iPod/i.test(ua)
+    ? 'iOS'
+    : /Android/i.test(ua)
+      ? 'Android'
+      : /Mac OS X|Macintosh/i.test(ua)
+        ? 'macOS'
+        : /Windows/i.test(ua)
+          ? 'Windows'
+          : /Linux/i.test(ua)
+            ? 'Linux'
+            : 'Device';
+  const browser = /Edg\//i.test(ua)
+    ? 'Edge'
+    : /Chrome\//i.test(ua) && !/Chromium/i.test(ua)
+      ? 'Chrome'
+      : /Firefox\//i.test(ua)
+        ? 'Firefox'
+        : /Safari\//i.test(ua) && !/Chrome/i.test(ua)
+          ? 'Safari'
+          : 'Browser';
+  return `${os} ${browser}`;
+}
+
+export async function registerNotificationServiceWorker(): Promise<ServiceWorkerRegistration | null> {
+  if (!isWebPushSupported()) return null;
+  const reg = await navigator.serviceWorker.register('/sw.js', { scope: '/' });
+  return reg;
+}
+
+export async function getCurrentBrowserPushSubscription(): Promise<PushSubscription | null> {
+  if (!isWebPushSupported()) return null;
+  try {
+    const reg = await navigator.serviceWorker.getRegistration('/');
+    if (!reg?.pushManager) return null;
+    return await reg.pushManager.getSubscription();
+  } catch {
+    return null;
+  }
+}
+
+export async function subscribeBrowserWebPush(
+  vapidPublicKey: string,
+  deviceLabel?: string
+): Promise<{ subscription: PushSubscription; saved: PushSubscriptionView }> {
+  if (!isWebPushSupported()) {
+    throw new Error('このブラウザは Web Push 通知に対応していません。');
+  }
+  if (!vapidPublicKey) {
+    throw new Error('サーバー側の Web Push (VAPID) が初期化されていません。');
+  }
+  const perm = await window.Notification.requestPermission();
+  if (perm !== 'granted') {
+    throw new Error(
+      perm === 'denied'
+        ? 'ブラウザで通知がブロックされています。ブラウザのサイト設定から通知を許可してください。'
+        : '通知の許可がキャンセルされました。'
+    );
+  }
+  const reg = await registerNotificationServiceWorker();
+  if (!reg?.pushManager) {
+    throw new Error('Service Worker の登録に失敗しました。');
+  }
+  let sub = await reg.pushManager.getSubscription();
+  if (!sub) {
+    sub = await reg.pushManager.subscribe({
+      userVisibleOnly: true,
+      applicationServerKey: urlBase64ToUint8Array(vapidPublicKey),
+    });
+  }
+  const json = sub.toJSON();
+  const endpoint = json.endpoint || sub.endpoint;
+  const p256dh = json.keys?.p256dh || '';
+  const auth = json.keys?.auth || '';
+  if (!endpoint || !p256dh || !auth) {
+    throw new Error('ブラウザから有効な Push 購読鍵を取得できませんでした。');
+  }
+  const resp = await apiFetch<{ subscription: PushSubscriptionView }>('/api/v1/notifications/push/subscribe', {
+    method: 'POST',
+    body: JSON.stringify({
+      endpoint,
+      device_label: (deviceLabel || '').trim() || detectDeviceLabel(),
+      keys: { p256dh, auth },
+    }),
+  });
+  return { subscription: sub, saved: resp.subscription };
+}
+
+export async function unsubscribeBrowserWebPush(): Promise<void> {
+  const sub = await getCurrentBrowserPushSubscription();
+  if (!sub) return;
+  const endpoint = sub.endpoint;
+  try {
+    await sub.unsubscribe();
+  } catch {
+    // ignore browser unsubscribe errors
+  }
+  if (endpoint) {
+    await apiFetch('/api/v1/notifications/push/unsubscribe', {
+      method: 'POST',
+      body: JSON.stringify({ endpoint }),
+    });
+  }
+}
+
+export function showFallbackBrowserNotification(
+  notif: NotificationRecord,
+  onClickNavigate?: (url: string) => void
+): void {
+  if (typeof window === 'undefined' || !('Notification' in window)) return;
+  if (window.Notification.permission !== 'granted') return;
+  try {
+    const safeUrl = sanitizeNotificationURL(notif.url);
+    const n = new window.Notification(notif.title, {
+      body: notif.body,
+      tag: notif.session_id ? `vp-${notif.kind}-${notif.session_id}` : `vp-${notif.id}`,
+      requireInteraction: notif.kind === 'permission.requested',
+    });
+    n.onclick = () => {
+      try {
+        window.focus();
+      } catch {
+        // ignore
+      }
+      onClickNavigate?.(safeUrl);
+      n.close();
+    };
+  } catch {
+    // Some mobile browsers only allow notifications via Service Worker registration
+  }
+}
+
+export function formatRelativeNotificationTime(iso?: string): string {
+  if (!iso) return '';
+  const ms = Date.parse(iso);
+  if (Number.isNaN(ms)) return '';
+  const diffSec = Math.max(0, Math.floor((Date.now() - ms) / 1000));
+  if (diffSec < 60) return 'たった今';
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return `${diffMin}分前`;
+  const diffHr = Math.floor(diffMin / 60);
+  if (diffHr < 24) return `${diffHr}時間前`;
+  const diffDay = Math.floor(diffHr / 24);
+  if (diffDay < 7) return `${diffDay}日前`;
+  return new Date(ms).toLocaleDateString('ja-JP', { month: 'short', day: 'numeric' });
+}

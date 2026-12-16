@@ -3,6 +3,7 @@ import {
   Activity,
   AlertTriangle,
   ArrowRight,
+  Bell,
   Check,
   CheckCircle2,
   ChevronDown,
@@ -40,16 +41,26 @@ import {
   ServerSettingsResponse,
   SessionRecord,
   User,
+  UserNotificationSettings,
   UserReviewSettings,
   UserSettingsResponse,
   apiFetch,
   registerPasskey,
 } from '../api/client';
+import { NotificationSettingsPanel } from '../components/NotificationSettingsPanel';
 import { evaluateFilterPreview } from '../utils/reviewFilterPreview';
 
-export type SettingsTab = 'account' | 'review' | 'security' | 'mcp' | 'auth' | 'system';
+export type SettingsTab = 'account' | 'notifications' | 'review' | 'security' | 'mcp' | 'auth' | 'system';
 
-export const VALID_SETTINGS_TABS = new Set<SettingsTab>(['account', 'review', 'security', 'mcp', 'auth', 'system']);
+export const VALID_SETTINGS_TABS = new Set<SettingsTab>([
+  'account',
+  'notifications',
+  'review',
+  'security',
+  'mcp',
+  'auth',
+  'system',
+]);
 
 interface Props {
   user: User;
@@ -60,6 +71,8 @@ interface Props {
   onUserUpdated: (user: User, hasPassword?: boolean) => void;
   onAuthConfigRefresh: () => void;
   onLoggedOut: () => void;
+  onNotificationSettingsChanged?: (settings: UserNotificationSettings) => void;
+  onWebPushSubscriptionChanged?: (subscribed: boolean) => void;
 }
 
 const MCP_TOOLS = [
@@ -130,6 +143,8 @@ export function SettingsPage({
   onUserUpdated,
   onAuthConfigRefresh,
   onLoggedOut,
+  onNotificationSettingsChanged,
+  onWebPushSubscriptionChanged,
 }: Props) {
   // Account & Profile state
   const [displayName, setDisplayName] = useState(user.display_name || '');
@@ -567,6 +582,7 @@ export function SettingsPage({
     badge?: string;
   }[] = [
     { id: 'account', label: 'アカウント', desc: 'プロフィール・パスワード', icon: UserIcon },
+    { id: 'notifications', label: '通知', desc: 'Web Push・通知イベント・端末管理', icon: Bell },
     {
       id: 'review',
       label: 'レビュー・Git',
@@ -1883,6 +1899,13 @@ export function SettingsPage({
                 </button>
               </div>
             </form>
+          )}
+
+          {activeTab === 'notifications' && (
+            <NotificationSettingsPanel
+              onSettingsChanged={onNotificationSettingsChanged}
+              onSubscriptionChanged={onWebPushSubscriptionChanged}
+            />
           )}
         </div>
       </div>

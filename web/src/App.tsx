@@ -19,21 +19,33 @@ import {
   LiveEvent,
   LocalHistoryListResponse,
   LocalHistorySession,
+  NotificationListResponse,
+  NotificationRecord,
+  NotificationSettingsResponse,
   Project,
   Task,
   User,
+  UserNotificationSettings,
   Workspace,
   apiFetch,
   onUnauthorized,
   wsBaseURL,
 } from './api/client';
 import { CommandPalette } from './components/CommandPalette';
+import { NotificationCenter } from './components/NotificationCenter';
+import { NotificationToast } from './components/NotificationToast';
 import { AgentsPage } from './pages/AgentsPage';
 import { ChatPage, ChatSelection } from './pages/ChatPage';
 import { KanbanPage } from './pages/KanbanPage';
 import { LoginPage } from './pages/LoginPage';
 import { SettingsPage, SettingsTab, VALID_SETTINGS_TABS } from './pages/SettingsPage';
 import { ShellLaunchRequest, ShellPage } from './pages/ShellPage';
+import {
+  getCurrentBrowserPushSubscription,
+  isWebPushSupported,
+  sanitizeNotificationURL,
+  showFallbackBrowserNotification,
+} from './utils/notifications';
 import { ScrollDirection, ScrollDirectionTracker } from './utils/scrollDirection';
 import {
   UnreadConversationMap,
@@ -170,6 +182,28 @@ export function App() {
   const [syncGeneration, setSyncGeneration] = useState(0);
   const [unreadConversations, setUnreadConversations] = useState<UnreadConversationMap>({});
   const [unreadOwnerId, setUnreadOwnerId] = useState<string | null>(null);
+  const [notifications, setNotifications] = useState<NotificationRecord[]>([]);
+  const [notificationUnreadCount, setNotificationUnreadCount] = useState(0);
+  const [toastNotifications, setToastNotifications] = useState<NotificationRecord[]>([]);
+  const [notificationSettings, setNotificationSettings] = useState<UserNotificationSettings>({
+    in_app_enabled: true,
+    toast_enabled: true,
+    browser_push_enabled: true,
+    web_push_enabled: true,
+    notify_on_completed: true,
+    notify_on_failed: true,
+    notify_on_permission: true,
+    sound_enabled: false,
+  });
+  const [webPushSubscribed, setWebPushSubscribed] = useState(false);
+  const [webPushSupported] = useState(() => isWebPushSupported());
+  const notificationSettingsRef = useRef<UserNotificationSettings>(notificationSettings);
+  notificationSettingsRef.current = notificationSettings;
+  const notificationsRef = useRef<NotificationRecord[]>(notifications);
+  notificationsRef.current = notifications;
+  const webPushSubscribedRef = useRef(webPushSubscribed);
+  webPushSubscribedRef.current = webPushSubscribed;
+  const toastTimersRef = useRef<Map<string, number>>(new Map());
   const appBarVisibleRef = useRef(true);
   const appBarTransitionUntilRef = useRef(0);
   const eventSeqRef = useRef(0);
@@ -644,6 +678,153 @@ export function App() {
     });
   }, [closePalette]);
 
+  const loadNotifications = useCallback(async () => {
+    try {
+      const [listRes, cfgRes, browserSub] = await Promise.all([
+        apiFetch<NotificationListResponse>('/api/v1/notifications?limit=50'),
+        apiFetch<NotificationSettingsResponse>('/api/v1/notifications/settings').catch(() => null),
+        getCurrentBrowserPushSubscription(),
+      ]);
+      setNotifications(listRes.notifications || []);
+      setNotificationUnreadCount(listRes.unread_count || 0);
+      if (cfgRes?.settings) {
+        setNotificationSettings(cfgRes.settings);
+      }
+      setWebPushSubscribed(Boolean(browserSub));
+    } catch {
+      // ignore if offline or endpoint unavailable in legacy mocks
+    }
+  }, []);
+
+  const dismissToast = useCallback((id: string) => {
+    const timer = toastTimersRef.current.get(id);
+    if (timer !== undefined) {
+      window.clearTimeout(timer);
+      toastTimersRef.current.delete(id);
+    }
+    setToastNotifications((prev) => prev.filter((item) => item.id !== id));
+  }, []);
+
+  const enqueueToast = useCallback(
+    (notif: NotificationRecord) => {
+      setToastNotifications((prev) => [notif, ...prev.filter((item) => item.id !== notif.id)].slice(0, 3));
+      const existing = toastTimersRef.current.get(notif.id);
+      if (existing !== undefined) {
+        window.clearTimeout(existing);
+      }
+      const durationMs = notif.kind === 'permission.requested' ? 12000 : 6000;
+      const timer = window.setTimeout(() => {
+        toastTimersRef.current.delete(notif.id);
+        setToastNotifications((prev) => prev.filter((item) => item.id !== notif.id));
+      }, durationMs);
+      toastTimersRef.current.set(notif.id, timer);
+    },
+    []
+  );
+
+  const navigateToSafeNotificationURL = useCallback(
+    (rawURL: string) => {
+      const safe = sanitizeNotificationURL(rawURL);
+      const hashIdx = safe.indexOf('#');
+      if (hashIdx >= 0) {
+        const parsed = parseRouteHash(safe.slice(hashIdx));
+        navigateTo(parsed.view, parsed.chatSelection, false, parsed.settingsTab);
+        return;
+      }
+      if (safe === '/' || safe === '') {
+        return;
+      }
+      const parsed = parseRouteHash('#' + safe.replace(/^\/+/, ''));
+      navigateTo(parsed.view, parsed.chatSelection, false, parsed.settingsTab);
+    },
+    [navigateTo]
+  );
+
+  const handleOpenNotification = useCallback(
+    (notif: NotificationRecord, safeURL: string) => {
+      if (!notif.read_at) {
+        const nowISO = new Date().toISOString();
+        setNotifications((prev) => prev.map((n) => (n.id === notif.id ? { ...n, read_at: nowISO } : n)));
+        setNotificationUnreadCount((c) => Math.max(0, c - 1));
+        apiFetch<{ unread_count: number }>(`/api/v1/notifications/${encodeURIComponent(notif.id)}/read`, {
+          method: 'POST',
+        })
+          .then((res) => {
+            if (typeof res.unread_count === 'number') {
+              setNotificationUnreadCount(res.unread_count);
+            }
+          })
+          .catch(() => {});
+      }
+      navigateToSafeNotificationURL(safeURL);
+    },
+    [navigateToSafeNotificationURL]
+  );
+
+  const handleMarkAllNotificationsRead = useCallback(() => {
+    const nowISO = new Date().toISOString();
+    setNotifications((prev) => prev.map((n) => (n.read_at ? n : { ...n, read_at: nowISO })));
+    setNotificationUnreadCount(0);
+    apiFetch('/api/v1/notifications/read-all', { method: 'POST' }).catch(() => {});
+  }, []);
+
+  const handleDeleteNotification = useCallback((id: string) => {
+    const target = notificationsRef.current.find((n) => n.id === id);
+    const next = notificationsRef.current.filter((n) => n.id !== id);
+    notificationsRef.current = next;
+    setNotifications(next);
+    if (target && !target.read_at) {
+      setNotificationUnreadCount((c) => Math.max(0, c - 1));
+    }
+    apiFetch<{ unread_count: number }>(`/api/v1/notifications/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    })
+      .then((res) => {
+        if (typeof res.unread_count === 'number') {
+          setNotificationUnreadCount(res.unread_count);
+        }
+      })
+      .catch(() => {});
+  }, []);
+
+  const handleClearReadNotifications = useCallback(() => {
+    setNotifications((prev) => prev.filter((n) => !n.read_at));
+    apiFetch('/api/v1/notifications', { method: 'DELETE' }).catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    if (!user) {
+      setNotifications([]);
+      setNotificationUnreadCount(0);
+      setToastNotifications([]);
+      return;
+    }
+    loadNotifications();
+  }, [user, loadNotifications]);
+
+  // Handle click navigation messages forwarded by the Web Push Service Worker
+  useEffect(() => {
+    if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) return;
+    const onSWMessage = (event: MessageEvent) => {
+      if (event.data?.type === 'vp:navigate' && typeof event.data.url === 'string') {
+        navigateToSafeNotificationURL(event.data.url);
+        loadNotifications();
+      }
+    };
+    navigator.serviceWorker.addEventListener('message', onSWMessage);
+    return () => {
+      navigator.serviceWorker.removeEventListener('message', onSWMessage);
+    };
+  }, [navigateToSafeNotificationURL, loadNotifications]);
+
+  // Clear pending toast timers on unmount
+  useEffect(() => {
+    return () => {
+      toastTimersRef.current.forEach((timer) => window.clearTimeout(timer));
+      toastTimersRef.current.clear();
+    };
+  }, []);
+
   const refreshAuthConfig = useCallback(async () => {
     try {
       const cfg = await apiFetch<AuthConfig>('/api/v1/auth/config');
@@ -757,6 +938,7 @@ export function App() {
           // Resync everything missed while disconnected without reloading the UI
           loadData();
           loadLocalHistory(true);
+          loadNotifications();
           setSyncGeneration((n) => n + 1);
         }
         hasOpenedOnce = true;
@@ -984,6 +1166,42 @@ export function App() {
               setSelectedTask((cur) => (cur?.id === updatedTask.id ? updatedTask : cur));
             }
             scheduleDataSync();
+          } else if (msg.type === 'notification.created' && msg.payload?.id) {
+            const created = msg.payload as NotificationRecord;
+            const exists = notificationsRef.current.some((n) => n.id === created.id);
+            const nextList = [created, ...notificationsRef.current.filter((n) => n.id !== created.id)].slice(0, 100);
+            notificationsRef.current = nextList;
+            setNotifications(nextList);
+            if (!exists && !created.read_at) {
+              setNotificationUnreadCount((c) => c + 1);
+            }
+            if (notificationSettingsRef.current.toast_enabled) {
+              enqueueToast(created);
+            }
+            if (
+              !webPushSubscribedRef.current &&
+              notificationSettingsRef.current.browser_push_enabled &&
+              !isTabVisible()
+            ) {
+              showFallbackBrowserNotification(created, (url) => navigateToSafeNotificationURL(url));
+            }
+          } else if (msg.type === 'notification.updated' && msg.payload?.notification?.id) {
+            const updated = msg.payload.notification as NotificationRecord;
+            setNotifications((prev) => prev.map((n) => (n.id === updated.id ? updated : n)));
+            if (typeof msg.payload.unread_count === 'number') {
+              setNotificationUnreadCount(msg.payload.unread_count);
+            }
+          } else if (msg.type === 'notification.read_all') {
+            const nowISO = new Date().toISOString();
+            setNotifications((prev) => prev.map((n) => (n.read_at ? n : { ...n, read_at: nowISO })));
+            setNotificationUnreadCount(0);
+          } else if (msg.type === 'notification.deleted' && msg.payload?.id) {
+            setNotifications((prev) => prev.filter((n) => n.id !== msg.payload.id));
+            if (typeof msg.payload.unread_count === 'number') {
+              setNotificationUnreadCount(msg.payload.unread_count);
+            }
+          } else if (msg.type === 'notification.sync') {
+            loadNotifications();
           }
         } catch {
           // ignore
@@ -1045,7 +1263,17 @@ export function App() {
         ws.close();
       }
     };
-  }, [user, loadData, loadSessionsOnly, loadLocalHistory, markViewingSelectionRead, recordSessionReadNow]);
+  }, [
+    user,
+    loadData,
+    loadSessionsOnly,
+    loadLocalHistory,
+    loadNotifications,
+    enqueueToast,
+    navigateToSafeNotificationURL,
+    markViewingSelectionRead,
+    recordSessionReadNow,
+  ]);
 
   // Silently refresh conversation status & local CLI history when history drawer opens
   useEffect(() => {
@@ -1287,6 +1515,17 @@ export function App() {
             <span className="hidden xl:inline">Command</span>
             <kbd className="hidden sm:inline text-[10px] px-1 rounded bg-slate-800">⌘K</kbd>
           </button>
+          <NotificationCenter
+            notifications={notifications}
+            unreadCount={notificationUnreadCount}
+            webPushSubscribed={webPushSubscribed}
+            webPushSupported={webPushSupported}
+            onSelectNotification={handleOpenNotification}
+            onMarkAllRead={handleMarkAllNotificationsRead}
+            onDeleteNotification={handleDeleteNotification}
+            onClearRead={handleClearReadNotifications}
+            onOpenSettings={() => navigateTo('settings', null, false, 'notifications')}
+          />
           <button
             type="button"
             onClick={() => navigateTo('settings', null, false, settingsTab)}
@@ -1413,10 +1652,18 @@ export function App() {
               }}
               onAuthConfigRefresh={refreshAuthConfig}
               onLoggedOut={() => setUser(null)}
+              onNotificationSettingsChanged={setNotificationSettings}
+              onWebPushSubscriptionChanged={setWebPushSubscribed}
             />
           )}
         </main>
       ) : null}
+
+      <NotificationToast
+        items={toastNotifications}
+        onDismiss={dismissToast}
+        onOpen={handleOpenNotification}
+      />
 
       <CommandPalette
         open={paletteOpen}

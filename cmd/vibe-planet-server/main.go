@@ -57,6 +57,11 @@ func main() {
 
 	agentHub := hub.NewHub(st)
 	srv := api.NewServer(cfg, st, authSvc, ca, agentHub)
+	if wpClient, wpErr := api.BootstrapWebPush(ctx, st, cfg); wpErr != nil {
+		slog.Warn("Web Push VAPID initialization failed; continuing without Web Push", "err", wpErr)
+	} else {
+		srv.SetWebPushClient(wpClient)
+	}
 	handler := srv.Handler()
 
 	httpServer := &http.Server{

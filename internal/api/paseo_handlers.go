@@ -908,6 +908,12 @@ func (s *Server) handlePromptSession(w http.ResponseWriter, r *http.Request) {
 			"task_id":    sess.TaskID,
 			"status":     "failed",
 		})
+		go s.handleSessionNotification(hub.SessionNotificationEvent{
+			UserID:  p.User.ID,
+			Session: sess,
+			Kind:    "session.failed",
+			Detail:  err.Error(),
+		})
 		handleStoreErr(w, err)
 		return
 	}
@@ -1001,6 +1007,16 @@ func (s *Server) handleRespondPermission(w http.ResponseWriter, r *http.Request)
 	}, nil); err != nil {
 		handleStoreErr(w, err)
 		return
+	}
+	if s.notifications != nil {
+		if affected, err := s.notifications.MarkSessionPermissionNotificationsRead(r.Context(), p.User.ID, sess.ID); err == nil && affected > 0 {
+			if s.hub != nil {
+				unreadCount, _ := s.notifications.CountUnreadNotifications(r.Context(), p.User.ID)
+				s.hub.Events().Publish(p.User.ID, "notification.sync", map[string]any{
+					"unread_count": unreadCount,
+				})
+			}
+		}
 	}
 	s.recordAudit(r.Context(), p.User.ID, "user", "session.permission", "session", sess.ID, s.clientIP(r), map[string]any{"approved": approved, "decision": decision})
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})

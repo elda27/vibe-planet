@@ -1,0 +1,10 @@
+{
+  "name": "Vibe Planet",
+  "short_name": "Vibe Planet",
+  "description": "Secure Self-Hosted Agentic Control Plane & Kanban",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#020617",
+  "theme_color": "#4f46e5"
+}
