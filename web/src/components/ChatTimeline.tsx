@@ -10,6 +10,7 @@ import {
   HelpCircle,
   KeyRound,
   Layers,
+  ListPlus,
   Loader2,
   LogIn,
   Paperclip,
@@ -60,6 +61,8 @@ interface Props {
     answers?: Record<string, string | string[]>
   ) => void;
   onRequestLogin?: (provider: string) => void;
+  onQueueFailedPrompt?: (provider: string) => void;
+  hasQueuedPrompt?: boolean;
   onScrollDirection?: (dir: ScrollDirection) => void;
   emptyMessage?: string;
 }
@@ -467,6 +470,8 @@ export function ChatTimeline({
   onStop,
   onRespondPermission,
   onRequestLogin,
+  onQueueFailedPrompt,
+  hasQueuedPrompt,
   onScrollDirection,
   emptyMessage,
 }: Props) {
@@ -877,6 +882,22 @@ export function ChatTimeline({
                         <LogIn className="w-3.5 h-3.5" />
                         UIから {providerDisplayName(authProvider)} にログイン
                       </button>
+                      {onQueueFailedPrompt && !hasQueuedPrompt && (
+                        <button
+                          type="button"
+                          onClick={() => onQueueFailedPrompt(authProvider)}
+                          className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs font-medium transition"
+                        >
+                          <ListPlus className="w-3.5 h-3.5 text-amber-400" />
+                          失敗した指示をキューに追加
+                        </button>
+                      )}
+                      {hasQueuedPrompt && (
+                        <span className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-amber-500/15 border border-amber-500/35 text-amber-200 text-[11px]">
+                          <Check className="w-3 h-3 text-amber-400" />
+                          キュー保存済み（ログイン後に送信）
+                        </span>
+                      )}
                     </div>
                   )}
                 </div>

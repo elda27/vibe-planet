@@ -463,6 +463,9 @@ func (s *Server) startAgentSession(ctx context.Context, userID, workspaceID, age
 	if err != nil {
 		return store.AgentSession{}, err
 	}
+	if s.hub == nil || !s.hub.IsOnline(userID, agentID) {
+		return store.AgentSession{}, hub.ErrAgentOffline
+	}
 	if title == "" {
 		firstLine := strings.TrimSpace(prompt)
 		if idx := strings.IndexByte(firstLine, '\n'); idx != -1 {
@@ -807,7 +810,7 @@ func (s *Server) handlePromptSession(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	sess, err := s.store.GetAgentSession(r.Context(), p.User.ID, r.PathValue("id"))
+	sess, err := s.resources.GetAgentSession(r.Context(), p.User.ID, r.PathValue("id"))
 	if err != nil {
 		handleStoreErr(w, err)
 		return
@@ -815,13 +818,17 @@ func (s *Server) handlePromptSession(w http.ResponseWriter, r *http.Request) {
 	agentID := sess.AgentID
 	workDir := sess.WorkDir
 	if sess.WorkspaceID != "" {
-		ws, err := s.store.GetWorkspace(r.Context(), p.User.ID, sess.WorkspaceID)
+		ws, err := s.resources.GetWorkspace(r.Context(), p.User.ID, sess.WorkspaceID)
 		if err != nil {
 			handleStoreErr(w, err)
 			return
 		}
 		agentID = ws.AgentID
 		workDir = ws.WorktreePath
+	}
+	if s.hub == nil || !s.hub.IsOnline(p.User.ID, agentID) {
+		handleStoreErr(w, hub.ErrAgentOffline)
+		return
 	}
 	effModel, modelChanged := resolveSessionModelUpdate(sess.Model, req.Model)
 	effEffort, effortChanged := resolveSessionEffortUpdate(sess.ReasoningEffort, req.ReasoningEffort)

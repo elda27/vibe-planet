@@ -5,6 +5,7 @@ import {
   GitBranch,
   GitCommit,
   KeyRound,
+  ListPlus,
   LogIn,
   MessageSquarePlus,
   Play,
@@ -30,8 +31,20 @@ import {
 import { HighlightedDiffBlock } from './CodeDiffViewer';
 import { MarkdownContent } from './MarkdownContent';
 import { ModelSelect } from './ModelSelect';
+import { PromptQueuePanel } from './PromptQueuePanel';
 import { ProviderLoginModal } from './ProviderLoginModal';
 import { TerminalPane } from './TerminalPane';
+import {
+  QueueReason,
+  QueuedPromptItem,
+  buildQueueTargetKey,
+  classifySendError,
+  createQueueItemId,
+  detectUnresolvedAuthError,
+  matchesLoginTarget,
+  readPromptQueue,
+  savePromptQueue,
+} from '../utils/promptQueue';
 import { isProviderAuthErrorText, providerDisplayName, supportsProviderLogin } from '../utils/providerAuth';
 import { mergeSessionEvents } from '../utils/sessionEvents';
 
@@ -63,6 +76,23 @@ export function WorkspaceStudio({ workspace, taskId, initialSessionId, initialTa
   const [reasoningEffort, setReasoningEffort] = useState('');
   const [requirePerm, setRequirePerm] = useState(false);
   const [busy, setBusy] = useState(false);
+  const WORKSPACE_QUEUE_STORAGE_KEY = 'vp_workspace_prompt_queue';
+  const workspaceTargetKey = buildQueueTargetKey({ source: 'workspace', workspaceId: workspace.id });
+  const [promptQueue, setPromptQueue] = useState<QueuedPromptItem[]>(() =>
+    readPromptQueue(WORKSPACE_QUEUE_STORAGE_KEY)
+  );
+  const promptQueueRef = useRef<QueuedPromptItem[]>(promptQueue);
+  promptQueueRef.current = promptQueue;
+  const [queuePaused, setQueuePaused] = useState(false);
+  const [sendingQueueItemId, setSendingQueueItemId] = useState<string | null>(null);
+  const queueDrainingRef = useRef(false);
+  const lastSubmittedRef = useRef<{ prompt: string; provider: string; model: string; effort: string; requirePerm: boolean; autoQueued: boolean } | null>(null);
+  const clearedAuthRef = useRef<Set<string>>(new Set());
+  const [authClearEpoch, setAuthClearEpoch] = useState(0);
+
+  useEffect(() => {
+    savePromptQueue(promptQueue, WORKSPACE_QUEUE_STORAGE_KEY);
+  }, [promptQueue]);
   const [notice, setNotice] = useState('');
   const [loginProvider, setLoginProvider] = useState<string>('');
 
@@ -237,29 +267,90 @@ export function WorkspaceStudio({ workspace, taskId, initialSessionId, initialTa
   }, [syncGeneration, activeSessionId, loadSessions, loadSessionEvents]);
 
   const activeSession = sessions.find((s) => s.id === activeSessionId);
+  const activeWsQueueItems = useMemo(
+    () => promptQueue.filter((it) => it.targetKey === workspaceTargetKey),
+    [promptQueue, workspaceTargetKey]
+  );
+
+  const isSessionRunning =
+    activeSession?.status === 'running' || activeSession?.status === 'waiting_permission';
+
+  const unresolvedAuthError = useMemo(() => {
+    void authClearEpoch;
+    if (isSessionRunning) return null;
+    const raw = detectUnresolvedAuthError(events, activeSession?.provider || provider);
+    if (!raw) return null;
+    const sig = `${workspaceTargetKey}:${raw.authEventId ?? raw.promptEventId ?? raw.message}`;
+    if (clearedAuthRef.current.has(sig)) return null;
+    return raw;
+  }, [authClearEpoch, isSessionRunning, events, activeSession?.provider, provider, workspaceTargetKey]);
+
+  useEffect(() => {
+    if (!unresolvedAuthError || activeSession?.status !== 'failed') return;
+    const submitted = lastSubmittedRef.current;
+    if (!submitted || submitted.autoQueued) return;
+    submitted.autoQueued = true;
+    setPromptQueue((prev) => {
+      if (
+        prev.some(
+          (it) =>
+            it.targetKey === workspaceTargetKey &&
+            it.reason === 'auth_required' &&
+            it.prompt === submitted.prompt
+        )
+      ) {
+        return prev;
+      }
+      return [
+        {
+          id: createQueueItemId(),
+          targetKey: workspaceTargetKey,
+          target: {
+            source: 'workspace',
+            workspaceId: workspace.id,
+            sessionId: activeSession?.id,
+            agentId: workspace.agent_id,
+            workDir: workspace.worktree_path,
+            provider: submitted.provider,
+            model: submitted.model,
+            reasoningEffort: submitted.effort,
+            permissionMode: 'default',
+            requirePermission: submitted.requirePerm,
+          },
+          prompt: submitted.prompt,
+          attachments: [],
+          reason: 'auth_required',
+          reasonDetail:
+            unresolvedAuthError.message ||
+            `${providerDisplayName(unresolvedAuthError.provider)} のログインが必要です`,
+          createdAt: new Date().toISOString(),
+        },
+        ...prev,
+      ];
+    });
+  }, [unresolvedAuthError, activeSession?.status, activeSession?.id, workspaceTargetKey, workspace.id, workspace.agent_id, workspace.worktree_path]);
 
   useEffect(() => {
     setModel(activeSession?.model || '');
     setReasoningEffort(activeSession?.reasoning_effort || '');
   }, [activeSession?.id, activeSession?.model, activeSession?.reasoning_effort]);
 
-  const handleSendPrompt = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!prompt.trim()) return;
-    setBusy(true);
-    setNotice('');
-    try {
-      const effectiveProvider = activeSession?.provider || provider;
-      const effectiveModel = effectiveProvider === 'shell' ? '' : model.trim();
-      const effectiveEffort = effectiveProvider === 'shell' ? '' : reasoningEffort.trim();
+  const sendWorkspacePromptPayload = useCallback(
+    async (
+      text: string,
+      effectiveProvider: string,
+      effectiveModel: string,
+      effectiveEffort: string,
+      reqPerm: boolean
+    ) => {
       if (activeSession) {
         await apiFetch(`/api/v1/sessions/${activeSession.id}/prompt`, {
           method: 'POST',
           body: JSON.stringify({
-            prompt,
-            model: effectiveModel,
-            reasoning_effort: effectiveEffort,
-            require_permission: requirePerm,
+            prompt: text,
+            model: effectiveProvider === 'shell' ? '' : effectiveModel,
+            reasoning_effort: effectiveProvider === 'shell' ? '' : effectiveEffort,
+            require_permission: reqPerm,
           }),
         });
       } else {
@@ -267,19 +358,170 @@ export function WorkspaceStudio({ workspace, taskId, initialSessionId, initialTa
           method: 'POST',
           body: JSON.stringify({
             workspace_id: workspace.id,
-            provider,
-            model: effectiveModel,
-            reasoning_effort: effectiveEffort,
-            prompt,
-            require_permission: requirePerm,
+            provider: effectiveProvider,
+            model: effectiveProvider === 'shell' ? '' : effectiveModel,
+            reasoning_effort: effectiveProvider === 'shell' ? '' : effectiveEffort,
+            prompt: text,
+            require_permission: reqPerm,
           }),
         });
         setActiveSessionId(created.id);
         await loadSessions();
       }
+      lastSubmittedRef.current = {
+        prompt: text,
+        provider: effectiveProvider,
+        model: effectiveModel,
+        effort: effectiveEffort,
+        requirePerm: reqPerm,
+        autoQueued: false,
+      };
+    },
+    [activeSession, workspace.id, loadSessions]
+  );
+
+  const dispatchWorkspaceQueueItem = useCallback(
+    async (item: QueuedPromptItem) => {
+      if (queueDrainingRef.current) return;
+      queueDrainingRef.current = true;
+      setSendingQueueItemId(item.id);
+      setNotice('');
+      try {
+        await sendWorkspacePromptPayload(
+          item.prompt,
+          item.target.provider,
+          item.target.model,
+          item.target.reasoningEffort,
+          Boolean(item.target.requirePermission)
+        );
+        setPromptQueue((prev) => prev.filter((it) => it.id !== item.id));
+      } catch (err: any) {
+        const classified = classifySendError(item.target.provider, err?.message);
+        setPromptQueue((prev) =>
+          prev.map((it) =>
+            it.id === item.id
+              ? {
+                  ...it,
+                  reason: classified.reason,
+                  reasonDetail: classified.detail,
+                  lastError: classified.detail,
+                }
+              : it
+          )
+        );
+      } finally {
+        queueDrainingRef.current = false;
+        setSendingQueueItemId(null);
+      }
+    },
+    [sendWorkspacePromptPayload]
+  );
+
+  useEffect(() => {
+    void authClearEpoch;
+    if (queuePaused || queueDrainingRef.current || sendingQueueItemId || isSessionRunning || unresolvedAuthError) {
+      return;
+    }
+    const head = activeWsQueueItems[0];
+    if (!head || head.lastError || head.reason === 'auth_required') return;
+    if (head.reason === 'busy' && (activeSession?.status === 'failed' || activeSession?.status === 'cancelled')) {
+      return;
+    }
+    void dispatchWorkspaceQueueItem(head);
+  }, [
+    activeWsQueueItems,
+    queuePaused,
+    sendingQueueItemId,
+    isSessionRunning,
+    unresolvedAuthError,
+    activeSession?.status,
+    authClearEpoch,
+    dispatchWorkspaceQueueItem,
+  ]);
+
+  const wsQueueReason: QueueReason | null = unresolvedAuthError
+    ? 'auth_required'
+    : isSessionRunning
+      ? 'busy'
+      : activeWsQueueItems.length > 0
+        ? 'manual'
+        : null;
+
+  const handleSendPrompt = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const text = prompt.trim();
+    if (!text) return;
+    const effectiveProvider = activeSession?.provider || provider;
+    const effectiveModel = effectiveProvider === 'shell' ? '' : model.trim();
+    const effectiveEffort = effectiveProvider === 'shell' ? '' : reasoningEffort.trim();
+
+    if (wsQueueReason !== null) {
+      setPromptQueue((prev) => [
+        ...prev,
+        {
+          id: createQueueItemId(),
+          targetKey: workspaceTargetKey,
+          target: {
+            source: 'workspace',
+            workspaceId: workspace.id,
+            sessionId: activeSession?.id,
+            agentId: workspace.agent_id,
+            workDir: workspace.worktree_path,
+            provider: effectiveProvider,
+            model: effectiveModel,
+            reasoningEffort: effectiveEffort,
+            permissionMode: 'default',
+            requirePermission: requirePerm,
+          },
+          prompt: text,
+          attachments: [],
+          reason: wsQueueReason,
+          createdAt: new Date().toISOString(),
+        },
+      ]);
+      setPrompt('');
+      return;
+    }
+
+    setBusy(true);
+    setNotice('');
+    try {
+      await sendWorkspacePromptPayload(text, effectiveProvider, effectiveModel, effectiveEffort, requirePerm);
       setPrompt('');
     } catch (err: any) {
-      setNotice(err.message);
+      const msg = err?.message || '送信に失敗しました';
+      const classified = classifySendError(effectiveProvider, msg);
+      if (classified.shouldAutoQueue) {
+        setPromptQueue((prev) => [
+          ...prev,
+          {
+            id: createQueueItemId(),
+            targetKey: workspaceTargetKey,
+            target: {
+              source: 'workspace',
+              workspaceId: workspace.id,
+              sessionId: activeSession?.id,
+              agentId: workspace.agent_id,
+              workDir: workspace.worktree_path,
+              provider: effectiveProvider,
+              model: effectiveModel,
+              reasoningEffort: effectiveEffort,
+              permissionMode: 'default',
+              requirePermission: requirePerm,
+            },
+            prompt: text,
+            attachments: [],
+            reason: classified.reason,
+            reasonDetail: classified.detail,
+            lastError: classified.detail,
+            createdAt: new Date().toISOString(),
+          },
+        ]);
+        setPrompt('');
+        setNotice(`送信できなかったためキューに追加しました（${classified.detail}）`);
+      } else {
+        setNotice(msg);
+      }
     } finally {
       setBusy(false);
     }
@@ -635,24 +877,66 @@ export function WorkspaceStudio({ workspace, taskId, initialSessionId, initialTa
             )}
           </div>
 
+          <PromptQueuePanel
+            items={activeWsQueueItems}
+            paused={queuePaused}
+            sendingItemId={sendingQueueItemId}
+            onTogglePause={() => {
+              setQueuePaused((prev) => {
+                const next = !prev;
+                if (!next) {
+                  setPromptQueue((items) =>
+                    items.map((it) =>
+                      it.targetKey === workspaceTargetKey && it.lastError && it.reason !== 'auth_required'
+                        ? { ...it, lastError: undefined }
+                        : it
+                    )
+                  );
+                }
+                return next;
+              });
+            }}
+            onSendNow={(id) => {
+              const found = promptQueueRef.current.find((it) => it.id === id);
+              if (found) void dispatchWorkspaceQueueItem(found);
+            }}
+            onUpdatePrompt={(id, nextPrompt) => {
+              setPromptQueue((prev) =>
+                prev.map((it) => (it.id === id ? { ...it, prompt: nextPrompt } : it))
+              );
+            }}
+            onRemove={(id) => {
+              setPromptQueue((prev) => prev.filter((it) => it.id !== id));
+            }}
+            onClearAll={() => {
+              setPromptQueue((prev) => prev.filter((it) => it.targetKey !== workspaceTargetKey));
+            }}
+            onRequestLogin={(p) => setLoginProvider(p)}
+          />
+
           {/* Prompt Composer */}
           <form onSubmit={handleSendPrompt} className="flex gap-2">
             <input
               value={prompt}
               onChange={(e) => setPrompt(e.target.value)}
               placeholder={
-                activeSession
-                  ? `Send follow-up prompt to ${activeSession.provider}...`
-                  : `Enter prompt or command for ${provider}...`
+                wsQueueReason !== null
+                  ? 'キューに追加する指示を入力...'
+                  : activeSession
+                    ? `Send follow-up prompt to ${activeSession.provider}...`
+                    : `Enter prompt or command for ${provider}...`
               }
               className="flex-1 bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-sm text-slate-100 focus:outline-none focus:border-indigo-500"
             />
             <button
               type="submit"
               disabled={busy || !prompt.trim()}
-              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white text-sm font-medium"
+              className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-lg disabled:opacity-50 text-white text-sm font-medium ${
+                wsQueueReason !== null ? 'bg-amber-600 hover:bg-amber-500' : 'bg-indigo-600 hover:bg-indigo-500'
+              }`}
             >
-              <Send className="w-4 h-4" /> Run
+              {wsQueueReason !== null ? <ListPlus className="w-4 h-4" /> : <Send className="w-4 h-4" />}
+              {wsQueueReason !== null ? 'キューに追加' : 'Run'}
             </button>
           </form>
         </div>
@@ -850,8 +1134,28 @@ export function WorkspaceStudio({ workspace, taskId, initialSessionId, initialTa
           agentId={workspace.agent_id}
           provider={loginProvider}
           workDir={workspace.worktree_path}
+          queuedCount={activeWsQueueItems.filter((it) => matchesLoginTarget(it, workspace.agent_id, loginProvider)).length}
+          queueAutoSend={!queuePaused}
           onClose={() => setLoginProvider('')}
-          onSuccess={() => setNotice(`${providerDisplayName(loginProvider)} のログインが完了しました`)}
+          onSuccess={() => {
+            if (unresolvedAuthError) {
+              const sig = `${workspaceTargetKey}:${
+                unresolvedAuthError.authEventId ?? unresolvedAuthError.promptEventId ?? unresolvedAuthError.message
+              }`;
+              clearedAuthRef.current.add(sig);
+              setAuthClearEpoch((n) => n + 1);
+            }
+            setPromptQueue((prev) =>
+              prev.map((it) =>
+                it.targetKey === workspaceTargetKey &&
+                matchesLoginTarget(it, workspace.agent_id, loginProvider) &&
+                (it.reason === 'auth_required' || Boolean(it.lastError))
+                  ? { ...it, reason: 'manual' as QueueReason, reasonDetail: undefined, lastError: undefined }
+                  : it
+              )
+            );
+            setNotice(`${providerDisplayName(loginProvider)} のログインが完了しました`);
+          }}
         />
       )}
     </div>

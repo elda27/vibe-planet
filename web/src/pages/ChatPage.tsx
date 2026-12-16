@@ -17,6 +17,8 @@ import {
   GitBranch,
   GitCommit,
   Image as ImageIcon,
+  ListOrdered,
+  ListPlus,
   Loader2,
   LogIn,
   MessageSquare,
@@ -51,6 +53,7 @@ import { ChatTimeline, TimelineItem } from '../components/ChatTimeline';
 import { ImportProjectsModal } from '../components/ImportProjectsModal';
 import { LocalPathPicker } from '../components/LocalPathPicker';
 import { ModelSelect, formatEffortLabel } from '../components/ModelSelect';
+import { PromptQueuePanel } from '../components/PromptQueuePanel';
 import { ProviderLoginModal } from '../components/ProviderLoginModal';
 import { WorkDirAutocomplete, WorkDirSuggestion } from '../components/WorkDirAutocomplete';
 import { WorkspaceStudio } from '../components/WorkspaceStudio';
@@ -71,6 +74,19 @@ import {
   saveLastChatSettings,
 } from '../utils/chatSettings';
 import { isProviderAuthErrorText, providerDisplayName, supportsProviderLogin } from '../utils/providerAuth';
+import {
+  QueueReason,
+  QueuedPromptItem,
+  QueuedPromptTarget,
+  buildQueueTargetKey,
+  classifySendError,
+  createQueueItemId,
+  detectUnresolvedAuthError,
+  matchesLoginTarget,
+  readPromptQueue,
+  retargetQueuedItems,
+  savePromptQueue,
+} from '../utils/promptQueue';
 import {
   hasPendingPermissionRequest,
   mergeLatestTurnEvents,
@@ -391,8 +407,32 @@ export function ChatPage({
   const [permissionMode, setPermissionMode] = useState<string>(() => initialLastSettings?.permissionMode || 'default');
   const [busy, setBusy] = useState(false);
   const [errMsg, setErrMsg] = useState('');
+  const [queueNotice, setQueueNotice] = useState('');
+  const [promptQueue, setPromptQueue] = useState<QueuedPromptItem[]>(() => readPromptQueue());
+  const [queuePaused, setQueuePaused] = useState(false);
+  const [sendingQueueItemId, setSendingQueueItemId] = useState<string | null>(null);
+  const [sessionTurnEpoch, setSessionTurnEpoch] = useState(0);
+  const [authClearEpoch, setAuthClearEpoch] = useState(0);
 
   const modelTouchedKeyRef = useRef<string>('');
+  const promptQueueRef = useRef<QueuedPromptItem[]>(promptQueue);
+  promptQueueRef.current = promptQueue;
+  const queueDrainingRef = useRef(false);
+  const locallyStartedSessionsRef = useRef<Set<string>>(new Set());
+  const lastSubmittedTurnRef = useRef<
+    Record<
+      string,
+      {
+        targetKey: string;
+        target: QueuedPromptTarget;
+        prompt: string;
+        attachments: DraftAttachment[];
+        autoQueued: boolean;
+      }
+    >
+  >({});
+  const clearedAuthSigsRef = useRef<Set<string>>(new Set());
+  const prevOnlineAgentIdsRef = useRef<Set<string>>(new Set());
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const newChatScrollRef = useRef<HTMLDivElement | null>(null);
   const newChatScrollTrackerRef = useRef<ScrollDirectionTracker>(new ScrollDirectionTracker());
@@ -420,6 +460,10 @@ export function ChatPage({
   useEffect(() => {
     localLiveEventsRef.current = localLiveEvents;
   }, [localLiveEvents]);
+
+  useEffect(() => {
+    savePromptQueue(promptQueue);
+  }, [promptQueue]);
 
   const clearLocalHandoffTimers = useCallback(() => {
     localHandoffGenRef.current += 1;
@@ -1104,10 +1148,27 @@ export function ChatPage({
     let localBecameActive = false;
     let localFinished = false;
     let localStatusChanged = false;
+    let turnEpochChanged = false;
+    const authRequiredSessionIds = new Set<string>();
 
     for (const ev of liveEvents) {
       if (ev.seq <= lastEventSeqRef.current) continue;
       if (ev.seq > maxSeq) maxSeq = ev.seq;
+
+      if (ev.type === 'session.status' && ev.payload?.session_id) {
+        const sid = String(ev.payload.session_id);
+        const st = String(ev.payload?.status || '');
+        if (st === 'completed' || st === 'failed' || st === 'cancelled') {
+          if (locallyStartedSessionsRef.current.delete(sid)) {
+            turnEpochChanged = true;
+          }
+          if (st === 'completed') {
+            delete lastSubmittedTurnRef.current[sid];
+          }
+        }
+      } else if (ev.type === 'session.event' && ev.payload?.session_id && ev.payload?.kind === 'auth_required') {
+        authRequiredSessionIds.add(String(ev.payload.session_id));
+      }
 
       if (selection?.source === 'managed') {
         if (ev.type === 'session.event' && ev.payload?.session_id === selection.id) {
@@ -1138,6 +1199,43 @@ export function ChatPage({
       }
     }
     lastEventSeqRef.current = maxSeq;
+
+    if (turnEpochChanged) {
+      setSessionTurnEpoch((n) => n + 1);
+    }
+    if (authRequiredSessionIds.size > 0) {
+      const toEnqueue: QueuedPromptItem[] = [];
+      for (const sid of authRequiredSessionIds) {
+        const submitted = lastSubmittedTurnRef.current[sid];
+        if (!submitted || submitted.autoQueued) continue;
+        submitted.autoQueued = true;
+        toEnqueue.push({
+          id: createQueueItemId(),
+          targetKey: submitted.targetKey,
+          target: submitted.target,
+          prompt: submitted.prompt,
+          attachments: submitted.attachments,
+          reason: 'auth_required',
+          reasonDetail: `${providerDisplayName(submitted.target.provider)} のログインが必要です`,
+          createdAt: new Date().toISOString(),
+        });
+      }
+      if (toEnqueue.length > 0) {
+        setPromptQueue((prev) => {
+          const additions = toEnqueue.filter(
+            (cand) =>
+              !prev.some(
+                (it) =>
+                  it.targetKey === cand.targetKey &&
+                  it.reason === 'auth_required' &&
+                  it.prompt === cand.prompt
+              )
+          );
+          if (additions.length === 0) return prev;
+          return [...additions, ...prev];
+        });
+      }
+    }
 
     if (newManagedEvents.length > 0 && selection?.source === 'managed') {
       const sid = selection.id;
@@ -1213,6 +1311,21 @@ export function ChatPage({
     const wasRunning = prev === 'running' || prev === 'waiting_permission';
     const isTerminal = curStatus === 'completed' || curStatus === 'failed' || curStatus === 'cancelled';
     if (!wasRunning || !isTerminal) return;
+
+    const terminalSid =
+      selection?.source === 'managed'
+        ? selection.id
+        : selection?.source === 'local'
+          ? localContinueSessionId
+          : '';
+    if (terminalSid) {
+      if (locallyStartedSessionsRef.current.delete(terminalSid)) {
+        setSessionTurnEpoch((n) => n + 1);
+      }
+      if (curStatus === 'completed') {
+        delete lastSubmittedTurnRef.current[terminalSid];
+      }
+    }
 
     if (selection?.source === 'managed') {
       loadManagedEvents(selection.id, { silent: true, incremental: true });
@@ -1358,13 +1471,6 @@ export function ChatPage({
     setAttachments((prev) => prev.filter((a) => a.id !== id));
   };
 
-  const toAttachmentPayload = () =>
-    attachments.map((a) => ({
-      name: a.name,
-      mime_type: a.mime_type,
-      data_b64: a.data_b64,
-    }));
-
   const activeLocalContinueSession = localContinueSessionId
     ? sessions.find((s) => s.id === localContinueSessionId) || null
     : null;
@@ -1392,151 +1498,747 @@ export function ChatPage({
     }
   }, []);
 
-  const canSend = !busy && (Boolean(prompt.trim()) || attachments.length > 0);
+  const onlineAgents = useMemo(() => agents.filter((a) => a.status === 'online'), [agents]);
+  const activeTargetKey = useMemo(() => buildQueueTargetKey(selection), [selection]);
 
-  const handleSubmitMessage = async (e?: React.FormEvent) => {
-    e?.preventDefault();
-    if (!canSend) return;
-    setBusy(true);
-    setErrMsg('');
-    const text = prompt.trim();
-    const attPayload = toAttachmentPayload();
-    const effectiveMode = permissionMode === 'default' ? '' : permissionMode;
+  const activeProvider =
+    selection?.source === 'managed'
+      ? activeManagedSession?.provider || 'agy'
+      : selection?.source === 'local'
+        ? localDetail?.provider || 'agy'
+        : provider;
+
+  const isActiveRunning =
+    (selection?.source === 'managed' &&
+      (activeManagedSession?.status === 'running' || activeManagedSession?.status === 'waiting_permission')) ||
+    (selection?.source === 'local' &&
+      (activeLocalContinueSession?.status === 'running' ||
+        activeLocalContinueSession?.status === 'waiting_permission'));
+
+  const isTargetAgentOffline = useMemo(() => {
+    if (agents.length === 0) return false;
+    if (selection?.source === 'managed') {
+      if (!activeManagedSession) return false;
+      const ag = agentMap.get(activeManagedSession.agent_id);
+      return !ag || ag.status !== 'online';
+    }
+    if (selection?.source === 'local') {
+      const ag = agentMap.get(selection.agentId);
+      return !ag || ag.status !== 'online';
+    }
+    if (selectedAgentId) {
+      const ag = agentMap.get(selectedAgentId);
+      return !ag || ag.status !== 'online';
+    }
+    return onlineAgents.length === 0;
+  }, [agents.length, selection, activeManagedSession, agentMap, selectedAgentId, onlineAgents.length]);
+
+  const activeUnresolvedAuthError = useMemo(() => {
+    // Re-evaluate whenever authClearEpoch updates
+    void authClearEpoch;
+    if (isActiveRunning) return null;
+    const raw =
+      selection?.source === 'managed'
+        ? detectUnresolvedAuthError(managedEvents, activeManagedSession?.provider)
+        : selection?.source === 'local'
+          ? detectUnresolvedAuthError(localLiveEvents, localDetail?.provider)
+          : null;
+    if (!raw) return null;
+    const sig = `${activeTargetKey}:${raw.authEventId ?? raw.promptEventId ?? raw.message}`;
+    if (clearedAuthSigsRef.current.has(sig)) return null;
+    return raw;
+  }, [
+    authClearEpoch,
+    isActiveRunning,
+    selection?.source,
+    managedEvents,
+    activeManagedSession?.provider,
+    localLiveEvents,
+    localDetail?.provider,
+    activeTargetKey,
+  ]);
+
+  const activeQueueItems = useMemo(
+    () => promptQueue.filter((it) => it.targetKey === activeTargetKey),
+    [promptQueue, activeTargetKey]
+  );
+
+  const otherQueueCount = promptQueue.length - activeQueueItems.length;
+
+  const queueCountByTargetKey = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const item of promptQueue) {
+      counts.set(item.targetKey, (counts.get(item.targetKey) || 0) + 1);
+    }
+    return counts;
+  }, [promptQueue]);
+
+  // Fallback auth-error auto-queueing when a turn finishes with failed status + auth error text
+  useEffect(() => {
+    if (!activeUnresolvedAuthError) return;
+    const sid =
+      selection?.source === 'managed'
+        ? activeManagedSession?.id
+        : selection?.source === 'local'
+          ? localContinueSessionId
+          : '';
+    if (!sid) return;
+    const status =
+      selection?.source === 'managed'
+        ? activeManagedSession?.status
+        : activeLocalContinueSession?.status;
+    if (status !== 'failed') return;
+    const submitted = lastSubmittedTurnRef.current[sid];
+    if (!submitted || submitted.autoQueued) return;
+    submitted.autoQueued = true;
+    setPromptQueue((prev) => {
+      if (
+        prev.some(
+          (it) =>
+            it.targetKey === submitted.targetKey &&
+            it.reason === 'auth_required' &&
+            it.prompt === submitted.prompt
+        )
+      ) {
+        return prev;
+      }
+      return [
+        {
+          id: createQueueItemId(),
+          targetKey: submitted.targetKey,
+          target: submitted.target,
+          prompt: submitted.prompt,
+          attachments: submitted.attachments,
+          reason: 'auth_required',
+          reasonDetail:
+            activeUnresolvedAuthError.message ||
+            `${providerDisplayName(activeUnresolvedAuthError.provider)} のログインが必要です`,
+          createdAt: new Date().toISOString(),
+        },
+        ...prev,
+      ];
+    });
+  }, [
+    activeUnresolvedAuthError,
+    selection?.source,
+    activeManagedSession?.id,
+    activeManagedSession?.status,
+    localContinueSessionId,
+    activeLocalContinueSession?.status,
+  ]);
+
+  // Unlock offline/send-error queued items whenever their target agent comes online
+  useEffect(() => {
+    const curOnline = new Set(agents.filter((a) => a.status === 'online').map((a) => a.id));
+    const newlyOnline = new Set<string>();
+    for (const id of curOnline) {
+      if (!prevOnlineAgentIdsRef.current.has(id)) {
+        newlyOnline.add(id);
+      }
+    }
+    prevOnlineAgentIdsRef.current = curOnline;
+    if (newlyOnline.size === 0) return;
+
+    setPromptQueue((prev) => {
+      let changed = false;
+      const next = prev.map((item) => {
+        if (item.reason !== 'agent_offline' && item.reason !== 'send_error') return item;
+        const targetAgentId = (item.target.agentId || '').trim();
+        const matches = targetAgentId ? newlyOnline.has(targetAgentId) : curOnline.size > 0;
+        if (!matches) return item;
+        changed = true;
+        return {
+          ...item,
+          reason: 'manual' as QueueReason,
+          reasonDetail: undefined,
+          lastError: undefined,
+        };
+      });
+      return changed ? next : prev;
+    });
+  }, [agents]);
+
+  const buildCurrentQueueTarget = useCallback((): { targetKey: string; target: QueuedPromptTarget } => {
     const effectiveModel = model.trim();
     const effectiveEffort = reasoningEffort.trim();
+    if (selection?.source === 'managed' && activeManagedSession) {
+      const wsProject = activeWorkspace ? projectMap.get(activeWorkspace.project_id) : undefined;
+      return {
+        targetKey: `managed:${activeManagedSession.id}`,
+        target: {
+          source: 'managed',
+          sessionId: activeManagedSession.id,
+          agentId: activeManagedSession.agent_id,
+          workDir: wsProject?.repo_path || activeManagedSession.work_dir || '',
+          provider: activeManagedSession.provider,
+          model: activeManagedSession.provider === 'shell' ? '' : effectiveModel,
+          reasoningEffort: activeManagedSession.provider === 'shell' ? '' : effectiveEffort,
+          permissionMode,
+        },
+      };
+    }
+    if (selection?.source === 'local') {
+      const localProvider = localDetail?.provider || 'agy';
+      const localWorkDir = localDetail?.cwd && localDetail.cwd.startsWith('/') ? localDetail.cwd : '';
+      return {
+        targetKey: `local:${selection.agentId}:${selection.id}`,
+        target: {
+          source: 'local',
+          sessionId: localContinueSessionId || undefined,
+          agentId: selection.agentId,
+          localSessionId: selection.id,
+          externalSessionId: localDetail?.external_session_id || '',
+          title: localDetail?.title || '',
+          workDir: localWorkDir,
+          provider: localProvider,
+          model: localProvider === 'shell' ? '' : effectiveModel,
+          reasoningEffort: localProvider === 'shell' ? '' : effectiveEffort,
+          permissionMode,
+        },
+      };
+    }
+    return {
+      targetKey: 'new',
+      target: {
+        source: 'new',
+        agentId: selectedAgentId,
+        projectId: selectedProjectId,
+        workDir: workDir.trim(),
+        provider,
+        model: provider === 'shell' ? '' : effectiveModel,
+        reasoningEffort: provider === 'shell' ? '' : effectiveEffort,
+        permissionMode,
+      },
+    };
+  }, [
+    selection,
+    activeManagedSession,
+    activeWorkspace,
+    projectMap,
+    localDetail,
+    localContinueSessionId,
+    selectedAgentId,
+    selectedProjectId,
+    workDir,
+    provider,
+    model,
+    reasoningEffort,
+    permissionMode,
+  ]);
 
-    try {
-      if (!selection) {
-        // CASE 1: Start New Direct Agent Chat
+  const enqueueInstruction = useCallback(
+    (
+      targetKey: string,
+      target: QueuedPromptTarget,
+      text: string,
+      atts: DraftAttachment[],
+      reason: QueueReason,
+      reasonDetail?: string,
+      lastError?: string
+    ) => {
+      const item: QueuedPromptItem = {
+        id: createQueueItemId(),
+        targetKey,
+        target,
+        prompt: text,
+        attachments: atts,
+        reason,
+        reasonDetail,
+        lastError,
+        createdAt: new Date().toISOString(),
+      };
+      setPromptQueue((prev) => [...prev, item]);
+      return item;
+    },
+    []
+  );
+
+  const sendTargetPayload = useCallback(
+    async (
+      targetKey: string,
+      target: QueuedPromptTarget,
+      text: string,
+      atts: DraftAttachment[]
+    ): Promise<{ createdSession?: AgentSession; sessionId?: string }> => {
+      const attPayload = atts.map((a) => ({
+        name: a.name,
+        mime_type: a.mime_type,
+        data_b64: a.data_b64,
+      }));
+      const effectiveMode = target.permissionMode === 'default' ? '' : target.permissionMode;
+      const effectiveModel = target.provider === 'shell' ? '' : target.model.trim();
+      const effectiveEffort = target.provider === 'shell' ? '' : target.reasoningEffort.trim();
+
+      if (target.source === 'new') {
         const payload: Record<string, any> = {
-          provider,
-          model: provider === 'shell' ? '' : effectiveModel,
-          reasoning_effort: provider === 'shell' ? '' : effectiveEffort,
+          provider: target.provider,
+          model: effectiveModel,
+          reasoning_effort: effectiveEffort,
           prompt: text,
           attachments: attPayload,
           permission_mode: effectiveMode,
-          require_permission: provider === 'shell' && permissionMode === 'ask',
+          require_permission: target.provider === 'shell' && target.permissionMode === 'ask',
         };
-        if (selectedAgentId) payload.agent_id = selectedAgentId;
-        if (workDir.trim()) payload.work_dir = workDir.trim();
+        if (target.agentId) payload.agent_id = target.agentId;
+        if (target.workDir?.trim()) payload.work_dir = target.workDir.trim();
         const created = await apiFetch<AgentSession>('/api/v1/sessions', {
           method: 'POST',
           body: JSON.stringify(payload),
         });
+        lastSubmittedTurnRef.current[created.id] = {
+          targetKey: `managed:${created.id}`,
+          target: {
+            source: 'managed',
+            sessionId: created.id,
+            agentId: created.agent_id,
+            workDir: created.work_dir || target.workDir || '',
+            provider: created.provider || target.provider,
+            model: effectiveModel,
+            reasoningEffort: effectiveEffort,
+            permissionMode: target.permissionMode,
+          },
+          prompt: text,
+          attachments: atts,
+          autoQueued: false,
+        };
         persistLastChatSettings({
-          agentId: selectedAgentId,
-          projectId: selectedProjectId,
-          workDir: workDir.trim(),
-          provider,
-          model: provider === 'shell' ? '' : effectiveModel,
-          reasoningEffort: provider === 'shell' ? '' : effectiveEffort,
-          permissionMode,
+          agentId: target.agentId || '',
+          projectId: target.projectId || '',
+          workDir: target.workDir?.trim() || '',
+          provider: target.provider,
+          model: effectiveModel,
+          reasoningEffort: effectiveEffort,
+          permissionMode: target.permissionMode,
         });
-        setPrompt('');
-        setAttachments([]);
         onRefreshAll();
-        onSelect({ source: 'managed', id: created.id });
-      } else if (selection.source === 'managed' && activeManagedSession) {
-        // CASE 2: Follow-up in Managed Session
-        await apiFetch(`/api/v1/sessions/${activeManagedSession.id}/prompt`, {
+        if (!activeSelectionKeyRef.current) {
+          onSelect({ source: 'managed', id: created.id });
+        }
+        return { createdSession: created, sessionId: created.id };
+      }
+
+      if (target.source === 'managed' && target.sessionId) {
+        const sid = target.sessionId;
+        await apiFetch(`/api/v1/sessions/${sid}/prompt`, {
           method: 'POST',
           body: JSON.stringify({
             prompt: text,
-            model: activeManagedSession.provider === 'shell' ? '' : effectiveModel,
-            reasoning_effort: activeManagedSession.provider === 'shell' ? '' : effectiveEffort,
+            model: effectiveModel,
+            reasoning_effort: effectiveEffort,
             attachments: attPayload,
             permission_mode: effectiveMode,
-            require_permission: activeManagedSession.provider === 'shell' && permissionMode === 'ask',
+            require_permission: target.provider === 'shell' && target.permissionMode === 'ask',
           }),
         });
-        const wsProject = activeWorkspace ? projectMap.get(activeWorkspace.project_id) : undefined;
-        const managedWorkDir = wsProject?.repo_path || activeManagedSession.work_dir || '';
+        lastSubmittedTurnRef.current[sid] = {
+          targetKey,
+          target,
+          prompt: text,
+          attachments: atts,
+          autoQueued: false,
+        };
+        const managedSess = sessionsRef.current.find((s) => s.id === sid);
+        const ws = managedSess?.workspace_id ? workspaceMap.get(managedSess.workspace_id) : undefined;
+        const wsProject = ws ? projectMap.get(ws.project_id) : undefined;
+        const managedWorkDir = wsProject?.repo_path || managedSess?.work_dir || target.workDir || '';
+        const linkedTask = managedSess?.task_id ? taskMap.get(managedSess.task_id) : undefined;
         const resolvedManagedProj = wsProject
           ? { isRegistered: true, projectId: wsProject.id }
           : resolveConversationProject({
               projects,
               projectMap,
-              agentId: activeManagedSession.agent_id,
-              task: activeLinkedTask || undefined,
+              agentId: managedSess?.agent_id || target.agentId || '',
+              task: linkedTask,
               workDir: managedWorkDir,
             });
         persistLastChatSettings({
-          agentId: activeManagedSession.agent_id,
-          projectId: resolvedManagedProj.isRegistered && resolvedManagedProj.projectId ? resolvedManagedProj.projectId : '',
+          agentId: managedSess?.agent_id || target.agentId || '',
+          projectId:
+            resolvedManagedProj.isRegistered && resolvedManagedProj.projectId
+              ? resolvedManagedProj.projectId
+              : '',
           workDir: managedWorkDir,
-          provider: activeManagedSession.provider,
-          model: activeManagedSession.provider === 'shell' ? '' : effectiveModel,
-          reasoningEffort: activeManagedSession.provider === 'shell' ? '' : effectiveEffort,
-          permissionMode,
+          provider: managedSess?.provider || target.provider,
+          model: effectiveModel,
+          reasoningEffort: effectiveEffort,
+          permissionMode: target.permissionMode,
         });
         modelTouchedKeyRef.current = '';
-        setPrompt('');
-        setAttachments([]);
         onRefreshAll();
-        loadManagedEvents(activeManagedSession.id, { silent: true, incremental: true });
-      } else if (selection.source === 'local') {
-        // CASE 3: Native Resume & Continue right inside Local History Conversation
-        clearLocalHandoffTimers();
-        const localProvider = localDetail?.provider || 'agy';
-        const localModel = localProvider === 'shell' ? '' : effectiveModel;
-        const localEffort = localProvider === 'shell' ? '' : effectiveEffort;
-        const localWorkDir = localDetail?.cwd && localDetail.cwd.startsWith('/') ? localDetail.cwd : '';
-        if (localContinueSessionId) {
-          await apiFetch(`/api/v1/sessions/${localContinueSessionId}/prompt`, {
+        if (activeSelectionKeyRef.current === `managed:${sid}`) {
+          loadManagedEvents(sid, { silent: true, incremental: true });
+        }
+        return { sessionId: sid };
+      }
+
+      if (target.source === 'local' && target.agentId) {
+        if (activeSelectionKeyRef.current === targetKey) {
+          clearLocalHandoffTimers();
+        }
+        const continueId =
+          target.sessionId ||
+          (activeSelectionKeyRef.current === targetKey ? localContinueSessionIdRef.current : '');
+        const localWorkDir = target.workDir && target.workDir.startsWith('/') ? target.workDir : '';
+        let sid = continueId;
+        let created: AgentSession | undefined;
+
+        if (continueId) {
+          await apiFetch(`/api/v1/sessions/${continueId}/prompt`, {
             method: 'POST',
             body: JSON.stringify({
               prompt: text,
-              model: localModel,
-              reasoning_effort: localEffort,
+              model: effectiveModel,
+              reasoning_effort: effectiveEffort,
               attachments: attPayload,
               permission_mode: effectiveMode,
-              require_permission: localProvider === 'shell' && permissionMode === 'ask',
+              require_permission: target.provider === 'shell' && target.permissionMode === 'ask',
             }),
           });
-          syncLocalLiveTurnEvents(localContinueSessionId, localLiveEventsRef.current.length > 0);
+          if (activeSelectionKeyRef.current === targetKey) {
+            syncLocalLiveTurnEvents(continueId, localLiveEventsRef.current.length > 0);
+          }
         } else {
-          const created = await apiFetch<AgentSession>('/api/v1/sessions', {
+          created = await apiFetch<AgentSession>('/api/v1/sessions', {
             method: 'POST',
             body: JSON.stringify({
-              agent_id: selection.agentId,
-              provider: localProvider,
-              model: localModel,
-              reasoning_effort: localEffort,
-              external_session_id: localDetail?.external_session_id || '',
+              agent_id: target.agentId,
+              provider: target.provider,
+              model: effectiveModel,
+              reasoning_effort: effectiveEffort,
+              external_session_id: target.externalSessionId || '',
               permission_mode: effectiveMode,
               work_dir: localWorkDir,
-              title: localDetail?.title || '',
+              title: target.title || '',
               prompt: text,
               attachments: attPayload,
-              require_permission: localProvider === 'shell' && permissionMode === 'ask',
+              require_permission: target.provider === 'shell' && target.permissionMode === 'ask',
             }),
           });
-          localContinueSessionIdRef.current = created.id;
-          setLocalContinueSessionId(created.id);
-          syncLocalLiveTurnEvents(created.id, false);
+          sid = created.id;
+          if (activeSelectionKeyRef.current === targetKey) {
+            localContinueSessionIdRef.current = created.id;
+            setLocalContinueSessionId(created.id);
+            syncLocalLiveTurnEvents(created.id, false);
+          }
+        }
+        if (sid) {
+          lastSubmittedTurnRef.current[sid] = {
+            targetKey,
+            target: { ...target, sessionId: sid },
+            prompt: text,
+            attachments: atts,
+            autoQueued: false,
+          };
         }
         const resolvedLocalProj = resolveConversationProject({
           projects,
           projectMap,
-          agentId: selection.agentId,
+          agentId: target.agentId,
           workDir: localWorkDir,
         });
         persistLastChatSettings({
-          agentId: selection.agentId,
-          projectId: resolvedLocalProj.isRegistered && resolvedLocalProj.projectId ? resolvedLocalProj.projectId : '',
+          agentId: target.agentId,
+          projectId:
+            resolvedLocalProj.isRegistered && resolvedLocalProj.projectId
+              ? resolvedLocalProj.projectId
+              : '',
           workDir: localWorkDir,
-          provider: localProvider,
-          model: localModel,
-          reasoningEffort: localEffort,
-          permissionMode,
+          provider: target.provider,
+          model: effectiveModel,
+          reasoningEffort: effectiveEffort,
+          permissionMode: target.permissionMode,
         });
         modelTouchedKeyRef.current = '';
+        onRefreshAll();
+        return { createdSession: created, sessionId: sid };
+      }
+
+      throw new Error('送信先セッションが見つかりませんでした');
+    },
+    [
+      persistLastChatSettings,
+      onRefreshAll,
+      onSelect,
+      workspaceMap,
+      projectMap,
+      taskMap,
+      projects,
+      loadManagedEvents,
+      clearLocalHandoffTimers,
+      syncLocalLiveTurnEvents,
+    ]
+  );
+
+  const dispatchQueuedItem = useCallback(
+    async (item: QueuedPromptItem) => {
+      if (queueDrainingRef.current) return;
+      queueDrainingRef.current = true;
+      setSendingQueueItemId(item.id);
+      setErrMsg('');
+      setQueueNotice('');
+
+      try {
+        const res = await sendTargetPayload(item.targetKey, item.target, item.prompt, item.attachments);
+        if (res.sessionId) {
+          locallyStartedSessionsRef.current.add(res.sessionId);
+          setSessionTurnEpoch((n) => n + 1);
+        }
+        setPromptQueue((prev) => {
+          const remaining = prev.filter((it) => it.id !== item.id);
+          if (item.target.source === 'new' && res.createdSession) {
+            const created = res.createdSession;
+            return retargetQueuedItems(
+              remaining,
+              'new',
+              `managed:${created.id}`,
+              {
+                source: 'managed',
+                sessionId: created.id,
+                agentId: created.agent_id,
+                provider: created.provider || item.target.provider,
+                workDir: created.work_dir || item.target.workDir || '',
+              },
+              'busy'
+            );
+          }
+          if (item.target.source === 'local' && res.createdSession) {
+            const created = res.createdSession;
+            return retargetQueuedItems(
+              remaining,
+              item.targetKey,
+              item.targetKey,
+              { sessionId: created.id },
+              'busy'
+            );
+          }
+          return remaining;
+        });
+      } catch (e: any) {
+        const classified = classifySendError(item.target.provider, e?.message);
+        setPromptQueue((prev) =>
+          prev.map((it) =>
+            it.id === item.id
+              ? {
+                  ...it,
+                  reason: classified.reason,
+                  reasonDetail: classified.detail,
+                  lastError: classified.detail,
+                }
+              : it
+          )
+        );
+      } finally {
+        queueDrainingRef.current = false;
+        setSendingQueueItemId(null);
+      }
+    },
+    [sendTargetPayload]
+  );
+
+  // Automatic FIFO queue drain when recovery conditions are met (login completed, agent online, turn completed)
+  useEffect(() => {
+    void sessionTurnEpoch;
+    void authClearEpoch;
+    if (queuePaused || queueDrainingRef.current || sendingQueueItemId || promptQueue.length === 0) {
+      return;
+    }
+
+    // Check only the FIFO head of each targetKey (prefer active conversation first)
+    const headsByKey = new Map<string, QueuedPromptItem>();
+    for (const item of promptQueue) {
+      if (!headsByKey.has(item.targetKey)) {
+        headsByKey.set(item.targetKey, item);
+      }
+    }
+    const candidates: QueuedPromptItem[] = [];
+    const activeHead = headsByKey.get(activeTargetKey);
+    if (activeHead) candidates.push(activeHead);
+    for (const [k, item] of headsByKey.entries()) {
+      if (k !== activeTargetKey) candidates.push(item);
+    }
+
+    const isEligible = (item: QueuedPromptItem): boolean => {
+      if (item.lastError) return false;
+      if (item.reason === 'auth_required') return false;
+
+      // Verify target agent is online
+      const targetAgentId = (item.target.agentId || '').trim();
+      if (targetAgentId) {
+        const ag = agentMap.get(targetAgentId);
+        if (!ag || ag.status !== 'online') return false;
+      } else if (onlineAgents.length === 0) {
+        return false;
+      }
+
+      if (item.targetKey === activeTargetKey && activeUnresolvedAuthError) {
+        return false;
+      }
+
+      if (item.target.source === 'managed' && item.target.sessionId) {
+        const sid = item.target.sessionId;
+        if (locallyStartedSessionsRef.current.has(sid)) return false;
+        const sess = sessions.find((s) => s.id === sid);
+        if (!sess && item.reason === 'busy') return false;
+        if (sess && (sess.status === 'running' || sess.status === 'waiting_permission')) return false;
+        if (sess && (sess.status === 'failed' || sess.status === 'cancelled') && item.reason === 'busy') {
+          return false;
+        }
+      }
+
+      if (item.target.source === 'local') {
+        const sid =
+          item.target.sessionId || (item.targetKey === activeTargetKey ? localContinueSessionId : '');
+        if (sid) {
+          if (locallyStartedSessionsRef.current.has(sid)) return false;
+          const sess = sessions.find((s) => s.id === sid);
+          if (!sess && item.reason === 'busy') return false;
+          if (sess && (sess.status === 'running' || sess.status === 'waiting_permission')) return false;
+          if (sess && (sess.status === 'failed' || sess.status === 'cancelled') && item.reason === 'busy') {
+            return false;
+          }
+        }
+      }
+
+      return true;
+    };
+
+    const nextItem = candidates.find(isEligible);
+    if (nextItem) {
+      void dispatchQueuedItem(nextItem);
+    }
+  }, [
+    promptQueue,
+    queuePaused,
+    sendingQueueItemId,
+    agents,
+    agentMap,
+    onlineAgents.length,
+    sessions,
+    sessionTurnEpoch,
+    authClearEpoch,
+    activeTargetKey,
+    activeUnresolvedAuthError,
+    localContinueSessionId,
+    dispatchQueuedItem,
+  ]);
+
+  const composerQueueReason: QueueReason | null = isTargetAgentOffline
+    ? 'agent_offline'
+    : activeUnresolvedAuthError
+      ? 'auth_required'
+      : isActiveRunning
+        ? 'busy'
+        : activeQueueItems.length > 0
+          ? 'manual'
+          : null;
+
+  const canSend = !busy && (Boolean(prompt.trim()) || attachments.length > 0);
+
+  const handleQueueCurrentDraft = useCallback(
+    (explicitReason?: QueueReason, reasonDetail?: string) => {
+      const text = prompt.trim();
+      if (!text && attachments.length === 0) return;
+      const { targetKey, target } = buildCurrentQueueTarget();
+      const reason = explicitReason || composerQueueReason || 'manual';
+      const detail =
+        reasonDetail ||
+        (reason === 'auth_required'
+          ? `${providerDisplayName(target.provider)} のログイン完了後に送信されます`
+          : reason === 'agent_offline'
+            ? 'エージェントのオンライン復帰後に送信されます'
+            : reason === 'busy'
+              ? '現在の処理が完了した後に自動送信されます'
+              : undefined);
+      enqueueInstruction(targetKey, target, text, attachments, reason, detail);
+      setPrompt('');
+      setAttachments([]);
+      setErrMsg('');
+      setQueueNotice('');
+    },
+    [prompt, attachments, buildCurrentQueueTarget, composerQueueReason, enqueueInstruction]
+  );
+
+  const handleQueueFailedAuthPrompt = useCallback(
+    (targetProvider: string) => {
+      const promptText =
+        activeUnresolvedAuthError?.promptText ||
+        (selection?.source === 'managed'
+          ? activeManagedSession?.prompt || ''
+          : '');
+      if (!promptText.trim()) return;
+      const { targetKey, target } = buildCurrentQueueTarget();
+      const normalizedTarget: QueuedPromptTarget = {
+        ...target,
+        provider: targetProvider || target.provider,
+      };
+      setPromptQueue((prev) => {
+        if (
+          prev.some(
+            (it) =>
+              it.targetKey === targetKey &&
+              it.reason === 'auth_required' &&
+              it.prompt === promptText.trim()
+          )
+        ) {
+          return prev;
+        }
+        return [
+          {
+            id: createQueueItemId(),
+            targetKey,
+            target: normalizedTarget,
+            prompt: promptText.trim(),
+            attachments: [],
+            reason: 'auth_required',
+            reasonDetail: `${providerDisplayName(targetProvider)} のログインが必要です`,
+            createdAt: new Date().toISOString(),
+          },
+          ...prev,
+        ];
+      });
+    },
+    [activeUnresolvedAuthError, selection?.source, activeManagedSession?.prompt, buildCurrentQueueTarget]
+  );
+
+  const handleSubmitMessage = async (e?: React.FormEvent) => {
+    e?.preventDefault();
+    if (!canSend) return;
+
+    if (composerQueueReason !== null) {
+      handleQueueCurrentDraft(composerQueueReason);
+      return;
+    }
+
+    setBusy(true);
+    setErrMsg('');
+    setQueueNotice('');
+    const text = prompt.trim();
+    const currentAttachments = [...attachments];
+    const { targetKey, target } = buildCurrentQueueTarget();
+
+    try {
+      await sendTargetPayload(targetKey, target, text, currentAttachments);
+      setPrompt('');
+      setAttachments([]);
+    } catch (e: any) {
+      const msg = e?.message || 'メッセージの送信に失敗しました';
+      const classified = classifySendError(target.provider, msg);
+      if (classified.shouldAutoQueue) {
+        enqueueInstruction(
+          targetKey,
+          target,
+          text,
+          currentAttachments,
+          classified.reason,
+          classified.detail,
+          classified.detail
+        );
         setPrompt('');
         setAttachments([]);
-        onRefreshAll();
+        setQueueNotice('送信できなかったためキューに追加しました');
+      } else {
+        setErrMsg(msg);
       }
-    } catch (e: any) {
-      setErrMsg(e.message || 'メッセージの送信に失敗しました');
     } finally {
       setBusy(false);
     }
@@ -1729,15 +2431,7 @@ export function ChatPage({
     }
   };
 
-  const onlineAgents = agents.filter((a) => a.status === 'online');
   const totalConversations = allUnifiedItems.length;
-
-  const activeProvider =
-    selection?.source === 'managed'
-      ? activeManagedSession?.provider || 'agy'
-      : selection?.source === 'local'
-        ? localDetail?.provider || 'agy'
-        : provider;
 
   const activeModelAgentId =
     selection?.source === 'managed'
@@ -1746,18 +2440,19 @@ export function ChatPage({
         ? selection.agentId
         : targetAgent?.id;
 
-  const isActiveRunning =
-    (selection?.source === 'managed' &&
-      (activeManagedSession?.status === 'running' || activeManagedSession?.status === 'waiting_permission')) ||
-    (selection?.source === 'local' &&
-      (activeLocalContinueSession?.status === 'running' ||
-        activeLocalContinueSession?.status === 'waiting_permission'));
-
   const composerPlaceholder = !selection
-    ? `${activeProvider} への指示を入力...（画像・ファイルのコピペ添付可）`
-    : selection.source === 'local'
-      ? `${activeProvider} のこの会話をそのまま続ける...（画像コピペ可）`
-      : `${activeProvider} に続けて指示を送る...（画像コピペ可）`;
+    ? composerQueueReason === 'agent_offline'
+      ? `${activeProvider} への指示を入力...（オフラインのためキューに保存されます）`
+      : `${activeProvider} への指示を入力...（画像・ファイルのコピペ添付可）`
+    : composerQueueReason === 'auth_required'
+      ? `${activeProvider} のログイン完了後に実行する指示をキューに追加...`
+      : composerQueueReason === 'agent_offline'
+        ? `${activeProvider} への指示をキューに追加...（オンライン復帰時に送信）`
+        : composerQueueReason === 'busy'
+          ? `次の指示をキューに追加...（処理完了後に自動送信）`
+          : selection.source === 'local'
+            ? `${activeProvider} のこの会話をそのまま続ける...（画像コピペ可）`
+            : `${activeProvider} に続けて指示を送る...（画像コピペ可）`;
 
   const showAlwaysComposer = !(selection?.source === 'managed' && managedSubView !== 'chat');
 
@@ -1802,6 +2497,12 @@ export function ChatPage({
   ) => {
     const isSelected = isUnifiedItemSelected(item);
     const itemRunning = item.status === 'running' || item.status === 'waiting_permission';
+    const itemQueueKey = buildQueueTargetKey(item.selection);
+    const itemQueuedCount =
+      (queueCountByTargetKey.get(itemQueueKey) || 0) +
+      (item.managed && item.selection.source !== 'managed'
+        ? queueCountByTargetKey.get(`managed:${item.managed.id}`) || 0
+        : 0);
     const inGroup = Boolean(opts?.group);
     const subPath = inGroup ? relativeSubPath(item.workDir, opts?.group?.path) : '';
     const showSubtitleText = inGroup
@@ -1855,6 +2556,12 @@ export function ChatPage({
             </span>
           )}
           {itemRunning && <StatusBadge status={item.status} />}
+          {itemQueuedCount > 0 && (
+            <span className="shrink-0 whitespace-nowrap inline-flex items-center gap-0.5 text-[10px] px-1.5 py-0.2 rounded border bg-amber-500/20 border-amber-400/40 text-amber-200">
+              <ListOrdered className="w-2.5 h-2.5" />
+              {itemQueuedCount}
+            </span>
+          )}
         </div>
 
         {hasMetaRow && (
@@ -2424,6 +3131,8 @@ export function ChatPage({
                   onStop={isActiveRunning ? handleStopActive : undefined}
                   onRespondPermission={handleRespondPermission}
                   onRequestLogin={openProviderLogin}
+                  onQueueFailedPrompt={handleQueueFailedAuthPrompt}
+                  hasQueuedPrompt={activeQueueItems.some((it) => it.reason === 'auth_required')}
                   onScrollDirection={onScrollDirection}
                 />
               )
@@ -2533,6 +3242,8 @@ export function ChatPage({
                 onStop={isActiveRunning ? handleStopActive : undefined}
                 onRespondPermission={localContinueSessionId ? handleRespondPermission : undefined}
                 onRequestLogin={openProviderLogin}
+                onQueueFailedPrompt={handleQueueFailedAuthPrompt}
+                hasQueuedPrompt={activeQueueItems.some((it) => it.reason === 'auth_required')}
                 onScrollDirection={onScrollDirection}
                 emptyMessage="このローカルセッションに表示可能なメッセージが見つかりませんでした。"
               />
@@ -2554,6 +3265,19 @@ export function ChatPage({
         {showAlwaysComposer && (
           <div className="shrink-0 border-t border-slate-800/80 bg-slate-950/95 px-2.5 sm:px-4 pt-2 pb-[max(0.625rem,env(safe-area-inset-bottom))]">
             <div className="max-w-4xl mx-auto space-y-2">
+              {queueNotice && (
+                <div className="px-3 py-2 rounded-lg bg-amber-500/10 border border-amber-500/35 text-amber-200 text-xs flex flex-wrap items-center justify-between gap-2">
+                  <span className="break-words">{queueNotice}</span>
+                  <button
+                    type="button"
+                    onClick={() => setQueueNotice('')}
+                    className="text-amber-300 hover:text-white ml-auto"
+                  >
+                    ✕
+                  </button>
+                </div>
+              )}
+
               {errMsg && (
                 <div className="px-3 py-2 rounded-lg bg-rose-500/10 border border-rose-500/35 text-rose-200 text-xs flex flex-wrap items-center justify-between gap-2">
                   <span className="break-words">{errMsg}</span>
@@ -2568,12 +3292,67 @@ export function ChatPage({
                         {providerDisplayName(activeProvider)} にログイン
                       </button>
                     )}
+                    {(Boolean(prompt.trim()) || attachments.length > 0) && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          handleQueueCurrentDraft(
+                            isProviderAuthErrorText(activeProvider, errMsg) ? 'auth_required' : 'send_error',
+                            errMsg
+                          )
+                        }
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-amber-600/30 hover:bg-amber-600/45 border border-amber-500/40 text-amber-100 text-[11px] font-medium shrink-0"
+                      >
+                        <ListPlus className="w-3 h-3" />
+                        キューに退避
+                      </button>
+                    )}
                     <button type="button" onClick={() => setErrMsg('')} className="text-rose-300 hover:text-white">
                       ✕
                     </button>
                   </div>
                 </div>
               )}
+
+              <PromptQueuePanel
+                items={activeQueueItems}
+                otherQueueCount={otherQueueCount}
+                paused={queuePaused}
+                sendingItemId={sendingQueueItemId}
+                onTogglePause={() => {
+                  setQueuePaused((prev) => {
+                    const next = !prev;
+                    if (!next) {
+                      setPromptQueue((items) =>
+                        items.map((it) =>
+                          it.targetKey === activeTargetKey && it.lastError && it.reason !== 'auth_required'
+                            ? { ...it, lastError: undefined }
+                            : it
+                        )
+                      );
+                    }
+                    return next;
+                  });
+                }}
+                onSendNow={(id) => {
+                  const found = promptQueueRef.current.find((it) => it.id === id);
+                  if (found) {
+                    void dispatchQueuedItem(found);
+                  }
+                }}
+                onUpdatePrompt={(id, nextPrompt) => {
+                  setPromptQueue((prev) =>
+                    prev.map((it) => (it.id === id ? { ...it, prompt: nextPrompt } : it))
+                  );
+                }}
+                onRemove={(id) => {
+                  setPromptQueue((prev) => prev.filter((it) => it.id !== id));
+                }}
+                onClearAll={() => {
+                  setPromptQueue((prev) => prev.filter((it) => it.targetKey !== activeTargetKey));
+                }}
+                onRequestLogin={openProviderLogin}
+              />
 
               {/* Compact sticky processing status bar right above the input while running */}
               {isActiveRunning && (
@@ -2695,10 +3474,20 @@ export function ChatPage({
                   <button
                     type="submit"
                     disabled={!canSend}
-                    className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 text-white text-xs font-medium transition shrink-0"
+                    className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl disabled:opacity-40 text-white text-xs font-medium transition shrink-0 ${
+                      composerQueueReason !== null
+                        ? 'bg-amber-600 hover:bg-amber-500'
+                        : 'bg-indigo-600 hover:bg-indigo-500'
+                    }`}
                   >
-                    {busy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Send className="w-3.5 h-3.5" />}
-                    <span>{selection ? 'Send' : 'Start'}</span>
+                    {busy ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : composerQueueReason !== null ? (
+                      <ListPlus className="w-3.5 h-3.5" />
+                    ) : (
+                      <Send className="w-3.5 h-3.5" />
+                    )}
+                    <span>{composerQueueReason !== null ? 'キューに追加' : selection ? 'Send' : 'Start'}</span>
                   </button>
                 </div>
               </form>
@@ -2821,23 +3610,64 @@ export function ChatPage({
       />
 
       {/* Interactive Provider CLI Login Modal */}
-      {loginModal && (
-        <ProviderLoginModal
-          open={Boolean(loginModal)}
-          agentId={loginModal.agentId}
-          agentName={loginModal.agentName}
-          provider={loginModal.provider}
-          workDir={loginModal.workDir}
-          onClose={() => setLoginModal(null)}
-          onSuccess={() => {
-            onRefreshAll();
-            onRefreshLocal();
-          }}
-          onRetryAfterLogin={
-            loginModal.retrySessionId && loginModal.retryPrompt ? handleRetryAfterLogin : undefined
-          }
-        />
-      )}
+      {loginModal && (() => {
+        const matchingQueuedCount = promptQueue.filter((it) =>
+          matchesLoginTarget(it, loginModal.agentId, loginModal.provider)
+        ).length;
+        return (
+          <ProviderLoginModal
+            open={Boolean(loginModal)}
+            agentId={loginModal.agentId}
+            agentName={loginModal.agentName}
+            provider={loginModal.provider}
+            workDir={loginModal.workDir}
+            queuedCount={matchingQueuedCount}
+            queueAutoSend={!queuePaused}
+            onClose={() => setLoginModal(null)}
+            onSuccess={() => {
+              if (activeUnresolvedAuthError) {
+                const sig = `${activeTargetKey}:${
+                  activeUnresolvedAuthError.authEventId ??
+                  activeUnresolvedAuthError.promptEventId ??
+                  activeUnresolvedAuthError.message
+                }`;
+                clearedAuthSigsRef.current.add(sig);
+                setAuthClearEpoch((n) => n + 1);
+              }
+              setPromptQueue((prev) =>
+                prev.map((it) => {
+                  if (!matchesLoginTarget(it, loginModal.agentId, loginModal.provider)) return it;
+                  if (it.reason !== 'auth_required' && !it.lastError) return it;
+                  return {
+                    ...it,
+                    reason: 'manual' as QueueReason,
+                    reasonDetail: undefined,
+                    lastError: undefined,
+                  };
+                })
+              );
+              setQueueNotice('');
+              setErrMsg('');
+              onRefreshAll();
+              onRefreshLocal();
+            }}
+            retryLabel={
+              matchingQueuedCount > 0 && queuePaused
+                ? `キューの指示 (${matchingQueuedCount}件) を送信`
+                : undefined
+            }
+            onRetryAfterLogin={
+              matchingQueuedCount > 0 && queuePaused
+                ? () => {
+                    setQueuePaused(false);
+                  }
+                : matchingQueuedCount === 0 && loginModal.retrySessionId && loginModal.retryPrompt
+                  ? handleRetryAfterLogin
+                  : undefined
+            }
+          />
+        );
+      })()}
     </div>
   );
 }

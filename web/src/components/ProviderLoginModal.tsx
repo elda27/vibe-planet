@@ -35,6 +35,8 @@ interface Props {
   onSuccess?: () => void;
   retryLabel?: string;
   onRetryAfterLogin?: () => void;
+  queuedCount?: number;
+  queueAutoSend?: boolean;
 }
 
 export function ProviderLoginModal({
@@ -47,6 +49,8 @@ export function ProviderLoginModal({
   onSuccess,
   retryLabel,
   onRetryAfterLogin,
+  queuedCount = 0,
+  queueAutoSend = false,
 }: Props) {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
@@ -295,7 +299,12 @@ export function ProviderLoginModal({
             <div className="p-3 rounded-xl bg-emerald-500/15 border border-emerald-500/40 text-emerald-200 text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
               <div className="flex items-center gap-2 font-medium">
                 <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
-                <span>{providerDisplayName(normalizedProvider)} のログインが完了しました！</span>
+                <span>
+                  {providerDisplayName(normalizedProvider)} のログインが完了しました！
+                  {queuedCount > 0 && queueAutoSend
+                    ? ` キューの指示 (${queuedCount}件) を自動送信します。`
+                    : ''}
+                </span>
               </div>
               <div className="flex items-center gap-2 self-end sm:self-auto">
                 {onRetryAfterLogin && (
