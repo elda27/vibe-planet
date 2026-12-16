@@ -161,12 +161,24 @@ func (ca *CA) IssueServerCert(dnsNames []string, ips []net.IP, ttl time.Duration
 		return tls.Certificate{}, nil, nil, err
 	}
 	now := time.Now().UTC()
-	cn := ca.TrustDomain
-	if len(dnsNames) > 0 {
-		cn = dnsNames[0]
-	}
 	allIPs := []net.IP{net.ParseIP("127.0.0.1"), net.ParseIP("::1")}
 	allIPs = append(allIPs, ips...)
+	cleanDNS := make([]string, 0, len(dnsNames))
+	for _, raw := range dnsNames {
+		h := strings.TrimSpace(raw)
+		if h == "" {
+			continue
+		}
+		if ip := net.ParseIP(strings.TrimPrefix(strings.TrimSuffix(h, "]"), "[")); ip != nil {
+			allIPs = append(allIPs, ip)
+			continue
+		}
+		cleanDNS = append(cleanDNS, h)
+	}
+	cn := ca.TrustDomain
+	if len(cleanDNS) > 0 {
+		cn = cleanDNS[0]
+	}
 
 	tmpl := &x509.Certificate{
 		SerialNumber: serial,
@@ -174,7 +186,7 @@ func (ca *CA) IssueServerCert(dnsNames []string, ips []net.IP, ttl time.Duration
 			CommonName:   cn,
 			Organization: []string{"Vibe Planet Control Plane"},
 		},
-		DNSNames:              dnsNames,
+		DNSNames:              cleanDNS,
 		IPAddresses:           allIPs,
 		NotBefore:             now.Add(-5 * time.Minute),
 		NotAfter:              now.Add(ttl),

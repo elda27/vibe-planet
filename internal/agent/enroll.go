@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -100,13 +101,16 @@ func Enroll(ctx context.Context, opts EnrollOptions) (State, error) {
 
 	// Build prioritized candidate endpoints: direct mTLS endpoint first, then public relay/server URL
 	candidates := make([]string, 0, 2)
-	if ep := strings.TrimRight(strings.TrimSpace(opts.MTLSEndpoint), "/"); ep != "" {
+	if ep := normalizeEndpointURL(opts.MTLSEndpoint); ep != "" {
 		candidates = append(candidates, ep)
 	}
-	if ep := strings.TrimRight(strings.TrimSpace(opts.ServerURL), "/"); ep != "" {
+	if ep := normalizeEndpointURL(opts.ServerURL); ep != "" {
 		if len(candidates) == 0 || !strings.EqualFold(candidates[0], ep) {
 			candidates = append(candidates, ep)
 		}
+	}
+	if len(candidates) == 0 {
+		return State{}, errors.New("at least one of --server or --mtls-server is required")
 	}
 
 	expectedPin := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(opts.CASHA256, "sha256:")))
@@ -197,14 +201,7 @@ func Enroll(ctx context.Context, opts EnrollOptions) (State, error) {
 		}
 	}
 
-	mtlsEP := opts.MTLSEndpoint
-	if mtlsEP == "" {
-		mtlsEP = res.MTLSEndpoint
-	}
-	srvURL := res.ServerURL
-	if srvURL == "" {
-		srvURL = strings.TrimRight(opts.ServerURL, "/")
-	}
+	mtlsEP, srvURL := resolveEnrolledEndpoints(opts, res.MTLSEndpoint, res.ServerURL)
 	roots := opts.AllowedRoots
 	if len(roots) == 0 {
 		roots = res.AllowedRoots
@@ -241,6 +238,10 @@ func Enroll(ctx context.Context, opts EnrollOptions) (State, error) {
 //     fetches /api/v1/pki/ca.crt, verifies its SHA-256 against expectedCAPin, and pins
 //     TLS 1.3 RootCAs to that exact verified Post-Quantum Root CA!
 func buildEnrollHTTPClient(ctx context.Context, baseURL, expectedCAPin string, insecure bool) (*http.Client, error) {
+	u, err := url.Parse(baseURL)
+	if err != nil || u.Hostname() == "" {
+		return nil, fmt.Errorf("invalid endpoint URL %q", baseURL)
+	}
 	noRedirect := func(req *http.Request, via []*http.Request) error {
 		return http.ErrUseLastResponse
 	}
@@ -253,6 +254,7 @@ func buildEnrollHTTPClient(ctx context.Context, baseURL, expectedCAPin string, i
 					MinVersion:         tls.VersionTLS12,
 					CurvePreferences:   vpcrypto.PostQuantumCurvePreferences,
 					InsecureSkipVerify: true, //nolint:gosec
+					ServerName:         u.Hostname(),
 				},
 			},
 		}, nil
@@ -266,6 +268,7 @@ func buildEnrollHTTPClient(ctx context.Context, baseURL, expectedCAPin string, i
 			TLSClientConfig: &tls.Config{
 				MinVersion:       tls.VersionTLS12,
 				CurvePreferences: vpcrypto.PostQuantumCurvePreferences,
+				ServerName:       u.Hostname(),
 			},
 		},
 	}
@@ -295,6 +298,7 @@ func buildEnrollHTTPClient(ctx context.Context, baseURL, expectedCAPin string, i
 				MinVersion:         tls.VersionTLS13,
 				CurvePreferences:   vpcrypto.PostQuantumCurvePreferences,
 				InsecureSkipVerify: true, //nolint:gosec // Strictly followed by SHA-256 pin verification below
+				ServerName:         u.Hostname(),
 			},
 		},
 	}
@@ -322,7 +326,6 @@ func buildEnrollHTTPClient(ctx context.Context, baseURL, expectedCAPin string, i
 
 	pool := x509.NewCertPool()
 	pool.AddCert(caCert)
-	u, _ := url.Parse(baseURL)
 	return &http.Client{
 		Timeout:       20 * time.Second,
 		CheckRedirect: noRedirect,
@@ -335,6 +338,96 @@ func buildEnrollHTTPClient(ctx context.Context, baseURL, expectedCAPin string, i
 			},
 		},
 	}, nil
+}
+
+// normalizeEndpointURL trims whitespace and trailing slashes, and prepends https://
+// if a bare host or host:port value was supplied without an explicit scheme.
+func normalizeEndpointURL(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if !strings.Contains(s, "://") {
+		s = "https://" + s
+	}
+	return strings.TrimRight(s, "/")
+}
+
+// resolveEnrolledEndpoints preserves user-supplied endpoints (including explicit ports)
+// rather than letting the server's default/portless URLs overwrite them. When only one
+// endpoint was specified with an explicit port and the server's URL for the other endpoint
+// targets the same host/scheme without a port, the explicit port is inherited.
+func resolveEnrolledEndpoints(opts EnrollOptions, resMTLS, resServer string) (mtlsEP, srvURL string) {
+	optMTLS := normalizeEndpointURL(opts.MTLSEndpoint)
+	optServer := normalizeEndpointURL(opts.ServerURL)
+	srvMTLS := normalizeEndpointURL(resMTLS)
+	srvRelay := normalizeEndpointURL(resServer)
+
+	mtlsEP = optMTLS
+	if mtlsEP == "" {
+		mtlsEP = inheritPortIfSameHost(srvMTLS, optServer)
+	}
+
+	srvURL = optServer
+	if srvURL == "" {
+		srvURL = inheritPortIfSameHost(srvRelay, optMTLS)
+	}
+	if srvURL == "" {
+		srvURL = mtlsEP
+	}
+	return mtlsEP, srvURL
+}
+
+func inheritPortIfSameHost(targetURL, sourceURL string) string {
+	if targetURL == "" || sourceURL == "" {
+		return targetURL
+	}
+	tu, err1 := url.Parse(targetURL)
+	su, err2 := url.Parse(sourceURL)
+	if err1 != nil || err2 != nil {
+		return targetURL
+	}
+	if tu.Port() != "" || su.Port() == "" {
+		return targetURL
+	}
+	if !strings.EqualFold(tu.Scheme, su.Scheme) || !strings.EqualFold(tu.Hostname(), su.Hostname()) {
+		return targetURL
+	}
+	tu.Host = net.JoinHostPort(tu.Hostname(), su.Port())
+	return strings.TrimRight(tu.String(), "/")
+}
+
+// buildAgentHTTPClient creates an HTTP client that trusts both the OS system CA pool
+// (for public Cloudflare/TLS relays) and the agent's pinned internal Post-Quantum Root CA
+// (for direct HTTPS endpoints on custom ports).
+func buildAgentHTTPClient(targetURL string, caPEM []byte, timeout time.Duration, followRedirects bool) *http.Client {
+	pool, err := x509.SystemCertPool()
+	if err != nil || pool == nil {
+		pool = x509.NewCertPool()
+	}
+	if len(caPEM) > 0 {
+		pool.AppendCertsFromPEM(caPEM)
+	}
+	tlsCfg := &tls.Config{
+		MinVersion:       tls.VersionTLS12,
+		CurvePreferences: vpcrypto.PostQuantumCurvePreferences,
+		RootCAs:          pool,
+	}
+	if u, err := url.Parse(targetURL); err == nil && u.Hostname() != "" {
+		tlsCfg.ServerName = u.Hostname()
+	}
+	hc := &http.Client{
+		Timeout: timeout,
+		Transport: &http.Transport{
+			TLSClientConfig: tlsCfg,
+		},
+	}
+	if !followRedirects {
+		hc.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+			return http.ErrUseLastResponse
+		}
+	}
+	return hc
 }
 
 // SaveCredentials atomically writes CA cert, client cert, private key (0600), and agent.json.
@@ -428,12 +521,15 @@ func RenewCertificate(ctx context.Context, stateDir string) (State, error) {
 	}
 
 	// Fallback: HTTPS Proof-of-Possession renewal through public agent relay
-	ticket, err := acquirePoPTicket(ctx, st.ServerURL, certPEM, keyPEM)
+	ticket, err := acquirePoPTicket(ctx, st.ServerURL, caPEM, certPEM, keyPEM)
 	if err != nil {
 		return State{}, fmt.Errorf("renew pop auth failed: %w", err)
 	}
-	hc := &http.Client{Timeout: 20 * time.Second}
-	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, st.ServerURL+"/api/v1/agent/renew", bytes.NewReader(reqPayload))
+	hc := buildAgentHTTPClient(st.ServerURL, caPEM, 20*time.Second, false)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(st.ServerURL, "/")+"/api/v1/agent/renew", bytes.NewReader(reqPayload))
+	if err != nil {
+		return State{}, err
+	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Agent-PoP-Ticket", ticket)
 	resp, err := hc.Do(req)

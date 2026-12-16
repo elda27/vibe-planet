@@ -172,8 +172,11 @@ func LoadServerConfig(path string) (ServerConfig, error) {
 		}
 	}
 
-	// Ensure MTLS public URL hostname is in server cert SANs
+	// Ensure MTLS public URL, relay URL, and base URL hostnames are in server cert SANs
 	if u, err := url.Parse(cfg.MTLSPublicURL); err == nil && u.Hostname() != "" {
+		cfg.MTLSDNSNames = appendUnique(cfg.MTLSDNSNames, u.Hostname())
+	}
+	if u, err := url.Parse(cfg.AgentRelayURL); err == nil && u.Hostname() != "" {
 		cfg.MTLSDNSNames = appendUnique(cfg.MTLSDNSNames, u.Hostname())
 	}
 	if u, err := url.Parse(cfg.BaseURL); err == nil && u.Hostname() != "" {

@@ -196,6 +196,9 @@ func (s *Server) handleAgentEnroll(w http.ResponseWriter, r *http.Request) {
 
 	relayURL := s.cfg.AgentRelayURL
 	if relayURL == "" {
+		relayURL = s.cfg.MTLSPublicURL
+	}
+	if relayURL == "" {
 		relayURL = s.cfg.BaseURL
 	}
 	writeJSON(w, http.StatusCreated, map[string]any{

@@ -245,7 +245,7 @@ func (d *Daemon) dialControlPlane(ctx context.Context, st State, caPEM, certPEM,
 	if st.ServerURL == "" {
 		return nil, "", errors.New("no reachable server endpoint configured")
 	}
-	ticket, err := acquirePoPTicket(ctx, st.ServerURL, certPEM, keyPEM)
+	ticket, err := acquirePoPTicket(ctx, st.ServerURL, caPEM, certPEM, keyPEM)
 	if err != nil {
 		return nil, "", fmt.Errorf("pop authentication failed: %w", err)
 	}
@@ -254,6 +254,7 @@ func (d *Daemon) dialControlPlane(ctx context.Context, st State, caPEM, certPEM,
 	dialCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	ws, _, err := websocket.Dial(dialCtx, wsURL, &websocket.DialOptions{
+		HTTPClient: buildAgentHTTPClient(st.ServerURL, caPEM, 15*time.Second, true),
 		HTTPHeader: http.Header{
 			"X-Agent-PoP-Ticket": []string{ticket},
 		},
@@ -264,9 +265,10 @@ func (d *Daemon) dialControlPlane(ctx context.Context, st State, caPEM, certPEM,
 	return ws, "tunnel_pop", nil
 }
 
-func acquirePoPTicket(ctx context.Context, serverURL string, certPEM, keyPEM []byte) (string, error) {
-	hc := &http.Client{Timeout: 15 * time.Second}
-	req1, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(serverURL, "/")+"/api/v1/agent/challenge", nil)
+func acquirePoPTicket(ctx context.Context, serverURL string, caPEM, certPEM, keyPEM []byte) (string, error) {
+	baseURL := normalizeEndpointURL(serverURL)
+	hc := buildAgentHTTPClient(baseURL, caPEM, 15*time.Second, false)
+	req1, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/api/v1/agent/challenge", nil)
 	if err != nil {
 		return "", err
 	}
@@ -300,7 +302,7 @@ func acquirePoPTicket(ctx context.Context, serverURL string, certPEM, keyPEM []b
 		"client_cert_pem": string(certPEM),
 		"signature_b64":   base64.StdEncoding.EncodeToString(sig),
 	})
-	req2, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(serverURL, "/")+"/api/v1/agent/pop", bytes.NewReader(body))
+	req2, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/api/v1/agent/pop", bytes.NewReader(body))
 	if err != nil {
 		return "", err
 	}

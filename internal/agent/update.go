@@ -296,15 +296,13 @@ func doAuthenticatedAgentGET(ctx context.Context, st State, caPEM, certPEM, keyP
 		}
 		return nil, errors.New("no reachable server endpoint configured")
 	}
-	ticket, err := acquirePoPTicket(ctx, st.ServerURL, certPEM, keyPEM)
+	ticket, err := acquirePoPTicket(ctx, st.ServerURL, caPEM, certPEM, keyPEM)
 	if err != nil {
 		return nil, fmt.Errorf("pop authentication failed: %w", err)
 	}
-	hc := &http.Client{
-		Timeout:       timeout,
-		CheckRedirect: noRedirect,
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(st.ServerURL, "/")+reqPath, nil)
+	baseURL := normalizeEndpointURL(st.ServerURL)
+	hc := buildAgentHTTPClient(baseURL, caPEM, timeout, false)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+reqPath, nil)
 	if err != nil {
 		return nil, err
 	}
