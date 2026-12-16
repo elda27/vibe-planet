@@ -35,10 +35,12 @@ type Daemon struct {
 	writeMu sync.Mutex
 	ws      *websocket.Conn
 
-	terminals   *TerminalManager
-	runner      *SessionRunner
-	modelsCache *providerModelCache
-	quotaCache  *providerQuotaCache
+	terminals         *TerminalManager
+	runner            *SessionRunner
+	modelsCache       *providerModelCache
+	commandsCache     *providerCommandCache
+	quotaCache        *providerQuotaCache
+	commitMessageAIFn func(ctx context.Context, provider, repoRoot, prompt string) (string, error)
 
 	reconnectCh chan struct{}
 	updating    atomic.Bool
@@ -49,8 +51,9 @@ func NewDaemon(stateDir string, extraAllowedRoots []string) *Daemon {
 		stateDir:     stateDir,
 		allowedRoots: extraAllowedRoots,
 		reconnectCh:  make(chan struct{}, 1),
-		modelsCache:  newProviderModelCache(),
-		quotaCache:   newProviderQuotaCache(),
+		modelsCache:   newProviderModelCache(),
+		commandsCache: newProviderCommandCache(),
+		quotaCache:    newProviderQuotaCache(),
 	}
 	d.terminals = NewTerminalManagerWithSeq(
 		func(termID, dataB64 string, seq uint64) {
@@ -396,6 +399,17 @@ func (d *Daemon) handleRPC(ctx context.Context, env hub.Envelope) {
 		res, err := d.ListFiles(p)
 		d.sendRPCResult(env.ID, res, err)
 
+	case "files.search":
+		var p hub.SearchFilesParams
+		if len(env.Payload) > 0 {
+			if err := json.Unmarshal(env.Payload, &p); err != nil {
+				d.sendRPCResult(env.ID, nil, err)
+				return
+			}
+		}
+		res, err := d.SearchFiles(p)
+		d.sendRPCResult(env.ID, res, err)
+
 	case "files.read":
 		var p hub.ReadFileParams
 		if err := json.Unmarshal(env.Payload, &p); err != nil {
@@ -476,6 +490,15 @@ func (d *Daemon) handleRPC(ctx context.Context, env hub.Envelope) {
 			return
 		}
 		res, err := d.GitApply(ctx, p)
+		d.sendRPCResult(env.ID, res, err)
+
+	case "git.generate_commit_message":
+		var p hub.GitGenerateCommitMessageParams
+		if err := json.Unmarshal(env.Payload, &p); err != nil {
+			d.sendRPCResult(env.ID, nil, err)
+			return
+		}
+		res, err := d.GitGenerateCommitMessage(ctx, p)
 		d.sendRPCResult(env.ID, res, err)
 
 	case "git.revert":
@@ -633,6 +656,17 @@ func (d *Daemon) handleRPC(ctx context.Context, env hub.Envelope) {
 			}
 		}
 		res, err := d.ListModels(ctx, p)
+		d.sendRPCResult(env.ID, res, err)
+
+	case "commands.list":
+		var p hub.ListCommandsParams
+		if len(env.Payload) > 0 {
+			if err := json.Unmarshal(env.Payload, &p); err != nil {
+				d.sendRPCResult(env.ID, nil, err)
+				return
+			}
+		}
+		res, err := d.ListCommands(ctx, p)
 		d.sendRPCResult(env.ID, res, err)
 
 	case "quota.get":

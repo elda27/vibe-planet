@@ -105,6 +105,18 @@ type ListFilesParams struct {
 	SubPath      string `json:"sub_path,omitempty"`
 }
 
+type SearchFilesParams struct {
+	WorkDir string `json:"work_dir,omitempty"`
+	Query   string `json:"query,omitempty"`
+	Limit   int    `json:"limit,omitempty"`
+}
+
+type SearchFilesResult struct {
+	WorkDir   string      `json:"work_dir"`
+	Entries   []FileEntry `json:"entries"`
+	Truncated bool        `json:"truncated,omitempty"`
+}
+
 type BrowseDirParams struct {
 	Path string `json:"path,omitempty"`
 }
@@ -254,10 +266,14 @@ type GitBlockedFileNotice struct {
 }
 
 type GitApplyParams struct {
-	WorktreePath  string   `json:"worktree_path"`
-	Paths         []string `json:"paths"`
-	AutoCommit    bool     `json:"auto_commit,omitempty"`
-	CommitMessage string   `json:"commit_message,omitempty"`
+	WorktreePath          string   `json:"worktree_path"`
+	Paths                 []string `json:"paths"`
+	AutoCommit            bool     `json:"auto_commit,omitempty"`
+	CommitMessage         string   `json:"commit_message,omitempty"`
+	GenerateCommitMessage bool     `json:"generate_commit_message,omitempty"`
+	PreferredProvider     string   `json:"preferred_provider,omitempty"`
+	CommitMessageLanguage string   `json:"commit_message_language,omitempty"`
+	ContextHint           string   `json:"context_hint,omitempty"`
 }
 
 type GitApplyResult struct {
@@ -267,6 +283,20 @@ type GitApplyResult struct {
 	CommitMessage string                 `json:"commit_message,omitempty"`
 	Output        string                 `json:"output,omitempty"`
 	BlockedFiles  []GitBlockedFileNotice `json:"blocked_files,omitempty"`
+}
+
+type GitGenerateCommitMessageParams struct {
+	WorktreePath      string   `json:"worktree_path"`
+	Paths             []string `json:"paths,omitempty"`
+	PreferredProvider string   `json:"preferred_provider,omitempty"`
+	Language          string   `json:"language,omitempty"`
+	ContextHint       string   `json:"context_hint,omitempty"`
+}
+
+type GitGenerateCommitMessageResult struct {
+	Message  string `json:"message"`
+	Source   string `json:"source"`             // "ai" or "diff"
+	Provider string `json:"provider,omitempty"` // provider CLI used when Source == "ai"
 }
 
 type GitRevertParams struct {
@@ -459,6 +489,34 @@ type ListModelsResult struct {
 	Models   []ProviderModel `json:"models"`
 	Source   string          `json:"source,omitempty"` // "live", "cache", "fallback"
 	Warning  string          `json:"warning,omitempty"`
+}
+
+// Provider Slash Commands, Skills & Mentions Discovery
+
+type ListCommandsParams struct {
+	Provider string `json:"provider"`
+	WorkDir  string `json:"work_dir,omitempty"`
+	Refresh  bool   `json:"refresh,omitempty"`
+}
+
+type ProviderCommand struct {
+	Trigger      string `json:"trigger"`                  // "/", "$", "@"
+	Name         string `json:"name"`                     // command/skill/agent name without trigger
+	InsertText   string `json:"insert_text,omitempty"`    // optional custom text to insert (defaults to trigger+name)
+	Description  string `json:"description,omitempty"`
+	ArgumentHint string `json:"argument_hint,omitempty"`
+	Kind         string `json:"kind,omitempty"`           // "command", "skill", "prompt", "agent", "workflow"
+	Scope        string `json:"scope,omitempty"`          // "builtin", "repo", "user", "custom", "plugin"
+	Path         string `json:"path,omitempty"`           // optional path on agent host
+}
+
+type ListCommandsResult struct {
+	Provider string            `json:"provider"`
+	WorkDir  string            `json:"work_dir,omitempty"`
+	Triggers []string          `json:"triggers"`
+	Commands []ProviderCommand `json:"commands"`
+	Source   string            `json:"source,omitempty"` // "live", "local", "fallback"
+	Warning  string            `json:"warning,omitempty"`
 }
 
 // Provider Quota / Rate Limit Discovery (agy, codex)

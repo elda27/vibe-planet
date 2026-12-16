@@ -10,10 +10,19 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
+const (
+	AutoCommitModeAuto     = "auto"
+	AutoCommitModeDiff     = "diff"
+	AutoCommitModeTemplate = "template"
+)
+
 // UserReviewSettings holds per-user settings for code review Apply auto-commit and
 // suspicious/sensitive file filtering.
 type UserReviewSettings struct {
 	AutoCommitOnApply         bool     `json:"auto_commit_on_apply"`
+	AutoCommitMessageMode     string   `json:"auto_commit_message_mode"`
+	AutoCommitMessageLanguage string   `json:"auto_commit_message_language"`
+	AutoCommitMessageProvider string   `json:"auto_commit_message_provider"`
 	AutoCommitMessageTemplate string   `json:"auto_commit_message_template"`
 	SensitiveFilterEnabled    bool     `json:"sensitive_filter_enabled"`
 	FilterNewFilesOnly        bool     `json:"filter_new_files_only"`
@@ -55,6 +64,9 @@ type userSettingsEnvelope struct {
 func DefaultUserReviewSettings() UserReviewSettings {
 	return UserReviewSettings{
 		AutoCommitOnApply:         false,
+		AutoCommitMessageMode:     AutoCommitModeAuto,
+		AutoCommitMessageLanguage: "auto",
+		AutoCommitMessageProvider: "",
 		AutoCommitMessageTemplate: reviewfilter.DefaultCommitMessageTemplate,
 		SensitiveFilterEnabled:    true,
 		FilterNewFilesOnly:        true,
@@ -66,7 +78,37 @@ func DefaultUserReviewSettings() UserReviewSettings {
 
 func NormalizeUserReviewSettings(in UserReviewSettings) UserReviewSettings {
 	out := in
-	out.AutoCommitMessageTemplate = strings.TrimSpace(out.AutoCommitMessageTemplate)
+	rawTmpl := strings.TrimSpace(out.AutoCommitMessageTemplate)
+	out.AutoCommitMessageMode = strings.ToLower(strings.TrimSpace(out.AutoCommitMessageMode))
+	switch out.AutoCommitMessageMode {
+	case AutoCommitModeAuto, AutoCommitModeDiff, AutoCommitModeTemplate:
+	case "":
+		// Preserve legacy explicitly customized templates while automatically upgrading
+		// default fixed-template users to dynamic commit message generation.
+		if rawTmpl != "" && rawTmpl != reviewfilter.DefaultCommitMessageTemplate {
+			out.AutoCommitMessageMode = AutoCommitModeTemplate
+		} else {
+			out.AutoCommitMessageMode = AutoCommitModeAuto
+		}
+	default:
+		out.AutoCommitMessageMode = AutoCommitModeAuto
+	}
+
+	out.AutoCommitMessageLanguage = strings.ToLower(strings.TrimSpace(out.AutoCommitMessageLanguage))
+	switch out.AutoCommitMessageLanguage {
+	case "auto", "en", "ja":
+	default:
+		out.AutoCommitMessageLanguage = "auto"
+	}
+
+	out.AutoCommitMessageProvider = strings.ToLower(strings.TrimSpace(out.AutoCommitMessageProvider))
+	switch out.AutoCommitMessageProvider {
+	case "", "claude", "codex", "agy", "gemini", "copilot", "opencode":
+	default:
+		out.AutoCommitMessageProvider = ""
+	}
+
+	out.AutoCommitMessageTemplate = rawTmpl
 	if out.AutoCommitMessageTemplate == "" {
 		out.AutoCommitMessageTemplate = reviewfilter.DefaultCommitMessageTemplate
 	}
@@ -77,6 +119,11 @@ func NormalizeUserReviewSettings(in UserReviewSettings) UserReviewSettings {
 	out.CustomDenyPatterns = cleanPatternList(out.CustomDenyPatterns, 200)
 	out.CustomAllowPatterns = cleanPatternList(out.CustomAllowPatterns, 200)
 	return out
+}
+
+// EffectiveAutoCommitMessageMode returns the normalized commit message mode.
+func (s UserReviewSettings) EffectiveAutoCommitMessageMode() string {
+	return NormalizeUserReviewSettings(s).AutoCommitMessageMode
 }
 
 func cleanPatternList(items []string, maxCount int) []string {

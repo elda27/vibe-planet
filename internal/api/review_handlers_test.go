@@ -42,11 +42,13 @@ type fakeRPCCall struct {
 }
 
 type fakeAgentRPCCaller struct {
-	calls        []fakeRPCCall
-	changesResp  hub.GitReviewChangesResult
-	applyResp    hub.GitApplyResult
-	revertResp   hub.GitRevertResult
-	nextErr      error
+	calls          []fakeRPCCall
+	changesResp    hub.GitReviewChangesResult
+	applyResp      hub.GitApplyResult
+	revertResp     hub.GitRevertResult
+	commitMsgResp  hub.GitGenerateCommitMessageResult
+	commitMsgErr   error
+	nextErr        error
 }
 
 func (f *fakeAgentRPCCaller) Call(_ context.Context, userID, agentID, method string, params any, out any) error {
@@ -62,6 +64,11 @@ func (f *fakeAgentRPCCaller) Call(_ context.Context, userID, agentID, method str
 		payload = f.applyResp
 	case "git.revert":
 		payload = f.revertResp
+	case "git.generate_commit_message":
+		if f.commitMsgErr != nil {
+			return f.commitMsgErr
+		}
+		payload = f.commitMsgResp
 	}
 	if out != nil && payload != nil {
 		b, _ := json.Marshal(payload)
@@ -391,5 +398,118 @@ func TestAgentGitReviewChangesForwardsTouchedPathsAndAnnotatesMultiRepoBlockedFi
 	}
 	if res.Repos[1].Files[1].Blocked {
 		t.Fatalf("expected cmd/main.go in repo[1] not to be blocked, got %+v", res.Repos[1].Files[1])
+	}
+}
+
+func TestAgentGitApplyDefaultsToGeneratedCommitMessage(t *testing.T) {
+	srv := newTestServer(t)
+	srv.resources = newFakeTenantResourceStore()
+	us := newFakeUserSettingsStore()
+	// Simulate an existing user who previously saved auto_commit_on_apply=true with the legacy default template.
+	_ = us.PutUserReviewSettings(context.Background(), "user-alice", store.NormalizeUserReviewSettings(store.UserReviewSettings{
+		AutoCommitOnApply:         true,
+		AutoCommitMessageTemplate: "chore: apply reviewed changes ({count} files)",
+		SensitiveFilterEnabled:    true,
+		FilterNewFilesOnly:        true,
+	}))
+	srv.userSettings = us
+
+	rpc := &fakeAgentRPCCaller{
+		changesResp: hub.GitReviewChangesResult{
+			IsGitRepo: true,
+			RepoRoot:  "/home/dev/repo",
+			Branch:    "main",
+			Files: []hub.GitReviewFile{
+				{
+					Path:      "internal/api/review_handlers.go",
+					Status:    "modified",
+					IsNew:     false,
+					Additions: 15,
+					Deletions: 2,
+					Patch:     "+func handleAgentGitCommitMessage() {}\n",
+				},
+			},
+		},
+		applyResp: hub.GitApplyResult{
+			AppliedPaths:  []string{"internal/api/review_handlers.go"},
+			Committed:     true,
+			CommitHash:    "def9876",
+			CommitMessage: "feat(api): add handleAgentGitCommitMessage in review_handlers.go",
+		},
+	}
+	srv.rpc = rpc
+
+	alice := auth.Principal{
+		User:       store.User{ID: "user-alice", Username: "alice", Role: "member"},
+		AuthMethod: "session",
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/agents/agent-alice/git/apply",
+		bytes.NewBufferString(`{"work_dir":"/home/dev/repo","paths":["internal/api/review_handlers.go"],"provider":"claude","context_hint":"Generate commit messages"}`))
+	req.SetPathValue("id", "agent-alice")
+	req = req.WithContext(auth.WithPrincipal(req.Context(), alice))
+	rec := httptest.NewRecorder()
+	srv.handleAgentGitApply(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d (%s)", rec.Code, rec.Body.String())
+	}
+
+	var applyParams *hub.GitApplyParams
+	for _, c := range rpc.calls {
+		if c.method == "git.apply" {
+			p := c.params.(hub.GitApplyParams)
+			applyParams = &p
+		}
+	}
+	if applyParams == nil {
+		t.Fatal("expected git.apply RPC call")
+	}
+	if !applyParams.GenerateCommitMessage {
+		t.Fatalf("expected GenerateCommitMessage=true by default, got %+v", *applyParams)
+	}
+	if applyParams.PreferredProvider != "claude" {
+		t.Fatalf("expected preferred provider claude forwarded, got %q", applyParams.PreferredProvider)
+	}
+	if applyParams.ContextHint != "Generate commit messages" {
+		t.Fatalf("expected context_hint forwarded, got %q", applyParams.ContextHint)
+	}
+	if applyParams.CommitMessage == "" || bytes.Contains([]byte(applyParams.CommitMessage), []byte("apply reviewed changes")) {
+		t.Fatalf("expected smart diff-based fallback commit message (not static boilerplate), got %q", applyParams.CommitMessage)
+	}
+}
+
+func TestAgentGitCommitMessageEndpoint(t *testing.T) {
+	srv := newTestServer(t)
+	srv.resources = newFakeTenantResourceStore()
+	srv.userSettings = newFakeUserSettingsStore()
+	rpc := &fakeAgentRPCCaller{
+		commitMsgResp: hub.GitGenerateCommitMessageResult{
+			Message:  "feat(review): generate commit message from diff",
+			Source:   "ai",
+			Provider: "claude",
+		},
+	}
+	srv.rpc = rpc
+
+	alice := auth.Principal{
+		User:       store.User{ID: "user-alice", Username: "alice", Role: "member"},
+		AuthMethod: "session",
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/agents/agent-alice/git/commit-message",
+		bytes.NewBufferString(`{"work_dir":"/home/dev/repo","paths":["internal/api/review_handlers.go"],"provider":"claude"}`))
+	req.SetPathValue("id", "agent-alice")
+	req = req.WithContext(auth.WithPrincipal(req.Context(), alice))
+	rec := httptest.NewRecorder()
+	srv.handleAgentGitCommitMessage(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d (%s)", rec.Code, rec.Body.String())
+	}
+	var got hub.GitGenerateCommitMessageResult
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Message != "feat(review): generate commit message from diff" || got.Source != "ai" {
+		t.Fatalf("unexpected response: %+v", got)
 	}
 }

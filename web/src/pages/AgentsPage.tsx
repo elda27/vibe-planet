@@ -57,6 +57,7 @@ export function AgentsPage({ agents, releases, serverVersion, authConfig, onRefr
     mtls_endpoint: string;
   } | null>(null);
   const [copiedKey, setCopiedKey] = useState<'foreground' | 'daemon' | null>(null);
+  const [copiedReleaseKey, setCopiedReleaseKey] = useState<string | null>(null);
   const [notice, setNotice] = useState('');
   const [noticeKind, setNoticeKind] = useState<'info' | 'success' | 'error'>('info');
   const [busy, setBusy] = useState(false);
@@ -67,6 +68,22 @@ export function AgentsPage({ agents, releases, serverVersion, authConfig, onRefr
   const showNotice = (msg: string, kind: 'info' | 'success' | 'error' = 'info') => {
     setNotice(msg);
     setNoticeKind(kind);
+  };
+
+  const publicDownloadBase = (authConfig.agent_relay_url || '').trim().replace(/\/+$/, '');
+  const releaseDownloadUrl = (rel: AgentRelease) =>
+    `${publicDownloadBase}/api/v1/agents/releases/${rel.os}/${rel.arch}/download`;
+  const copyReleaseUrl = async (rel: AgentRelease) => {
+    const key = `${rel.os}/${rel.arch}`;
+    const base = publicDownloadBase || (typeof window !== 'undefined' ? window.location.origin : '');
+    const fullUrl = `${base}/api/v1/agents/releases/${rel.os}/${rel.arch}/download`;
+    try {
+      await navigator.clipboard.writeText(fullUrl);
+      setCopiedReleaseKey(key);
+      window.setTimeout(() => setCopiedReleaseKey((prev) => (prev === key ? null : prev)), 2000);
+    } catch {
+      showNotice(`URL をコピーできませんでした: ${fullUrl}`, 'error');
+    }
   };
 
   // Watch agents reconnecting after self-update restart and report completion automatically
@@ -381,25 +398,45 @@ export function AgentsPage({ agents, releases, serverVersion, authConfig, onRefr
                       ✕
                     </button>
                   </div>
-                  {releases.map((rel) => (
-                    <a
-                      key={`${rel.os}-${rel.arch}`}
-                      href={`/api/v1/agents/releases/${rel.os}/${rel.arch}/download`}
-                      download={rel.filename}
-                      onClick={() => setShowReleases(false)}
-                      className="flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg hover:bg-slate-800 text-xs transition"
-                    >
-                      <div className="min-w-0">
-                        <div className="font-mono text-slate-100">
-                          {rel.os}/{rel.arch}
-                        </div>
-                        <div className="text-[10px] text-slate-400 font-mono truncate">
-                          {rel.version} · {rel.sha256.slice(0, 8)} · {formatBytes(rel.size)}
-                        </div>
+                  {releases.map((rel) => {
+                    const relKey = `${rel.os}/${rel.arch}`;
+                    return (
+                      <div
+                        key={`${rel.os}-${rel.arch}`}
+                        className="flex items-center justify-between gap-1 px-1.5 py-1 rounded-lg hover:bg-slate-800 text-xs transition"
+                      >
+                        <a
+                          href={releaseDownloadUrl(rel)}
+                          download={rel.filename}
+                          onClick={() => setShowReleases(false)}
+                          className="flex-1 min-w-0 flex items-center justify-between gap-2 px-1 py-1"
+                        >
+                          <div className="min-w-0">
+                            <div className="font-mono text-slate-100">
+                              {rel.os}/{rel.arch}
+                            </div>
+                            <div className="text-[10px] text-slate-400 font-mono truncate">
+                              {rel.version} · {rel.sha256.slice(0, 8)} · {formatBytes(rel.size)}
+                            </div>
+                          </div>
+                          <Download className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
+                        </a>
+                        <button
+                          type="button"
+                          onClick={() => copyReleaseUrl(rel)}
+                          className="p-1.5 rounded hover:bg-slate-700 text-slate-400 hover:text-slate-100 shrink-0"
+                          title="公開ダウンロード URL をコピー"
+                          aria-label={`Copy public download URL for ${relKey}`}
+                        >
+                          {copiedReleaseKey === relKey ? (
+                            <Check className="w-3.5 h-3.5 text-emerald-400" />
+                          ) : (
+                            <Copy className="w-3.5 h-3.5" />
+                          )}
+                        </button>
                       </div>
-                      <Download className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
-                    </a>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
             </div>
@@ -673,7 +710,7 @@ export function AgentsPage({ agents, releases, serverVersion, authConfig, onRefr
                       {releases.map((rel) => (
                         <a
                           key={`${rel.os}-${rel.arch}`}
-                          href={`/api/v1/agents/releases/${rel.os}/${rel.arch}/download`}
+                          href={releaseDownloadUrl(rel)}
                           download={rel.filename}
                           className="inline-flex items-center gap-1 px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[11px] font-mono text-indigo-200"
                         >

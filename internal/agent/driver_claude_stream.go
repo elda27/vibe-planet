@@ -175,12 +175,13 @@ func runClaudeStreamOnIO(ctx context.Context, ds *driverSession, r io.Reader, w 
 	}
 
 	var (
-		permWG          sync.WaitGroup
-		sawTextDelta    bool
-		sawThinkDelta   bool
-		resultErr       error
-		resultReceived  bool
-		seenToolUseIDs  = make(map[string]bool)
+		permWG               sync.WaitGroup
+		sawTextDelta         bool
+		sawThinkDelta        bool
+		emittedAssistantText bool
+		resultErr            error
+		resultReceived       bool
+		seenToolUseIDs       = make(map[string]bool)
 	)
 
 	sc := bufio.NewScanner(r)
@@ -233,6 +234,7 @@ func runClaudeStreamOnIO(ctx context.Context, ds *driverSession, r io.Reader, w 
 				case "text_delta":
 					if se.Delta.Text != "" {
 						sawTextDelta = true
+						emittedAssistantText = true
 						ds.emitTextDelta(se.Delta.Text)
 					}
 				case "thinking_delta":
@@ -263,6 +265,7 @@ func runClaudeStreamOnIO(ctx context.Context, ds *driverSession, r io.Reader, w 
 						}
 					case "text":
 						if blk.Text != "" && !sawTextDelta {
+							emittedAssistantText = true
 							ds.emitMessage("assistant_message", blk.Text)
 						}
 					case "tool_use":
@@ -289,22 +292,36 @@ func runClaudeStreamOnIO(ctx context.Context, ds *driverSession, r io.Reader, w 
 
 		case "user":
 			var msg struct {
-				Content []struct {
-					Type      string          `json:"type"`
-					ToolUseID string          `json:"tool_use_id"`
-					IsError   bool            `json:"is_error"`
-					Content   json.RawMessage `json:"content"`
-				} `json:"content"`
+				Content json.RawMessage `json:"content"`
 			}
-			if json.Unmarshal(env.Message, &msg) == nil {
-				for _, blk := range msg.Content {
-					if blk.Type == "tool_result" {
-						out := extractClaudeToolResultText(blk.Content)
-						if out != "" {
-							if len(out) > 4000 {
-								out = out[:4000] + "\n…"
+			if json.Unmarshal(env.Message, &msg) == nil && len(msg.Content) > 0 {
+				var rawStr string
+				if json.Unmarshal(msg.Content, &rawStr) == nil {
+					if stdout := extractClaudeLocalCommandOutput(rawStr, "local-command-stdout"); stdout != "" {
+						emittedAssistantText = true
+						ds.emitMessage("assistant_message", stdout)
+					}
+					if stderr := extractClaudeLocalCommandOutput(rawStr, "local-command-stderr"); stderr != "" {
+						ds.emitStderr("", stderr)
+					}
+				} else {
+					var blocks []struct {
+						Type      string          `json:"type"`
+						ToolUseID string          `json:"tool_use_id"`
+						IsError   bool            `json:"is_error"`
+						Content   json.RawMessage `json:"content"`
+					}
+					if json.Unmarshal(msg.Content, &blocks) == nil {
+						for _, blk := range blocks {
+							if blk.Type == "tool_result" {
+								out := extractClaudeToolResultText(blk.Content)
+								if out != "" {
+									if len(out) > 4000 {
+										out = out[:4000] + "\n…"
+									}
+									ds.emitToolResult("tool", out, blk.IsError)
+								}
 							}
-							ds.emitToolResult("tool", out, blk.IsError)
 						}
 					}
 				}
@@ -329,9 +346,9 @@ func runClaudeStreamOnIO(ctx context.Context, ds *driverSession, r io.Reader, w 
 				ds.appendStderrSample(msg)
 				ds.emitStderr("", msg)
 				resultErr = errors.New(msg)
-			} else if env.Result != "" && !sawTextDelta {
-				// Only emit result text if nothing was streamed/emitted in assistant blocks
-				// (typically assistant message already emitted it, so skip duplicates).
+			} else if strings.TrimSpace(env.Result) != "" && !emittedAssistantText {
+				emittedAssistantText = true
+				ds.emitMessage("assistant_message", env.Result)
 			}
 			if closeInput != nil {
 				closeInput()
@@ -459,4 +476,19 @@ func extractClaudeToolResultText(raw json.RawMessage) string {
 		return sb.String()
 	}
 	return trimmed
+}
+
+func extractClaudeLocalCommandOutput(raw, tag string) string {
+	openTag := "<" + tag + ">"
+	closeTag := "</" + tag + ">"
+	start := strings.Index(raw, openTag)
+	if start < 0 {
+		return ""
+	}
+	rest := raw[start+len(openTag):]
+	end := strings.Index(rest, closeTag)
+	if end < 0 {
+		return ""
+	}
+	return strings.TrimSpace(rest[:end])
 }

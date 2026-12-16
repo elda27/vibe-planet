@@ -45,6 +45,10 @@ interface Props {
   eventsLoading?: boolean;
   /** Incrementing signal (e.g. when a session finishes) triggers a background refresh. */
   refreshSignal?: number;
+  /** Optional provider active in the current chat session (used as AI commit-message hint). */
+  sessionProvider?: string;
+  /** Optional short title/intent of the current conversation (used as commit-message context). */
+  contextHint?: string;
   onOpenReviewSettings?: () => void;
 }
 
@@ -107,6 +111,8 @@ export function ChatReviewPanel({
   isRunning = false,
   eventsLoading = false,
   refreshSignal = 0,
+  sessionProvider,
+  contextHint,
   onOpenReviewSettings,
 }: Props) {
   const isMobile = useIsMobileViewport();
@@ -374,6 +380,22 @@ export function ChatReviewPanel({
     return () => window.removeEventListener('keydown', onKey);
   }, [isMobile, expanded, diffModal]);
 
+  const buildApplyBody = (targetWorkDir: string, paths: string[]) => {
+    const body: Record<string, unknown> = {
+      work_dir: targetWorkDir,
+      paths,
+    };
+    const prov = (sessionProvider || '').trim().toLowerCase();
+    if (prov && prov !== 'shell') {
+      body.provider = prov;
+    }
+    const hint = (contextHint || '').trim();
+    if (hint) {
+      body.context_hint = hint.slice(0, 200);
+    }
+    return body;
+  };
+
   const runApply = async (targetWorkDir: string, paths: string[], key: string, repoLabel?: string) => {
     if (!agentId || !targetWorkDir || paths.length === 0) return;
     setBusyKey(key);
@@ -384,10 +406,7 @@ export function ChatReviewPanel({
         `/api/v1/agents/${encodeURIComponent(agentId)}/git/apply`,
         {
           method: 'POST',
-          body: JSON.stringify({
-            work_dir: targetWorkDir,
-            paths,
-          }),
+          body: JSON.stringify(buildApplyBody(targetWorkDir, paths)),
         }
       );
       const blocked = res.blocked_files || [];
@@ -398,9 +417,10 @@ export function ChatReviewPanel({
           blocked,
         });
       } else if (res.committed) {
+        const msgSuffix = res.commit_message ? ` — ${res.commit_message}` : '';
         setNotice({
           tone: blocked.length > 0 ? 'warning' : 'success',
-          message: `${prefix}${res.applied_paths.length} 件のファイルを Apply & 自動コミットしました (${res.commit_hash || 'HEAD'})`,
+          message: `${prefix}${res.applied_paths.length} 件のファイルを Apply & 自動コミットしました (${res.commit_hash || 'HEAD'})${msgSuffix}`,
           blocked: blocked.length > 0 ? blocked : undefined,
         });
       } else {
@@ -449,15 +469,15 @@ export function ChatReviewPanel({
             `/api/v1/agents/${encodeURIComponent(agentId)}/git/apply`,
             {
               method: 'POST',
-              body: JSON.stringify({
-                work_dir: sec.workDir,
-                paths,
-              }),
+              body: JSON.stringify(buildApplyBody(sec.workDir, paths)),
             }
           );
           appliedCount += res.applied_paths.length;
           if (res.committed) {
-            commits.push(`${sec.label}:${res.commit_hash || 'HEAD'}`);
+            const label = res.commit_message
+              ? `${sec.label}:${res.commit_hash || 'HEAD'} (${res.commit_message})`
+              : `${sec.label}:${res.commit_hash || 'HEAD'}`;
+            commits.push(label);
           }
           for (const b of res.blocked_files || []) {
             allBlocked.push({ ...b, path: `${sec.label}/${b.path}` });

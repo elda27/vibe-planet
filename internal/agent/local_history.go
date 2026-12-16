@@ -220,6 +220,9 @@ func listLocalHistoryFromHome(home string, p hub.ListLocalHistoryParams) ([]hub.
 		if !ok {
 			continue
 		}
+		if strings.HasPrefix(strings.TrimSpace(sess.Title), commitMessagePromptHeader) {
+			continue
+		}
 		if threadKey != "" {
 			if seenThread[threadKey] {
 				continue

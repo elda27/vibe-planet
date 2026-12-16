@@ -8,7 +8,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -20,12 +19,38 @@ import (
 	"github.com/elda27/vibe-planet/internal/version"
 )
 
+const (
+	publicAgentDownloadRateLimit      = 15
+	publicAgentDownloadRateWindow     = time.Minute
+	maxConcurrentPublicAgentDownloads = 8
+)
+
 func (s *Server) signRelease(rel agentdist.Release) (string, error) {
+	cacheKey := fmt.Sprintf("%s|%s|%s|%s|%d", rel.OS, rel.Arch, rel.Version, rel.SHA256, rel.Size)
+	s.releaseSigMu.Lock()
+	if sigB64, ok := s.releaseSigCache[cacheKey]; ok {
+		s.releaseSigMu.Unlock()
+		return sigB64, nil
+	}
+	s.releaseSigMu.Unlock()
+
 	sig, err := s.ca.SignAgentRelease(rel.OS, rel.Arch, rel.Version, rel.SHA256, rel.Size)
 	if err != nil {
 		return "", err
 	}
-	return base64.StdEncoding.EncodeToString(sig), nil
+	sigB64 := base64.StdEncoding.EncodeToString(sig)
+
+	s.releaseSigMu.Lock()
+	if s.releaseSigCache == nil {
+		s.releaseSigCache = make(map[string]string)
+	}
+	// Bound cache size in case binaries are swapped repeatedly at runtime.
+	if len(s.releaseSigCache) >= 64 {
+		clear(s.releaseSigCache)
+	}
+	s.releaseSigCache[cacheKey] = sigB64
+	s.releaseSigMu.Unlock()
+	return sigB64, nil
 }
 
 func releaseDownloadPath(goos, goarch string) string {
@@ -97,8 +122,25 @@ func (s *Server) handleListAgentReleases(w http.ResponseWriter, r *http.Request)
 	})
 }
 
-// handleUserDownloadAgentRelease allows an authenticated Web UI user to download a hosted agent binary.
-func (s *Server) handleUserDownloadAgentRelease(w http.ResponseWriter, r *http.Request) {
+// handlePublicDownloadAgentRelease allows unauthenticated download of a hosted agent binary
+// (e.g. via the public agent relay URL for initial setup) with per-IP rate limiting and a
+// global concurrency cap to protect origin bandwidth and memory.
+func (s *Server) handlePublicDownloadAgentRelease(w http.ResponseWriter, r *http.Request) {
+	if s.auth != nil && !s.auth.AllowAttempt("public-agent-dl:"+s.clientIP(r), publicAgentDownloadRateLimit, publicAgentDownloadRateWindow) {
+		w.Header().Set("Retry-After", "60")
+		writeError(w, http.StatusTooManyRequests, "rate limit exceeded")
+		return
+	}
+	if s.publicDownloadSem != nil {
+		select {
+		case s.publicDownloadSem <- struct{}{}:
+			defer func() { <-s.publicDownloadSem }()
+		default:
+			w.Header().Set("Retry-After", "5")
+			writeError(w, http.StatusServiceUnavailable, "too many concurrent downloads; please retry shortly")
+			return
+		}
+	}
 	goos := strings.ToLower(strings.TrimSpace(r.PathValue("os")))
 	goarch := strings.ToLower(strings.TrimSpace(r.PathValue("arch")))
 	s.serveAgentBinary(w, r, goos, goarch)
@@ -128,8 +170,8 @@ func (s *Server) serveAgentBinary(w http.ResponseWriter, r *http.Request, goos, 
 
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, rel.Filename))
-	w.Header().Set("Content-Length", strconv.FormatInt(rel.Size, 10))
 	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("ETag", fmt.Sprintf(`"%s"`, rel.SHA256))
 	w.Header().Set("X-Agent-Version", rel.Version)
 	w.Header().Set("X-Agent-SHA256", rel.SHA256)
 	w.Header().Set("X-Agent-Signature-B64", sigB64)

@@ -13,6 +13,7 @@ import {
   Save,
   Send,
   ShieldAlert,
+  Sparkles,
   Square,
   Terminal as TerminalIcon,
   XCircle,
@@ -21,6 +22,7 @@ import {
   AgentSession,
   FileEntry,
   GitDiffResult,
+  GitGenerateCommitMessageResult,
   GitStatusResult,
   LiveEvent,
   ReviewComment,
@@ -103,6 +105,7 @@ export function WorkspaceStudio({ workspace, taskId, initialSessionId, initialTa
   const [comments, setComments] = useState<ReviewComment[]>([]);
   const [commentDraft, setCommentDraft] = useState<{ file: string; line: number; body: string } | null>(null);
   const [commitMsg, setCommitMsg] = useState('');
+  const [generatingCommitMsg, setGeneratingCommitMsg] = useState(false);
   const [commitPush, setCommitPush] = useState(false);
 
   // Files state
@@ -660,6 +663,28 @@ export function WorkspaceStudio({ workspace, taskId, initialSessionId, initialTa
     }
   };
 
+  const handleGenerateCommitMessage = async () => {
+    setGeneratingCommitMsg(true);
+    try {
+      const res = await apiFetch<GitGenerateCommitMessageResult>(
+        `/api/v1/workspaces/${workspace.id}/git/commit-message`,
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            provider: provider !== 'shell' ? provider : undefined,
+          }),
+        }
+      );
+      if (res.message) {
+        setCommitMsg(res.message);
+      }
+    } catch (err: any) {
+      setNotice(err.message || 'Failed to generate commit message');
+    } finally {
+      setGeneratingCommitMsg(false);
+    }
+  };
+
   const handleCommit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!commitMsg.trim()) return;
@@ -1020,13 +1045,23 @@ export function WorkspaceStudio({ workspace, taskId, initialSessionId, initialTa
               placeholder="Commit message for changes..."
               className="flex-1 min-w-[200px] bg-slate-950 border border-slate-700 rounded px-2.5 py-1.5 text-xs text-slate-100"
             />
+            <button
+              type="button"
+              onClick={handleGenerateCommitMessage}
+              disabled={busy || generatingCommitMsg || !diff || diff.files.length === 0}
+              title="変更差分からコミットメッセージを自動生成"
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 disabled:opacity-50 text-indigo-200 text-xs font-medium"
+            >
+              <Sparkles className={`w-3.5 h-3.5 ${generatingCommitMsg ? 'animate-pulse text-indigo-400' : 'text-indigo-300'}`} />
+              {generatingCommitMsg ? '生成中...' : '生成'}
+            </button>
             <label className="flex items-center gap-1 text-xs text-slate-400">
               <input type="checkbox" checked={commitPush} onChange={(e) => setCommitPush(e.target.checked)} />
               Push
             </label>
             <button
               type="submit"
-              disabled={busy || !commitMsg.trim()}
+              disabled={busy || generatingCommitMsg || !commitMsg.trim()}
               className="inline-flex items-center gap-1 px-3 py-1.5 rounded bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white text-xs font-medium"
             >
               <GitCommit className="w-3.5 h-3.5" /> Commit

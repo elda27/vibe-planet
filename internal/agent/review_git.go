@@ -403,8 +403,34 @@ func (d *Daemon) GitApply(ctx context.Context, p hub.GitApplyParams) (hub.GitApp
 	}
 
 	msg := strings.TrimSpace(p.CommitMessage)
+	if p.GenerateCommitMessage {
+		gen := d.generateCommitMessageForRepo(
+			ctx,
+			repoRoot,
+			cleanPaths,
+			p.PreferredProvider,
+			p.CommitMessageLanguage,
+			p.ContextHint,
+			true,
+		)
+		if strings.TrimSpace(gen.Message) != "" {
+			msg = strings.TrimSpace(gen.Message)
+		}
+	}
 	if msg == "" {
-		msg = fmt.Sprintf("chore: apply reviewed changes (%d files)", len(cleanPaths))
+		gen := d.generateCommitMessageForRepo(
+			ctx,
+			repoRoot,
+			cleanPaths,
+			p.PreferredProvider,
+			p.CommitMessageLanguage,
+			p.ContextHint,
+			false,
+		)
+		msg = strings.TrimSpace(gen.Message)
+	}
+	if msg == "" {
+		msg = "chore: update repository files"
 	}
 
 	commitArgs := []string{}

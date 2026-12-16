@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os/exec"
+	"regexp"
 	"strings"
 	"sync"
 )
@@ -266,6 +267,12 @@ func runCodexAppServerOnIO(ctx context.Context, ds *driverSession, r io.Reader, 
 				rawRes, _ := json.Marshal(p.Item["result"])
 				st, _ := p.Item["status"].(string)
 				ds.emitToolResult(tool, formatRawJSONPreview(rawRes, st), st == "failed")
+			case "exitedReviewMode":
+				if rev := firstStringField(p.Item, "review"); rev != "" {
+					ds.emitMessage("assistant_message", rev)
+				}
+			case "contextCompaction":
+				ds.emitSystem("", "Codex thread context compacted.", nil)
 			}
 
 		case "turn/completed":
@@ -375,44 +382,116 @@ func runCodexAppServerOnIO(ctx context.Context, ds *driverSession, r io.Reader, 
 		ds.emitExternalSessionID(threadID)
 	}
 
-	// 3. Build turn input (text + localImage attachments)
-	effectivePrompt, imagePaths := buildPromptWithAttachmentNotes(ds.params.Prompt, ds.attachments)
-	inputs := []map[string]any{
-		{"type": "text", "text": effectivePrompt},
-	}
-	for _, img := range imagePaths {
-		inputs = append(inputs, map[string]any{
-			"type": "localImage",
-			"path": img,
-		})
+	// 3. Dispatch native Codex slash commands (/compact, /review, /prompts:<name>) or standard turn/start
+	rawPrompt := strings.TrimSpace(ds.params.Prompt)
+	cmdName, cmdArgs := parseLeadingSlashCommand(rawPrompt)
+	handledSpecialTurn := false
+
+	switch strings.ToLower(cmdName) {
+	case "compact":
+		ds.emitSystem("", "Compacting Codex thread context...", nil)
+		if err := conn.Call(ctx, "thread/compact/start", map[string]any{
+			"threadId": threadID,
+		}, nil); err != nil {
+			return fmt.Errorf("codex thread/compact/start: %w", err)
+		}
+		handledSpecialTurn = true
+
+	case "review":
+		target := parseCodexReviewTarget(cmdArgs)
+		var revRes struct {
+			Turn struct {
+				ID string `json:"id"`
+			} `json:"turn"`
+		}
+		if err := conn.Call(ctx, "review/start", map[string]any{
+			"threadId": threadID,
+			"target":   target,
+			"delivery": "inline",
+		}, &revRes); err != nil {
+			return fmt.Errorf("codex review/start: %w", err)
+		}
+		stateMu.Lock()
+		turnID = revRes.Turn.ID
+		stateMu.Unlock()
+		handledSpecialTurn = true
 	}
 
-	turnParams := map[string]any{
-		"threadId":          threadID,
-		"input":             inputs,
-		"cwd":               ds.workDir,
-		"approvalPolicy":    pol.approvalPolicy,
-		"approvalsReviewer": pol.approvalsReviewer,
-		"sandboxPolicy":     pol.sandboxPolicy,
-	}
-	if m := sanitizeModelName(ds.params.Model); m != "" {
-		turnParams["model"] = m
-	}
-	if e := sanitizeReasoningEffort(ds.params.ReasoningEffort); e != "" {
-		turnParams["effort"] = e
-	}
+	if !handledSpecialTurn {
+		promptForTurn := ds.params.Prompt
+		if strings.HasPrefix(strings.ToLower(cmdName), "prompts:") {
+			promptName := strings.TrimSpace(cmdName[len("prompts:"):])
+			if expanded, ok := expandCodexCustomPrompt("", promptName, cmdArgs); ok {
+				promptForTurn = expanded
+			}
+		}
 
-	var turnRes struct {
-		Turn struct {
-			ID string `json:"id"`
-		} `json:"turn"`
+		// Build turn input (text + optional resolved $skills + localImage attachments)
+		effectivePrompt, imagePaths := buildPromptWithAttachmentNotes(promptForTurn, ds.attachments)
+		inputs := []map[string]any{
+			{"type": "text", "text": effectivePrompt},
+		}
+
+		if skillRefs := extractCodexDollarSkills(promptForTurn); len(skillRefs) > 0 {
+			if availSkills, serr := fetchCodexSkillsRPC(ctx, conn, ds.workDir); serr == nil && len(availSkills) > 0 {
+				byLower := make(map[string]struct{ name, path string }, len(availSkills))
+				for _, sk := range availSkills {
+					if sk.Name != "" && sk.Path != "" {
+						byLower[strings.ToLower(sk.Name)] = struct{ name, path string }{name: sk.Name, path: sk.Path}
+					}
+				}
+				seenSkill := make(map[string]bool)
+				for _, ref := range skillRefs {
+					key := strings.ToLower(ref)
+					if seenSkill[key] {
+						continue
+					}
+					if sk, ok := byLower[key]; ok {
+						seenSkill[key] = true
+						inputs = append(inputs, map[string]any{
+							"type": "skill",
+							"name": sk.name,
+							"path": sk.path,
+						})
+					}
+				}
+			}
+		}
+
+		for _, img := range imagePaths {
+			inputs = append(inputs, map[string]any{
+				"type": "localImage",
+				"path": img,
+			})
+		}
+
+		turnParams := map[string]any{
+			"threadId":          threadID,
+			"input":             inputs,
+			"cwd":               ds.workDir,
+			"approvalPolicy":    pol.approvalPolicy,
+			"approvalsReviewer": pol.approvalsReviewer,
+			"sandboxPolicy":     pol.sandboxPolicy,
+		}
+		if m := sanitizeModelName(ds.params.Model); m != "" {
+			turnParams["model"] = m
+		}
+		if e := sanitizeReasoningEffort(ds.params.ReasoningEffort); e != "" {
+			turnParams["effort"] = e
+		}
+
+		var turnRes struct {
+			Turn struct {
+				ID string `json:"id"`
+			} `json:"turn"`
+		}
+		if err := conn.Call(ctx, "turn/start", turnParams, &turnRes); err != nil {
+			return fmt.Errorf("codex turn/start: %w", err)
+		}
+		stateMu.Lock()
+		turnID = turnRes.Turn.ID
+		stateMu.Unlock()
 	}
-	if err := conn.Call(ctx, "turn/start", turnParams, &turnRes); err != nil {
-		return fmt.Errorf("codex turn/start: %w", err)
-	}
-	stateMu.Lock()
-	turnID = turnRes.Turn.ID
-	stateMu.Unlock()
 
 	// 4. Wait for turn/completed, connection close, or cancellation
 	finishTurn := func(out codexTurnOutcome) error {
@@ -576,4 +655,63 @@ func summarizeCodexFileChanges(item map[string]any) string {
 		return fmt.Sprintf("%d file(s)", len(changes))
 	}
 	return strings.Join(paths, "\n")
+}
+
+func parseLeadingSlashCommand(prompt string) (name string, args string) {
+	trimmed := strings.TrimSpace(prompt)
+	if !strings.HasPrefix(trimmed, "/") {
+		return "", ""
+	}
+	rest := trimmed[1:]
+	idx := strings.IndexAny(rest, " \t\r\n")
+	if idx < 0 {
+		name = rest
+	} else {
+		name = rest[:idx]
+		args = strings.TrimSpace(rest[idx+1:])
+	}
+	if name == "" || strings.Contains(name, "/") {
+		return "", ""
+	}
+	return name, args
+}
+
+func parseCodexReviewTarget(rawArgs string) map[string]any {
+	args := strings.TrimSpace(rawArgs)
+	if args == "" || strings.EqualFold(args, "uncommitted") {
+		return map[string]any{"type": "uncommittedChanges"}
+	}
+	fields := strings.Fields(args)
+	if len(fields) >= 2 && strings.EqualFold(fields[0], "base") {
+		return map[string]any{
+			"type":   "baseBranch",
+			"branch": strings.TrimSpace(strings.Join(fields[1:], " ")),
+		}
+	}
+	if len(fields) >= 2 && strings.EqualFold(fields[0], "commit") {
+		return map[string]any{
+			"type": "commit",
+			"sha":  fields[1],
+		}
+	}
+	return map[string]any{
+		"type":         "custom",
+		"instructions": args,
+	}
+}
+
+var codexDollarSkillRe = regexp.MustCompile(`(?:^|[\s(\[「])\$([a-zA-Z0-9][a-zA-Z0-9._:-]{0,63})`)
+
+func extractCodexDollarSkills(prompt string) []string {
+	matches := codexDollarSkillRe.FindAllStringSubmatch(prompt, -1)
+	if len(matches) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(matches))
+	for _, m := range matches {
+		if len(m) >= 2 && m[1] != "" {
+			out = append(out, m[1])
+		}
+	}
+	return out
 }

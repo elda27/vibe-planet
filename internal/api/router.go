@@ -13,6 +13,7 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"github.com/elda27/vibe-planet/internal/agentdist"
 	"github.com/elda27/vibe-planet/internal/auth"
@@ -61,11 +62,14 @@ type Server struct {
 	syncHooks        bool
 	rpc              agentRPCCaller
 	auth             *auth.Service
-	ca               *vpcrypto.CA
-	hub              *hub.Hub
-	releases         *agentdist.Catalog
-	githubAPIBaseURL string
-	githubHTTPClient *http.Client
+	ca                *vpcrypto.CA
+	hub               *hub.Hub
+	releases          *agentdist.Catalog
+	releaseSigMu      sync.Mutex
+	releaseSigCache   map[string]string
+	publicDownloadSem chan struct{}
+	githubAPIBaseURL  string
+	githubHTTPClient  *http.Client
 }
 
 func NewServer(cfg config.ServerConfig, st *store.Store, authSvc *auth.Service, ca *vpcrypto.CA, h *hub.Hub) *Server {
@@ -100,9 +104,11 @@ func NewServer(cfg config.ServerConfig, st *store.Store, authSvc *auth.Service, 
 		hookRuns:      hrs,
 		rpc:          caller,
 		auth:         authSvc,
-		ca:           ca,
-		hub:          h,
-		releases:     agentdist.NewCatalog(cfg.AgentBinDir),
+		ca:                ca,
+		hub:               h,
+		releases:          agentdist.NewCatalog(cfg.AgentBinDir),
+		releaseSigCache:   make(map[string]string),
+		publicDownloadSem: make(chan struct{}, maxConcurrentPublicAgentDownloads),
 	}
 	if h != nil {
 		h.SetTaskTransitionCallback(func(userID string, before, after store.Task) {
@@ -136,6 +142,7 @@ func (s *Server) Handler() http.Handler {
 
 	// Public PKI & Agent bootstrap / mTLS / PoP routes
 	mux.HandleFunc("GET /api/v1/pki/ca.crt", s.handleGetCACert)
+	mux.HandleFunc("GET /api/v1/agents/releases/{os}/{arch}/download", s.handlePublicDownloadAgentRelease)
 	mux.HandleFunc("POST /api/v1/agents/enroll", s.handleAgentEnroll)
 	mux.HandleFunc("POST /api/v1/agent/challenge", s.handleAgentChallenge)
 	mux.HandleFunc("POST /api/v1/agent/pop", s.handleAgentPoP)
@@ -206,7 +213,6 @@ func (s *Server) authedMux() *http.ServeMux {
 	// Agent Fleet & PKI Management
 	authed.HandleFunc("GET /api/v1/agents", requireAnyScope([]string{"workspace:read", "agents:manage"}, s.handleListAgents))
 	authed.HandleFunc("GET /api/v1/agents/releases", requireAnyScope([]string{"workspace:read", "agents:manage"}, s.handleListAgentReleases))
-	authed.HandleFunc("GET /api/v1/agents/releases/{os}/{arch}/download", requireAnyScope([]string{"workspace:read", "agents:manage"}, s.handleUserDownloadAgentRelease))
 	authed.HandleFunc("POST /api/v1/agents/update-all", requireScope("agents:manage", s.handleUpdateAllAgents))
 	authed.HandleFunc("POST /api/v1/agents/enrollment-tokens", requireScope("agents:manage", s.handleCreateEnrollmentToken))
 	authed.HandleFunc("GET /api/v1/agents/enrollment-tokens", requireScope("agents:manage", s.handleListEnrollmentTokens))
@@ -236,6 +242,7 @@ func (s *Server) authedMux() *http.ServeMux {
 	authed.HandleFunc("GET /api/v1/workspaces/{id}/git/status", requireScope("workspace:read", s.handleWorkspaceGitStatus))
 	authed.HandleFunc("GET /api/v1/workspaces/{id}/git/diff", requireScope("workspace:read", s.handleWorkspaceGitDiff))
 	authed.HandleFunc("POST /api/v1/workspaces/{id}/git/commit", requireScope("workspace:write", s.handleWorkspaceGitCommit))
+	authed.HandleFunc("POST /api/v1/workspaces/{id}/git/commit-message", requireScope("workspace:write", s.handleWorkspaceGitCommitMessage))
 	authed.HandleFunc("GET /api/v1/workspaces/{id}/terminal/ws", requireScope("workspace:write", s.handleWorkspaceTerminalWS))
 	authed.HandleFunc("GET /api/v1/workspaces/{id}/comments", requireScope("workspace:read", s.handleListReviewComments))
 	authed.HandleFunc("POST /api/v1/workspaces/{id}/comments", requireScope("workspace:write", s.handleCreateReviewComment))
@@ -251,10 +258,13 @@ func (s *Server) authedMux() *http.ServeMux {
 	authed.HandleFunc("GET /api/v1/local-history", requireScope("workspace:read", s.handleListLocalHistory))
 	authed.HandleFunc("GET /api/v1/agents/{id}/local-history/session", requireScope("workspace:read", s.handleGetLocalHistorySession))
 	authed.HandleFunc("GET /api/v1/agents/{id}/models", requireScope("workspace:read", s.handleListAgentModels))
+	authed.HandleFunc("GET /api/v1/agents/{id}/commands", requireScope("workspace:read", s.handleListAgentCommands))
+	authed.HandleFunc("GET /api/v1/agents/{id}/files", requireScope("workspace:read", s.handleSearchAgentFiles))
 	authed.HandleFunc("GET /api/v1/agents/{id}/quota", requireScope("workspace:read", s.handleGetAgentQuota))
 	authed.HandleFunc("GET /api/v1/agents/{id}/fs/list", requireScope("workspace:read", s.handleBrowseAgentDir))
 	authed.HandleFunc("GET /api/v1/agents/{id}/git/changes", requireScope("workspace:read", s.handleAgentGitChanges))
 	authed.HandleFunc("POST /api/v1/agents/{id}/git/apply", requireScope("workspace:write", s.handleAgentGitApply))
+	authed.HandleFunc("POST /api/v1/agents/{id}/git/commit-message", requireScope("workspace:write", s.handleAgentGitCommitMessage))
 	authed.HandleFunc("POST /api/v1/agents/{id}/git/revert", requireScope("workspace:write", s.handleAgentGitRevert))
 	authed.HandleFunc("GET /api/v1/agents/{id}/provider-login/ws", requireInteractive(s.handleAgentProviderLoginWS))
 	authed.HandleFunc("GET /api/v1/agents/{id}/terminal/ws", requireScope("workspace:write", s.handleAgentTerminalWS))
@@ -302,6 +312,7 @@ func (s *Server) AgentHandler() http.Handler {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ready"})
 	})
 	mux.HandleFunc("GET /api/v1/pki/ca.crt", s.handleGetCACert)
+	mux.HandleFunc("GET /api/v1/agents/releases/{os}/{arch}/download", s.handlePublicDownloadAgentRelease)
 	mux.HandleFunc("POST /api/v1/agents/enroll", s.handleAgentEnroll)
 	mux.HandleFunc("POST /api/v1/agent/challenge", s.handleAgentChallenge)
 	mux.HandleFunc("POST /api/v1/agent/pop", s.handleAgentPoP)
@@ -335,6 +346,21 @@ func normalizeHostname(raw string) string {
 	return strings.ToLower(strings.TrimRight(h, "."))
 }
 
+func isPublicAgentReleaseDownloadPath(cleaned string) bool {
+	const prefix = "/api/v1/agents/releases/"
+	const suffix = "/download"
+	if !strings.HasPrefix(cleaned, prefix) || !strings.HasSuffix(cleaned, suffix) {
+		return false
+	}
+	mid := strings.TrimSuffix(strings.TrimPrefix(cleaned, prefix), suffix)
+	parts := strings.Split(mid, "/")
+	if len(parts) != 2 {
+		return false
+	}
+	return agentdist.ValidPlatformToken(strings.ToLower(parts[0])) &&
+		agentdist.ValidPlatformToken(strings.ToLower(parts[1]))
+}
+
 func isAgentOrHealthPath(p string) bool {
 	if p == "" || !strings.HasPrefix(p, "/") {
 		return false
@@ -347,6 +373,7 @@ func isAgentOrHealthPath(p string) bool {
 		cleaned == "/readyz" ||
 		cleaned == "/api/v1/pki/ca.crt" ||
 		cleaned == "/api/v1/agents/enroll" ||
+		isPublicAgentReleaseDownloadPath(cleaned) ||
 		strings.HasPrefix(cleaned, "/api/v1/agent/")
 }
 

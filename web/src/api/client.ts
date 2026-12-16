@@ -97,6 +97,34 @@ export interface AgentModelsResponse {
   warning?: string;
 }
 
+export type AutocompleteTrigger = '/' | '$' | '@';
+
+export interface ProviderCommand {
+  trigger: AutocompleteTrigger | string;
+  name: string;
+  insert_text?: string;
+  description?: string;
+  argument_hint?: string;
+  kind?: 'command' | 'skill' | 'prompt' | 'agent' | 'workflow' | string;
+  scope?: 'builtin' | 'repo' | 'user' | 'custom' | 'plugin' | string;
+  path?: string;
+}
+
+export interface AgentCommandsResponse {
+  provider: string;
+  work_dir?: string;
+  triggers: string[];
+  commands: ProviderCommand[];
+  source?: 'live' | 'local' | 'fallback';
+  warning?: string;
+}
+
+export interface SearchFilesResponse {
+  work_dir: string;
+  entries: FileEntry[];
+  truncated?: boolean;
+}
+
 export interface QuotaBucket {
   id: string;
   name: string;
@@ -568,6 +596,12 @@ export interface GitRevertResult {
   reverted_paths: string[];
 }
 
+export interface GitGenerateCommitMessageResult {
+  message: string;
+  source: 'ai' | 'diff' | string;
+  provider?: string;
+}
+
 export interface FilterPresetCategory {
   id: string;
   name: string;
@@ -575,8 +609,14 @@ export interface FilterPresetCategory {
   patterns: string[];
 }
 
+export type AutoCommitMessageMode = 'auto' | 'diff' | 'template';
+export type AutoCommitMessageLanguage = 'auto' | 'en' | 'ja';
+
 export interface UserReviewSettings {
   auto_commit_on_apply: boolean;
+  auto_commit_message_mode?: AutoCommitMessageMode;
+  auto_commit_message_language?: AutoCommitMessageLanguage;
+  auto_commit_message_provider?: string;
   auto_commit_message_template: string;
   sensitive_filter_enabled: boolean;
   filter_new_files_only: boolean;

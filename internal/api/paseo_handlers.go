@@ -3,8 +3,10 @@ package api
 import (
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"path/filepath"
@@ -426,6 +428,40 @@ func (s *Server) handleWorkspaceGitCommit(w http.ResponseWriter, r *http.Request
 		return
 	}
 	s.store.RecordAudit(r.Context(), p.User.ID, "user", "git.commit", "workspace", ws.ID, s.clientIP(r), map[string]any{"hash": res.Hash})
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleWorkspaceGitCommitMessage(w http.ResponseWriter, r *http.Request) {
+	p, _ := auth.PrincipalFrom(r.Context())
+	ws, err := s.store.GetWorkspace(r.Context(), p.User.ID, r.PathValue("id"))
+	if err != nil {
+		handleStoreErr(w, err)
+		return
+	}
+	var req struct {
+		Provider    string `json:"provider"`
+		Language    string `json:"language"`
+		ContextHint string `json:"context_hint"`
+	}
+	if r.Body != nil && r.ContentLength != 0 {
+		_ = json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req)
+	}
+	reviewCfg, _ := s.getUserReviewSettings(r.Context(), p.User.ID)
+	lang := strings.TrimSpace(req.Language)
+	if lang == "" {
+		lang = reviewCfg.AutoCommitMessageLanguage
+	}
+	prov := strings.TrimSpace(req.Provider)
+	if prov == "" {
+		prov = reviewCfg.AutoCommitMessageProvider
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
+	defer cancel()
+	res, err := s.generateCommitMessageViaAgent(ctx, p.User.ID, ws.AgentID, ws.WorktreePath, nil, prov, lang, strings.TrimSpace(req.ContextHint))
+	if err != nil {
+		handleStoreErr(w, err)
+		return
+	}
 	writeJSON(w, http.StatusOK, res)
 }
 
@@ -2195,6 +2231,110 @@ func (s *Server) handleListAgentModels(w http.ResponseWriter, r *http.Request) {
 		Models:   hub.FallbackModelsForProvider(provider),
 		Source:   "fallback",
 	})
+}
+
+func (s *Server) handleListAgentCommands(w http.ResponseWriter, r *http.Request) {
+	p, _ := auth.PrincipalFrom(r.Context())
+	agentID := r.PathValue("id")
+	ag, err := s.resources.GetAgent(r.Context(), p.User.ID, agentID)
+	if err != nil {
+		handleStoreErr(w, err)
+		return
+	}
+	provider := hub.NormalizeModelProvider(r.URL.Query().Get("provider"))
+	if provider == "" {
+		provider = "agy"
+	}
+	triggers := hub.CommandTriggersForProvider(provider)
+	if provider == "shell" {
+		writeJSON(w, http.StatusOK, hub.ListCommandsResult{
+			Provider: "shell",
+			Triggers: triggers,
+			Commands: []hub.ProviderCommand{},
+			Source:   "live",
+		})
+		return
+	}
+
+	workDir := strings.TrimSpace(r.URL.Query().Get("work_dir"))
+	refresh := r.URL.Query().Get("refresh") == "1" || strings.EqualFold(r.URL.Query().Get("refresh"), "true")
+	if ag.Status != "revoked" && s.hub != nil && s.hub.IsOnline(p.User.ID, ag.ID) {
+		ctx, cancel := context.WithTimeout(r.Context(), 12*time.Second)
+		defer cancel()
+		var res hub.ListCommandsResult
+		if err := s.hub.Call(ctx, p.User.ID, ag.ID, "commands.list", hub.ListCommandsParams{
+			Provider: provider,
+			WorkDir:  workDir,
+			Refresh:  refresh,
+		}, &res); err == nil {
+			if res.Provider == "" {
+				res.Provider = provider
+			}
+			if res.Triggers == nil {
+				res.Triggers = triggers
+			}
+			if res.Commands == nil {
+				res.Commands = []hub.ProviderCommand{}
+			}
+			writeJSON(w, http.StatusOK, res)
+			return
+		} else {
+			writeJSON(w, http.StatusOK, hub.ListCommandsResult{
+				Provider: provider,
+				WorkDir:  workDir,
+				Triggers: triggers,
+				Commands: hub.FallbackCommandsForProvider(provider),
+				Source:   "fallback",
+				Warning:  err.Error(),
+			})
+			return
+		}
+	}
+
+	writeJSON(w, http.StatusOK, hub.ListCommandsResult{
+		Provider: provider,
+		WorkDir:  workDir,
+		Triggers: triggers,
+		Commands: hub.FallbackCommandsForProvider(provider),
+		Source:   "fallback",
+	})
+}
+
+func (s *Server) handleSearchAgentFiles(w http.ResponseWriter, r *http.Request) {
+	p, _ := auth.PrincipalFrom(r.Context())
+	agentID := r.PathValue("id")
+	ag, err := s.resources.GetAgent(r.Context(), p.User.ID, agentID)
+	if err != nil {
+		handleStoreErr(w, err)
+		return
+	}
+	if ag.Status == "revoked" || s.hub == nil || !s.hub.IsOnline(p.User.ID, ag.ID) {
+		handleStoreErr(w, hub.ErrAgentOffline)
+		return
+	}
+
+	limit := 40
+	if rawLimit := strings.TrimSpace(r.URL.Query().Get("limit")); rawLimit != "" {
+		if n, convErr := strconv.Atoi(rawLimit); convErr == nil && n > 0 && n <= 100 {
+			limit = n
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+	var res hub.SearchFilesResult
+	if err := s.hub.Call(ctx, p.User.ID, ag.ID, "files.search", hub.SearchFilesParams{
+		WorkDir: strings.TrimSpace(r.URL.Query().Get("work_dir")),
+		Query:   strings.TrimSpace(r.URL.Query().Get("q")),
+		Limit:   limit,
+	}, &res); err != nil {
+		handleStoreErr(w, err)
+		return
+	}
+	if res.Entries == nil {
+		res.Entries = []hub.FileEntry{}
+	}
+	writeJSON(w, http.StatusOK, res)
 }
 
 func (s *Server) handleGetAgentQuota(w http.ResponseWriter, r *http.Request) {

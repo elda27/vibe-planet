@@ -44,10 +44,9 @@ func TestAgentReleaseEndpointsSecurityAndSigning(t *testing.T) {
 		}
 	}
 
-	// 2. User-facing release/update endpoints are strictly blocked on AgentHandler & relay host
+	// 2. User-facing release listing/update endpoints remain strictly blocked on AgentHandler & relay host
 	for _, path := range []string{
 		"/api/v1/agents/releases",
-		"/api/v1/agents/releases/linux/amd64/download",
 		"/api/v1/agents/agent-1/update",
 		"/api/v1/agents/update-all",
 	} {
@@ -67,7 +66,7 @@ func TestAgentReleaseEndpointsSecurityAndSigning(t *testing.T) {
 		}
 	}
 
-	// 3. Authenticated user can list and download hosted releases with valid ML-DSA-87 signature header
+	// 3. Authenticated user can list hosted releases
 	principal := auth.Principal{
 		User:       store.User{ID: "u1", Username: "alice", Role: "member"},
 		AuthMethod: "session",
@@ -89,30 +88,116 @@ func TestAgentReleaseEndpointsSecurityAndSigning(t *testing.T) {
 		t.Fatalf("unexpected releases list: %+v", listResp.Releases)
 	}
 
-	reqDL := httptest.NewRequest(http.MethodGet, "/api/v1/agents/releases/linux/amd64/download", nil)
-	reqDL.SetPathValue("os", "linux")
-	reqDL.SetPathValue("arch", "amd64")
-	reqDL = reqDL.WithContext(auth.WithPrincipal(reqDL.Context(), principal))
-	recDL := httptest.NewRecorder()
-	srv.handleUserDownloadAgentRelease(recDL, reqDL)
-	if recDL.Code != http.StatusOK {
-		t.Fatalf("handleUserDownloadAgentRelease: got %d body=%s", recDL.Code, recDL.Body.String())
-	}
-	if recDL.Body.String() != string(binData) {
-		t.Fatalf("downloaded binary mismatch")
-	}
-
-	// Verify the Post-Quantum ML-DSA-87 signature header matches the served bytes & CA cert
+	// 4. Public agent binary download works without user auth across base, relay, and mTLS hosts
+	//    with valid ML-DSA-87 signature header and ETag conditional response support.
 	wantSum := sha256.Sum256(binData)
 	wantSHA := hex.EncodeToString(wantSum[:])
-	if gotSHA := recDL.Header().Get("X-Agent-SHA256"); gotSHA != wantSHA {
-		t.Fatalf("X-Agent-SHA256 mismatch: got %s want %s", gotSHA, wantSHA)
+	for _, tc := range []struct {
+		name    string
+		handler http.Handler
+		host    string
+		ip      string
+	}{
+		{"base_host", srv.Handler(), "vibe-planet.example.com", "198.51.100.10:1234"},
+		{"relay_host", srv.Handler(), "vibe-planet-agent.example.com", "198.51.100.11:1234"},
+		{"mtls_handler", srv.AgentHandler(), "agent.vibe-planet.example.com", "198.51.100.12:1234"},
+	} {
+		reqDL := httptest.NewRequest(http.MethodGet, "/api/v1/agents/releases/linux/amd64/download", nil)
+		reqDL.Host = tc.host
+		reqDL.RemoteAddr = tc.ip
+		recDL := httptest.NewRecorder()
+		tc.handler.ServeHTTP(recDL, reqDL)
+		if recDL.Code != http.StatusOK {
+			t.Fatalf("%s public download: got %d body=%s", tc.name, recDL.Code, recDL.Body.String())
+		}
+		if recDL.Body.String() != string(binData) {
+			t.Fatalf("%s downloaded binary mismatch", tc.name)
+		}
+		if gotSHA := recDL.Header().Get("X-Agent-SHA256"); gotSHA != wantSHA {
+			t.Fatalf("%s X-Agent-SHA256 mismatch: got %s want %s", tc.name, gotSHA, wantSHA)
+		}
+		etag := recDL.Header().Get("ETag")
+		if etag != `"`+wantSHA+`"` {
+			t.Fatalf("%s unexpected ETag: got %q", tc.name, etag)
+		}
+		sigBytes, err := base64.StdEncoding.DecodeString(recDL.Header().Get("X-Agent-Signature-B64"))
+		if err != nil {
+			t.Fatalf("%s decode X-Agent-Signature-B64: %v", tc.name, err)
+		}
+		if err := vpcrypto.VerifyAgentReleaseSignature(srv.ca.Cert, "linux", "amd64", recDL.Header().Get("X-Agent-Version"), wantSHA, int64(len(binData)), sigBytes); err != nil {
+			t.Fatalf("%s ML-DSA-87 release signature verification failed: %v", tc.name, err)
+		}
+
+		// Conditional GET with matching ETag returns 304 Not Modified without body
+		req304 := httptest.NewRequest(http.MethodGet, "/api/v1/agents/releases/linux/amd64/download", nil)
+		req304.Host = tc.host
+		req304.RemoteAddr = tc.ip
+		req304.Header.Set("If-None-Match", etag)
+		rec304 := httptest.NewRecorder()
+		tc.handler.ServeHTTP(rec304, req304)
+		if rec304.Code != http.StatusNotModified {
+			t.Fatalf("%s conditional download: expected 304, got %d", tc.name, rec304.Code)
+		}
 	}
-	sigBytes, err := base64.StdEncoding.DecodeString(recDL.Header().Get("X-Agent-Signature-B64"))
-	if err != nil {
-		t.Fatalf("decode X-Agent-Signature-B64: %v", err)
+
+	// 5. Invalid OS/Arch tokens and traversal attempts are strictly rejected on both base and relay hosts
+	for _, badPath := range []string{
+		"/api/v1/agents/releases/../amd64/download",
+		"/api/v1/agents/releases/linux/amd64/download/extra",
+		"/api/v1/agents/releases/linux%2f../amd64/download",
+	} {
+		reqBad := httptest.NewRequest(http.MethodGet, badPath, nil)
+		reqBad.Host = "vibe-planet-agent.example.com"
+		reqBad.RemoteAddr = "198.51.100.20:1234"
+		recBad := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(recBad, reqBad)
+		if recBad.Code != http.StatusForbidden {
+			t.Fatalf("relay host must reject invalid release download path %s with 403, got %d", badPath, recBad.Code)
+		}
 	}
-	if err := vpcrypto.VerifyAgentReleaseSignature(srv.ca.Cert, "linux", "amd64", recDL.Header().Get("X-Agent-Version"), wantSHA, int64(len(binData)), sigBytes); err != nil {
-		t.Fatalf("ML-DSA-87 release signature verification failed: %v", err)
+
+	reqBadToken := httptest.NewRequest(http.MethodGet, "/api/v1/agents/releases/linux-bad/amd64/download", nil)
+	reqBadToken.Host = "vibe-planet.example.com"
+	reqBadToken.RemoteAddr = "198.51.100.21:1234"
+	recBadToken := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recBadToken, reqBadToken)
+	if recBadToken.Code != http.StatusBadRequest {
+		t.Fatalf("invalid os token on base host: expected 400, got %d", recBadToken.Code)
+	}
+
+	// 6. Per-IP rate limit protects public downloads from abuse
+	for i := 0; i < publicAgentDownloadRateLimit; i++ {
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/agents/releases/linux/amd64/download", nil)
+		req.Host = "vibe-planet-agent.example.com"
+		req.RemoteAddr = "198.51.100.30:1234"
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("request %d within rate limit: expected 200, got %d", i+1, rec.Code)
+		}
+	}
+	reqLimited := httptest.NewRequest(http.MethodGet, "/api/v1/agents/releases/linux/amd64/download", nil)
+	reqLimited.Host = "vibe-planet-agent.example.com"
+	reqLimited.RemoteAddr = "198.51.100.30:1234"
+	recLimited := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recLimited, reqLimited)
+	if recLimited.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 after exceeding public download rate limit, got %d", recLimited.Code)
+	}
+
+	// 7. Concurrency semaphore rejects overflow with 503 Service Unavailable
+	for i := 0; i < cap(srv.publicDownloadSem); i++ {
+		srv.publicDownloadSem <- struct{}{}
+	}
+	reqBusy := httptest.NewRequest(http.MethodGet, "/api/v1/agents/releases/linux/amd64/download", nil)
+	reqBusy.Host = "vibe-planet-agent.example.com"
+	reqBusy.RemoteAddr = "198.51.100.40:1234"
+	recBusy := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recBusy, reqBusy)
+	for i := 0; i < cap(srv.publicDownloadSem); i++ {
+		<-srv.publicDownloadSem
+	}
+	if recBusy.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 when public download concurrency limit is reached, got %d", recBusy.Code)
 	}
 }

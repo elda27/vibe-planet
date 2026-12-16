@@ -212,6 +212,9 @@ export function SettingsPage({
   // User Review & Auto-commit / Sensitive Filter Settings
   const [reviewSettings, setReviewSettings] = useState<UserReviewSettings>({
     auto_commit_on_apply: false,
+    auto_commit_message_mode: 'auto',
+    auto_commit_message_language: 'auto',
+    auto_commit_message_provider: '',
     auto_commit_message_template: 'chore: apply reviewed changes ({count} files)',
     sensitive_filter_enabled: true,
     filter_new_files_only: true,
@@ -302,7 +305,12 @@ export function SettingsPage({
     try {
       const res = await apiFetch<UserSettingsResponse>('/api/v1/settings/user');
       if (res.review) {
-        setReviewSettings(res.review);
+        setReviewSettings({
+          auto_commit_message_mode: 'auto',
+          auto_commit_message_language: 'auto',
+          auto_commit_message_provider: '',
+          ...res.review,
+        });
         setCustomDenyText((res.review.custom_deny_patterns || []).join('\n'));
         setCustomAllowText((res.review.custom_allow_patterns || []).join('\n'));
       }
@@ -543,7 +551,12 @@ export function SettingsPage({
         body: JSON.stringify({ review: effectiveReviewSettings }),
       });
       if (res.review) {
-        setReviewSettings(res.review);
+        setReviewSettings({
+          auto_commit_message_mode: 'auto',
+          auto_commit_message_language: 'auto',
+          auto_commit_message_provider: '',
+          ...res.review,
+        });
         setCustomDenyText((res.review.custom_deny_patterns || []).join('\n'));
         setCustomAllowText((res.review.custom_allow_patterns || []).join('\n'));
       }
@@ -1654,27 +1667,129 @@ export function SettingsPage({
                   description="ON にすると Apply した安全なファイルのみを対象に自動で git commit を実行します（OFF の場合はステージングのみ行います）"
                 />
 
-                <div>
-                  <label htmlFor="commit-msg-template" className="block text-xs text-slate-300 mb-1.5">
-                    自動コミットメッセージのテンプレート
-                  </label>
-                  <input
-                    id="commit-msg-template"
-                    type="text"
-                    value={reviewSettings.auto_commit_message_template}
-                    onChange={(e) =>
-                      setReviewSettings((prev) => ({
-                        ...prev,
-                        auto_commit_message_template: e.target.value,
-                      }))
-                    }
-                    placeholder="chore: apply reviewed changes ({count} files)"
-                    className="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-xs font-mono text-slate-100 focus:outline-none focus:border-indigo-500"
-                  />
-                  <p className="text-[11px] text-slate-500 mt-1">
-                    プレースホルダ: <code className="text-slate-300">{'{count}'}</code>（適用ファイル数）、
-                    <code className="text-slate-300">{'{files}'}</code>（ファイルパス一覧）
-                  </p>
+                <div className="space-y-3">
+                  <div>
+                    <span className="block text-xs text-slate-300 mb-1.5">コミットメッセージの生成方法</span>
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                      {(
+                        [
+                          {
+                            id: 'auto',
+                            label: 'AI で自動生成（推奨）',
+                            desc: '変更差分から AI がメッセージを生成（失敗時は差分解析に自動フォールバック）',
+                          },
+                          {
+                            id: 'diff',
+                            label: '差分解析で生成',
+                            desc: 'AI を呼ばず変更ファイルと diff から高速に自動生成',
+                          },
+                          {
+                            id: 'template',
+                            label: '固定テンプレート',
+                            desc: '指定したテンプレート文字列でコミット',
+                          },
+                        ] as const
+                      ).map((opt) => {
+                        const activeMode = reviewSettings.auto_commit_message_mode || 'auto';
+                        const selected = activeMode === opt.id;
+                        return (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            onClick={() =>
+                              setReviewSettings((prev) => ({ ...prev, auto_commit_message_mode: opt.id }))
+                            }
+                            aria-pressed={selected}
+                            className={`text-left p-2.5 rounded-lg border transition ${
+                              selected
+                                ? 'bg-indigo-500/15 border-indigo-500/60 text-white'
+                                : 'bg-slate-950/70 border-slate-800 text-slate-300 hover:border-slate-700'
+                            }`}
+                          >
+                            <div className="text-xs font-medium">{opt.label}</div>
+                            <div className="text-[11px] text-slate-400 mt-0.5 leading-snug">{opt.desc}</div>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  {(reviewSettings.auto_commit_message_mode || 'auto') !== 'template' && (
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div>
+                        <label htmlFor="commit-msg-language" className="block text-xs text-slate-300 mb-1.5">
+                          コミットメッセージの言語
+                        </label>
+                        <select
+                          id="commit-msg-language"
+                          value={reviewSettings.auto_commit_message_language || 'auto'}
+                          onChange={(e) =>
+                            setReviewSettings((prev) => ({
+                              ...prev,
+                              auto_commit_message_language: e.target.value as 'auto' | 'en' | 'ja',
+                            }))
+                          }
+                          className="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-xs text-slate-100 focus:outline-none focus:border-indigo-500"
+                        >
+                          <option value="auto">自動（リポジトリの履歴に合わせる）</option>
+                          <option value="en">English (Conventional Commits)</option>
+                          <option value="ja">日本語 (Conventional Commits)</option>
+                        </select>
+                      </div>
+
+                      {(reviewSettings.auto_commit_message_mode || 'auto') === 'auto' && (
+                        <div>
+                          <label htmlFor="commit-msg-provider" className="block text-xs text-slate-300 mb-1.5">
+                            生成に使う AI プロバイダ
+                          </label>
+                          <select
+                            id="commit-msg-provider"
+                            value={reviewSettings.auto_commit_message_provider || ''}
+                            onChange={(e) =>
+                              setReviewSettings((prev) => ({
+                                ...prev,
+                                auto_commit_message_provider: e.target.value,
+                              }))
+                            }
+                            className="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-xs text-slate-100 focus:outline-none focus:border-indigo-500"
+                          >
+                            <option value="">自動（会話中のプロバイダ / インストール済み CLI）</option>
+                            <option value="claude">Claude Code</option>
+                            <option value="codex">Codex</option>
+                            <option value="agy">Antigravity (agy)</option>
+                            <option value="gemini">Gemini CLI</option>
+                            <option value="copilot">GitHub Copilot CLI</option>
+                            <option value="opencode">OpenCode</option>
+                          </select>
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {(reviewSettings.auto_commit_message_mode || 'auto') === 'template' && (
+                    <div>
+                      <label htmlFor="commit-msg-template" className="block text-xs text-slate-300 mb-1.5">
+                        自動コミットメッセージのテンプレート
+                      </label>
+                      <input
+                        id="commit-msg-template"
+                        type="text"
+                        value={reviewSettings.auto_commit_message_template}
+                        onChange={(e) =>
+                          setReviewSettings((prev) => ({
+                            ...prev,
+                            auto_commit_message_template: e.target.value,
+                          }))
+                        }
+                        placeholder="chore: apply reviewed changes ({count} files)"
+                        className="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-xs font-mono text-slate-100 focus:outline-none focus:border-indigo-500"
+                      />
+                      <p className="text-[11px] text-slate-500 mt-1">
+                        プレースホルダ: <code className="text-slate-300">{'{count}'}</code>（適用ファイル数）、
+                        <code className="text-slate-300">{'{files}'}</code>（ファイルパス一覧）
+                      </p>
+                    </div>
+                  )}
                 </div>
               </div>
 

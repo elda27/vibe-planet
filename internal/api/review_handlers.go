@@ -70,6 +70,7 @@ func (s *Server) handleUpdateUserSettings(w http.ResponseWriter, r *http.Request
 	if s.store != nil {
 		s.store.RecordAudit(r.Context(), p.User.ID, "user", "settings.user.update", "user_settings", p.User.ID, s.clientIP(r), map[string]any{
 			"auto_commit_on_apply":     normalized.AutoCommitOnApply,
+			"auto_commit_message_mode": normalized.AutoCommitMessageMode,
 			"sensitive_filter_enabled": normalized.SensitiveFilterEnabled,
 			"filter_new_files_only":    normalized.FilterNewFilesOnly,
 		})
@@ -160,6 +161,8 @@ func (s *Server) handleAgentGitApply(w http.ResponseWriter, r *http.Request) {
 		WorkDir       string   `json:"work_dir"`
 		Paths         []string `json:"paths"`
 		CommitMessage string   `json:"commit_message"`
+		Provider      string   `json:"provider"`
+		ContextHint   string   `json:"context_hint"`
 	}
 	if !readJSON(w, r, &req) {
 		return
@@ -199,6 +202,7 @@ func (s *Server) handleAgentGitApply(w http.ResponseWriter, r *http.Request) {
 
 	filterCfg := reviewCfg.FilterConfig()
 	allowedPaths := make([]string, 0, len(req.Paths))
+	allowedDiffFiles := make([]reviewfilter.CommitDiffFile, 0, len(req.Paths))
 	blockedFiles := make([]hub.GitBlockedFileNotice, 0)
 	seen := make(map[string]bool, len(req.Paths))
 	for _, raw := range req.Paths {
@@ -221,6 +225,22 @@ func (s *Server) handleAgentGitApply(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		allowedPaths = append(allowedPaths, rel)
+		if exists {
+			allowedDiffFiles = append(allowedDiffFiles, reviewfilter.CommitDiffFile{
+				Path:      meta.Path,
+				OldPath:   meta.OldPath,
+				Status:    meta.Status,
+				IsNew:     meta.IsNew,
+				Additions: meta.Additions,
+				Deletions: meta.Deletions,
+				Patch:     meta.Patch,
+			})
+		} else {
+			allowedDiffFiles = append(allowedDiffFiles, reviewfilter.CommitDiffFile{
+				Path:   rel,
+				Status: "modified",
+			})
+		}
 	}
 
 	if len(allowedPaths) == 0 {
@@ -233,18 +253,43 @@ func (s *Server) handleAgentGitApply(w http.ResponseWriter, r *http.Request) {
 	}
 
 	commitMsg := strings.TrimSpace(req.CommitMessage)
+	generateCommitMsg := false
+	preferredProvider := ""
+	commitLang := reviewCfg.AutoCommitMessageLanguage
 	if reviewCfg.AutoCommitOnApply && commitMsg == "" {
-		commitMsg = reviewfilter.FormatCommitMessage(reviewCfg.AutoCommitMessageTemplate, allowedPaths)
+		switch reviewCfg.EffectiveAutoCommitMessageMode() {
+		case store.AutoCommitModeTemplate:
+			commitMsg = reviewfilter.FormatCommitMessage(reviewCfg.AutoCommitMessageTemplate, allowedPaths)
+		case store.AutoCommitModeDiff:
+			commitMsg = reviewfilter.GenerateCommitMessageFromDiff(allowedDiffFiles, commitLang)
+		default:
+			generateCommitMsg = true
+			// Populate a smart diff-based fallback so even older agents that do not yet
+			// support generate_commit_message never fall back to a static boilerplate message.
+			commitMsg = reviewfilter.GenerateCommitMessageFromDiff(allowedDiffFiles, commitLang)
+			preferredProvider = strings.TrimSpace(reviewCfg.AutoCommitMessageProvider)
+			if preferredProvider == "" {
+				preferredProvider = strings.TrimSpace(req.Provider)
+			}
+		}
 	}
 
-	applyCtx, applyCancel := context.WithTimeout(r.Context(), 45*time.Second)
+	applyTimeout := 45 * time.Second
+	if generateCommitMsg {
+		applyTimeout = 60 * time.Second
+	}
+	applyCtx, applyCancel := context.WithTimeout(r.Context(), applyTimeout)
 	defer applyCancel()
 	var applyRes hub.GitApplyResult
 	if err := s.callAgentRPC(applyCtx, p.User.ID, ag.ID, "git.apply", hub.GitApplyParams{
-		WorktreePath:  workDir,
-		Paths:         allowedPaths,
-		AutoCommit:    reviewCfg.AutoCommitOnApply,
-		CommitMessage: commitMsg,
+		WorktreePath:          workDir,
+		Paths:                 allowedPaths,
+		AutoCommit:            reviewCfg.AutoCommitOnApply,
+		CommitMessage:         commitMsg,
+		GenerateCommitMessage: generateCommitMsg,
+		PreferredProvider:     preferredProvider,
+		CommitMessageLanguage: commitLang,
+		ContextHint:           strings.TrimSpace(req.ContextHint),
 	}, &applyRes); err != nil {
 		handleStoreErr(w, err)
 		return
@@ -302,6 +347,114 @@ func (s *Server) handleAgentGitRevert(w http.ResponseWriter, r *http.Request) {
 		s.store.RecordAudit(r.Context(), p.User.ID, "user", "git.revert", "agent", ag.ID, s.clientIP(r), map[string]any{
 			"reverted_count": len(res.RevertedPaths),
 		})
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) generateCommitMessageViaAgent(
+	ctx context.Context,
+	userID, agentID, workDir string,
+	paths []string,
+	preferredProvider, language, contextHint string,
+) (hub.GitGenerateCommitMessageResult, error) {
+	var res hub.GitGenerateCommitMessageResult
+	err := s.callAgentRPC(ctx, userID, agentID, "git.generate_commit_message", hub.GitGenerateCommitMessageParams{
+		WorktreePath:      workDir,
+		Paths:             paths,
+		PreferredProvider: preferredProvider,
+		Language:          language,
+		ContextHint:       contextHint,
+	}, &res)
+	if err == nil && strings.TrimSpace(res.Message) != "" {
+		return res, nil
+	}
+	// Graceful fallback for older agent binaries that do not yet implement git.generate_commit_message.
+	if err != nil && !strings.Contains(strings.ToLower(err.Error()), "unknown rpc method") {
+		return hub.GitGenerateCommitMessageResult{}, err
+	}
+
+	var changes hub.GitReviewChangesResult
+	if cerr := s.callAgentRPC(ctx, userID, agentID, "git.review_changes", hub.GitReviewChangesParams{
+		WorktreePath: workDir,
+	}, &changes); cerr != nil {
+		return hub.GitGenerateCommitMessageResult{}, cerr
+	}
+	pathFilter := make(map[string]bool, len(paths))
+	for _, raw := range paths {
+		if rel := strings.TrimSpace(raw); rel != "" {
+			pathFilter[rel] = true
+		}
+	}
+	diffFiles := make([]reviewfilter.CommitDiffFile, 0, len(changes.Files))
+	for _, f := range changes.Files {
+		if len(pathFilter) > 0 && !pathFilter[f.Path] {
+			continue
+		}
+		diffFiles = append(diffFiles, reviewfilter.CommitDiffFile{
+			Path:      f.Path,
+			OldPath:   f.OldPath,
+			Status:    f.Status,
+			IsNew:     f.IsNew,
+			Additions: f.Additions,
+			Deletions: f.Deletions,
+			Patch:     f.Patch,
+		})
+	}
+	return hub.GitGenerateCommitMessageResult{
+		Message: reviewfilter.GenerateCommitMessageFromDiff(diffFiles, language),
+		Source:  "diff",
+	}, nil
+}
+
+func (s *Server) handleAgentGitCommitMessage(w http.ResponseWriter, r *http.Request) {
+	p, _ := auth.PrincipalFrom(r.Context())
+	agentID := r.PathValue("id")
+	ag, err := s.resources.GetAgent(r.Context(), p.User.ID, agentID)
+	if err != nil {
+		handleStoreErr(w, err)
+		return
+	}
+
+	var req struct {
+		WorkDir     string   `json:"work_dir"`
+		Paths       []string `json:"paths"`
+		Provider    string   `json:"provider"`
+		Language    string   `json:"language"`
+		ContextHint string   `json:"context_hint"`
+	}
+	if !readJSON(w, r, &req) {
+		return
+	}
+	workDir := strings.TrimSpace(req.WorkDir)
+	if workDir == "" && len(ag.AllowedRoots) > 0 {
+		workDir = strings.TrimSpace(ag.AllowedRoots[0])
+	}
+	if workDir == "" {
+		writeError(w, http.StatusBadRequest, "work_dir is required")
+		return
+	}
+
+	reviewCfg, err := s.getUserReviewSettings(r.Context(), p.User.ID)
+	if err != nil {
+		handleStoreErr(w, err)
+		return
+	}
+
+	lang := strings.TrimSpace(req.Language)
+	if lang == "" {
+		lang = reviewCfg.AutoCommitMessageLanguage
+	}
+	prov := strings.TrimSpace(req.Provider)
+	if prov == "" {
+		prov = reviewCfg.AutoCommitMessageProvider
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
+	defer cancel()
+	res, err := s.generateCommitMessageViaAgent(ctx, p.User.ID, ag.ID, workDir, req.Paths, prov, lang, strings.TrimSpace(req.ContextHint))
+	if err != nil {
+		handleStoreErr(w, err)
+		return
 	}
 	writeJSON(w, http.StatusOK, res)
 }

@@ -57,6 +57,9 @@ const mockPresets = [
 
 const defaultUserReviewSettings = {
   auto_commit_on_apply: true,
+  auto_commit_message_mode: 'auto',
+  auto_commit_message_language: 'auto',
+  auto_commit_message_provider: '',
   auto_commit_message_template: 'chore: apply reviewed changes ({count} files)',
   sensitive_filter_enabled: true,
   filter_new_files_only: true,
@@ -249,7 +252,7 @@ test.describe('Chat code review (Apply / Revert / Highlighted Diff) & User Revie
           applied_paths: applied,
           committed: applied.length > 0,
           commit_hash: applied.length > 0 ? 'abc1234' : '',
-          commit_message: 'chore: apply reviewed changes (1 files)',
+          commit_message: 'feat(greet): trim name before formatting greeting',
           blocked_files: blocked,
         }),
       });
@@ -309,6 +312,7 @@ test.describe('Chat code review (Apply / Revert / Highlighted Diff) & User Revie
     await reviewPanel.getByRole('button', { name: /Apply All|すべて Apply/ }).click();
     await expect.poll(() => applyRequests.length).toBe(1);
     await expect(reviewPanel.getByText(/abc1234/)).toBeVisible();
+    await expect(reviewPanel.getByText(/feat\(greet\): trim name before formatting greeting/)).toBeVisible();
     await expect(reviewPanel.getByRole('listitem').filter({ hasText: '.env' })).toBeVisible();
 
     // Revert remaining .env file
@@ -360,6 +364,10 @@ test.describe('Chat code review (Apply / Revert / Highlighted Diff) & User Revie
     await autoCommitSwitch.click();
     await expect(autoCommitSwitch).toHaveAttribute('aria-checked', 'true');
 
+    // Commit message generation mode options are visible (AI auto-gen selected by default)
+    await expect(page.getByRole('button', { name: /AI で自動生成/ })).toHaveAttribute('aria-pressed', 'true');
+    await page.getByLabel(/コミットメッセージの言語/).selectOption('ja');
+
     // Preset categories displayed
     await expect(page.getByText('環境変数・シークレット設定 (.env / Terraform)')).toBeVisible();
     await expect(page.getByText('秘密鍵・証明書・SSH 鍵')).toBeVisible();
@@ -378,6 +386,8 @@ test.describe('Chat code review (Apply / Revert / Highlighted Diff) & User Revie
 
     await expect.poll(() => Boolean(savedPayload)).toBe(true);
     expect(savedPayload.review.auto_commit_on_apply).toBe(true);
+    expect(savedPayload.review.auto_commit_message_mode).toBe('auto');
+    expect(savedPayload.review.auto_commit_message_language).toBe('ja');
     expect(savedPayload.review.custom_deny_patterns).toEqual(['*.secret.local']);
     await expect(page.getByText(/保存しました/)).toBeVisible();
   });
@@ -605,6 +615,8 @@ test.describe('Chat code review (Apply / Revert / Highlighted Diff) & User Revie
     expect(applyRequests[0]).toEqual({
       work_dir: '/home/dev/workspace/repo-alpha',
       paths: ['src/app.ts'],
+      provider: 'agy',
+      context_hint: 'Fix alpha and beta together',
     });
     await expect(reviewPanel.getByText(/\[repo-alpha\].*def5678/)).toBeVisible();
 

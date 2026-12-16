@@ -318,6 +318,160 @@ func (d *Daemon) ListFiles(p hub.ListFilesParams) ([]hub.FileEntry, error) {
 	return entries, nil
 }
 
+const (
+	maxSearchWalkEntries  = 5000
+	defaultSearchLimit    = 40
+	maxSearchResultLimit  = 100
+)
+
+func scoreFileSearchMatch(relPath, name, queryLower string, isDir bool) (int, bool) {
+	if queryLower == "" {
+		depth := strings.Count(relPath, "/")
+		base := 100 - depth*10
+		if !isDir {
+			base += 5
+		}
+		return base, true
+	}
+	nameLower := strings.ToLower(name)
+	pathLower := strings.ToLower(relPath)
+
+	if nameLower == queryLower {
+		return 1000, true
+	}
+	if strings.HasPrefix(nameLower, queryLower) {
+		return 900 - len(relPath), true
+	}
+	if strings.Contains(nameLower, queryLower) {
+		return 750 - len(relPath), true
+	}
+	if strings.HasPrefix(pathLower, queryLower) {
+		return 700 - len(relPath), true
+	}
+	if strings.Contains(pathLower, queryLower) {
+		return 600 - len(relPath), true
+	}
+	// Ordered character subsequence fuzzy match on path
+	qi := 0
+	for i := 0; i < len(pathLower) && qi < len(queryLower); i++ {
+		if pathLower[i] == queryLower[qi] {
+			qi++
+		}
+	}
+	if qi == len(queryLower) {
+		return 400 - len(relPath), true
+	}
+	return 0, false
+}
+
+// SearchFiles searches files and directories inside a validated workspace directory for `@` mention completion.
+func (d *Daemon) SearchFiles(p hub.SearchFilesParams) (hub.SearchFilesResult, error) {
+	wt, err := d.resolveSessionWorkDir(p.WorkDir)
+	if err != nil {
+		return hub.SearchFilesResult{}, err
+	}
+
+	limit := p.Limit
+	if limit <= 0 {
+		limit = defaultSearchLimit
+	}
+	if limit > maxSearchResultLimit {
+		limit = maxSearchResultLimit
+	}
+
+	queryLower := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(p.Query, "./")))
+
+	type scoredEntry struct {
+		entry hub.FileEntry
+		score int
+	}
+
+	matches := make([]scoredEntry, 0, limit)
+	scanned := 0
+	truncated := false
+
+	err = filepath.WalkDir(wt, func(path string, de fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return nil
+		}
+		if path == wt {
+			return nil
+		}
+		if d.isProtectedAgentStatePath(path) {
+			if de.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		name := de.Name()
+		if de.IsDir() {
+			switch name {
+			case ".git", "node_modules", ".next", "dist", "target", "__pycache__", ".venv", "venv", "vendor", ".cache", "playwright-report", "test-results":
+				return filepath.SkipDir
+			}
+		}
+		scanned++
+		if scanned > maxSearchWalkEntries {
+			truncated = true
+			return filepath.SkipAll
+		}
+		rel, rerr := filepath.Rel(wt, path)
+		if rerr != nil {
+			return nil
+		}
+		slashRel := filepath.ToSlash(rel)
+		score, ok := scoreFileSearchMatch(slashRel, name, queryLower, de.IsDir())
+		if !ok {
+			return nil
+		}
+		var sz int64
+		if !de.IsDir() {
+			if info, ierr := de.Info(); ierr == nil {
+				sz = info.Size()
+			}
+		}
+		matches = append(matches, scoredEntry{
+			entry: hub.FileEntry{
+				Path:  slashRel,
+				Name:  name,
+				IsDir: de.IsDir(),
+				Size:  sz,
+			},
+			score: score,
+		})
+		return nil
+	})
+	if err != nil && !errors.Is(err, filepath.SkipAll) {
+		return hub.SearchFilesResult{}, err
+	}
+
+	sort.Slice(matches, func(i, j int) bool {
+		if matches[i].score != matches[j].score {
+			return matches[i].score > matches[j].score
+		}
+		if matches[i].entry.IsDir != matches[j].entry.IsDir {
+			return !matches[i].entry.IsDir
+		}
+		return strings.ToLower(matches[i].entry.Path) < strings.ToLower(matches[j].entry.Path)
+	})
+
+	if len(matches) > limit {
+		matches = matches[:limit]
+		truncated = true
+	}
+
+	entries := make([]hub.FileEntry, len(matches))
+	for i, m := range matches {
+		entries[i] = m.entry
+	}
+
+	return hub.SearchFilesResult{
+		WorkDir:   wt,
+		Entries:   entries,
+		Truncated: truncated,
+	}, nil
+}
+
 func (d *Daemon) ReadFile(p hub.ReadFileParams) (hub.ReadFileResult, error) {
 	wt, err := d.validateWorktreePath(p.WorktreePath)
 	if err != nil {

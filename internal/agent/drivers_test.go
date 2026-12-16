@@ -1312,3 +1312,322 @@ func TestDriverSessionEmitDeltaKindSwitchLargeChunk(t *testing.T) {
 		t.Fatalf("expected immediate flush of both thinking (%v) and large assistant chunk (%v), got %d frames", sawThinking, sawAssistant, len(frames))
 	}
 }
+
+func TestCodexDriverSlashCommandsAndSkillInput(t *testing.T) {
+	t.Run("slash_compact_calls_thread_compact_start", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		var (
+			mu            sync.Mutex
+			calledMethods []string
+			frames        []hub.SessionEventFrame
+		)
+		runner := NewSessionRunner(func(f hub.SessionEventFrame) {
+			mu.Lock()
+			frames = append(frames, f)
+			mu.Unlock()
+		})
+		ar := &activeRun{cancel: cancel, permWaits: make(map[string]chan permissionDecision)}
+		ds := newDriverSession(runner, ar, hub.StartSessionParams{
+			SessionID:         "vp-codex-compact",
+			Provider:          "codex",
+			ExternalSessionID: "thread-existing-1",
+			Prompt:            "/compact",
+		}, "codex", "/tmp", nil, "")
+		defer ds.close()
+
+		clientR, serverW := io.Pipe()
+		serverR, clientW := io.Pipe()
+
+		go func() {
+			defer serverW.Close()
+			sc := bufio.NewScanner(serverR)
+			writeMsg := func(v any) {
+				b, _ := json.Marshal(v)
+				_, _ = serverW.Write(append(b, '\n'))
+			}
+			for sc.Scan() {
+				var msg map[string]any
+				if json.Unmarshal(sc.Bytes(), &msg) != nil {
+					continue
+				}
+				method, _ := msg["method"].(string)
+				id := msg["id"]
+				mu.Lock()
+				calledMethods = append(calledMethods, method)
+				mu.Unlock()
+				switch method {
+				case "initialize":
+					writeMsg(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{}})
+				case "thread/resume":
+					writeMsg(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"thread": map[string]any{"id": "thread-existing-1"}}})
+				case "thread/compact/start":
+					writeMsg(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{}})
+					writeMsg(map[string]any{
+						"jsonrpc": "2.0",
+						"method":  "turn/completed",
+						"params":  map[string]any{"turn": map[string]any{"status": "completed"}},
+					})
+					return
+				case "turn/start":
+					writeMsg(map[string]any{"jsonrpc": "2.0", "id": id, "error": map[string]any{"code": -1, "message": "should not call turn/start for /compact"}})
+					return
+				}
+			}
+		}()
+
+		if err := runCodexAppServerOnIO(ctx, ds, clientR, clientW); err != nil {
+			t.Fatalf("runCodexAppServerOnIO(/compact) failed: %v", err)
+		}
+		_ = clientW.Close()
+
+		mu.Lock()
+		defer mu.Unlock()
+		foundCompact := false
+		for _, m := range calledMethods {
+			if m == "thread/compact/start" {
+				foundCompact = true
+			}
+			if m == "turn/start" {
+				t.Fatalf("expected /compact to call thread/compact/start, not turn/start: %v", calledMethods)
+			}
+		}
+		if !foundCompact {
+			t.Fatalf("expected thread/compact/start to be called, got %v", calledMethods)
+		}
+	})
+
+	t.Run("slash_review_calls_review_start", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		var (
+			mu           sync.Mutex
+			reviewParams map[string]any
+		)
+		runner := NewSessionRunner(func(f hub.SessionEventFrame) {})
+		ar := &activeRun{cancel: cancel, permWaits: make(map[string]chan permissionDecision)}
+		ds := newDriverSession(runner, ar, hub.StartSessionParams{
+			SessionID: "vp-codex-review",
+			Provider:  "codex",
+			Prompt:    "/review base main",
+		}, "codex", "/tmp", nil, "")
+		defer ds.close()
+
+		clientR, serverW := io.Pipe()
+		serverR, clientW := io.Pipe()
+
+		go func() {
+			defer serverW.Close()
+			sc := bufio.NewScanner(serverR)
+			writeMsg := func(v any) {
+				b, _ := json.Marshal(v)
+				_, _ = serverW.Write(append(b, '\n'))
+			}
+			for sc.Scan() {
+				var msg map[string]any
+				if json.Unmarshal(sc.Bytes(), &msg) != nil {
+					continue
+				}
+				method, _ := msg["method"].(string)
+				id := msg["id"]
+				switch method {
+				case "initialize":
+					writeMsg(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{}})
+				case "thread/start":
+					writeMsg(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"thread": map[string]any{"id": "thread-rev-1"}}})
+				case "review/start":
+					mu.Lock()
+					reviewParams, _ = msg["params"].(map[string]any)
+					mu.Unlock()
+					writeMsg(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"reviewThreadId": "thread-rev-1", "turn": map[string]any{"id": "turn-rev-1"}}})
+					writeMsg(map[string]any{
+						"jsonrpc": "2.0",
+						"method":  "item/agentMessage/delta",
+						"params":  map[string]any{"itemId": "m1", "delta": "No issues found."},
+					})
+					writeMsg(map[string]any{
+						"jsonrpc": "2.0",
+						"method":  "turn/completed",
+						"params":  map[string]any{"turn": map[string]any{"status": "completed"}},
+					})
+					return
+				case "turn/start":
+					writeMsg(map[string]any{"jsonrpc": "2.0", "id": id, "error": map[string]any{"code": -1, "message": "should not call turn/start for /review"}})
+					return
+				}
+			}
+		}()
+
+		if err := runCodexAppServerOnIO(ctx, ds, clientR, clientW); err != nil {
+			t.Fatalf("runCodexAppServerOnIO(/review base main) failed: %v", err)
+		}
+		_ = clientW.Close()
+
+		mu.Lock()
+		defer mu.Unlock()
+		if reviewParams == nil {
+			t.Fatal("expected review/start to be called")
+		}
+		target, _ := reviewParams["target"].(map[string]any)
+		if target["type"] != "baseBranch" || target["branch"] != "main" {
+			t.Fatalf("unexpected review target: %+v", target)
+		}
+	})
+
+	t.Run("dollar_skill_resolves_into_skill_user_input", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		var (
+			mu         sync.Mutex
+			turnInputs []any
+		)
+		runner := NewSessionRunner(func(f hub.SessionEventFrame) {})
+		ar := &activeRun{cancel: cancel, permWaits: make(map[string]chan permissionDecision)}
+		ds := newDriverSession(runner, ar, hub.StartSessionParams{
+			SessionID: "vp-codex-skill",
+			Provider:  "codex",
+			Prompt:    "$owasp-security-coverage audit internal/api/router.go",
+		}, "codex", "/tmp", nil, "")
+		defer ds.close()
+
+		clientR, serverW := io.Pipe()
+		serverR, clientW := io.Pipe()
+
+		go func() {
+			defer serverW.Close()
+			sc := bufio.NewScanner(serverR)
+			writeMsg := func(v any) {
+				b, _ := json.Marshal(v)
+				_, _ = serverW.Write(append(b, '\n'))
+			}
+			for sc.Scan() {
+				var msg map[string]any
+				if json.Unmarshal(sc.Bytes(), &msg) != nil {
+					continue
+				}
+				method, _ := msg["method"].(string)
+				id := msg["id"]
+				switch method {
+				case "initialize":
+					writeMsg(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{}})
+				case "thread/start":
+					writeMsg(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"thread": map[string]any{"id": "thread-sk-1"}}})
+				case "skills/list":
+					writeMsg(map[string]any{
+						"jsonrpc": "2.0",
+						"id":      id,
+						"result": map[string]any{
+							"data": []map[string]any{
+								{
+									"cwd": "/tmp",
+									"skills": []map[string]any{
+										{
+											"name":    "owasp-security-coverage",
+											"path":    "/tmp/.agents/skills/owasp-security-coverage/SKILL.md",
+											"enabled": true,
+										},
+									},
+								},
+							},
+						},
+					})
+				case "turn/start":
+					params, _ := msg["params"].(map[string]any)
+					mu.Lock()
+					turnInputs, _ = params["input"].([]any)
+					mu.Unlock()
+					writeMsg(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"turn": map[string]any{"id": "turn-sk-1"}}})
+					writeMsg(map[string]any{
+						"jsonrpc": "2.0",
+						"method":  "turn/completed",
+						"params":  map[string]any{"turn": map[string]any{"status": "completed"}},
+					})
+					return
+				}
+			}
+		}()
+
+		if err := runCodexAppServerOnIO(ctx, ds, clientR, clientW); err != nil {
+			t.Fatalf("runCodexAppServerOnIO($skill) failed: %v", err)
+		}
+		_ = clientW.Close()
+
+		mu.Lock()
+		defer mu.Unlock()
+		foundSkill := false
+		for _, raw := range turnInputs {
+			m, _ := raw.(map[string]any)
+			if m["type"] == "skill" && m["name"] == "owasp-security-coverage" && m["path"] == "/tmp/.agents/skills/owasp-security-coverage/SKILL.md" {
+				foundSkill = true
+			}
+		}
+		if !foundSkill {
+			t.Fatalf("expected structured skill input in turn/start, got %+v", turnInputs)
+		}
+	})
+}
+
+func TestClaudeDriverSlashCommandResultFallback(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	var (
+		mu     sync.Mutex
+		frames []hub.SessionEventFrame
+	)
+	runner := NewSessionRunner(func(f hub.SessionEventFrame) {
+		mu.Lock()
+		frames = append(frames, f)
+		mu.Unlock()
+	})
+	ar := &activeRun{cancel: cancel, permWaits: make(map[string]chan permissionDecision)}
+	ds := newDriverSession(runner, ar, hub.StartSessionParams{
+		SessionID: "vp-claude-slash",
+		Provider:  "claude",
+		Prompt:    "/compact",
+	}, "claude", "/tmp", nil, "")
+	defer ds.close()
+
+	clientR, serverW := io.Pipe()
+	serverR, clientW := io.Pipe()
+
+	go func() {
+		defer serverW.Close()
+		sc := bufio.NewScanner(serverR)
+		if sc.Scan() {
+			lines := []string{
+				`{"type":"system","subtype":"init","session_id":"claude-s1"}`,
+				`{"type":"result","subtype":"success","is_error":false,"result":"Compacted conversation history.","session_id":"claude-s1"}`,
+			}
+			for _, ln := range lines {
+				_, _ = serverW.Write([]byte(ln + "\n"))
+			}
+		}
+	}()
+
+	if err := runClaudeStreamOnIO(ctx, ds, clientR, clientW, func() { _ = clientW.Close() }); err != nil {
+		t.Fatalf("runClaudeStreamOnIO(/compact) failed: %v", err)
+	}
+	ds.flushDeltas()
+
+	mu.Lock()
+	defer mu.Unlock()
+	found := false
+	for _, f := range frames {
+		if f.Kind == "assistant_message" {
+			var p struct {
+				Text string `json:"text"`
+			}
+			_ = json.Unmarshal(f.Payload, &p)
+			if strings.Contains(p.Text, "Compacted conversation history.") {
+				found = true
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("expected assistant_message from result fallback when no assistant block was emitted, got %d frames", len(frames))
+	}
+}

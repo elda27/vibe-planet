@@ -38,12 +38,17 @@ import {
 } from 'lucide-react';
 import {
   Agent,
+  AgentCommandsResponse,
   AgentSession,
+  AutocompleteTrigger,
+  FileEntry,
   LiveEvent,
   LocalHistoryDetailResponse,
   LocalHistoryEvent,
   LocalHistorySession,
   Project,
+  ProviderCommand,
+  SearchFilesResponse,
   SessionEvent,
   Task,
   Workspace,
@@ -51,6 +56,7 @@ import {
 } from '../api/client';
 import { ChatReviewPanel } from '../components/ChatReviewPanel';
 import { ChatTimeline, TimelineItem } from '../components/ChatTimeline';
+import { ComposerAutocompletePopup, ComposerCommandHintBar } from '../components/ComposerAutocomplete';
 import { ImportProjectsModal } from '../components/ImportProjectsModal';
 import { LocalPathPicker } from '../components/LocalPathPicker';
 import { ModelSelect, formatEffortLabel } from '../components/ModelSelect';
@@ -98,6 +104,17 @@ import {
 import { ScrollDirection, ScrollDirectionTracker } from '../utils/scrollDirection';
 import { extractInferredWriteTargets } from '../utils/reviewInference';
 import { UnreadConversationMap, isUnifiedConversationUnread } from '../utils/unreadConversations';
+import {
+  ComposerSuggestionItem,
+  applyAutocompleteSelection,
+  buildCommandSuggestions,
+  buildFileMentionSuggestions,
+  detectActiveAutocompleteToken,
+  findLeadingSlashCommand,
+  getFallbackCommandsForProvider,
+  getTriggersForProvider,
+  insertTriggerIntoPrompt,
+} from '../utils/composerAutocomplete';
 
 export type ChatSelection =
   | { source: 'managed'; id: string }
@@ -445,6 +462,19 @@ export function ChatPage({
   const initialLastSettings = lastChatSettingsRef.current;
 
   const [prompt, setPrompt] = useState('');
+  const [cursorPos, setCursorPos] = useState(0);
+  const [harnessCommands, setHarnessCommands] = useState<ProviderCommand[]>([]);
+  const [harnessTriggers, setHarnessTriggers] = useState<AutocompleteTrigger[]>(() =>
+    getTriggersForProvider(initialLastSettings?.provider || 'agy')
+  );
+  const [commandsLoading, setCommandsLoading] = useState(false);
+  const [commandsRefreshEpoch, setCommandsRefreshEpoch] = useState(0);
+  const [mentionFiles, setMentionFiles] = useState<FileEntry[]>([]);
+  const [mentionFilesLoading, setMentionFilesLoading] = useState(false);
+  const [autocompleteActiveIndex, setAutocompleteActiveIndex] = useState(0);
+  const [dismissedAutocompleteKey, setDismissedAutocompleteKey] = useState('');
+  const commandsCacheRef = useRef<Map<string, { commands: ProviderCommand[]; triggers: AutocompleteTrigger[] }>>(new Map());
+  const composerFormRef = useRef<HTMLFormElement | null>(null);
   const [attachments, setAttachments] = useState<DraftAttachment[]>([]);
   const [dragOver, setDragOver] = useState(false);
   const [selectedProjectId, setSelectedProjectId] = useState<string>(() => initialLastSettings?.projectId || '');
@@ -2486,13 +2516,6 @@ export function ChatPage({
     }
   };
 
-  const handleComposerKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-    if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
-      e.preventDefault();
-      handleSubmitMessage();
-    }
-  };
-
   const totalConversations = allUnifiedItems.length;
 
   const activeModelAgentId =
@@ -2501,6 +2524,238 @@ export function ChatPage({
       : selection?.source === 'local'
         ? selection.agentId
         : targetAgent?.id;
+
+  const activeComposerWorkDir =
+    selection?.source === 'managed'
+      ? activeWorkspace?.worktree_path || activeManagedSession?.work_dir || ''
+      : selection?.source === 'local'
+        ? localDetail?.cwd || ''
+        : workDir.trim() || targetAgent?.allowed_roots?.[0] || '';
+
+  const effectiveTriggers = useMemo<AutocompleteTrigger[]>(() => {
+    const defaults = getTriggersForProvider(activeProvider);
+    if (defaults.length === 0) return [];
+    const valid = harnessTriggers.filter((t): t is AutocompleteTrigger => t === '/' || t === '$' || t === '@');
+    return valid.length > 0 ? valid : defaults;
+  }, [activeProvider, harnessTriggers]);
+
+  // Fetch harness-specific slash commands, skills, and @agents when provider/agent/workDir changes
+  useEffect(() => {
+    const defaultTriggers = getTriggersForProvider(activeProvider);
+    const fallbackCmds = getFallbackCommandsForProvider(activeProvider);
+    setHarnessTriggers(defaultTriggers);
+    if (defaultTriggers.length === 0) {
+      setHarnessCommands([]);
+      setCommandsLoading(false);
+      return;
+    }
+
+    const cacheKey = `${activeModelAgentId || 'none'}::${activeProvider}::${activeComposerWorkDir}`;
+    const forceRefresh = commandsRefreshEpoch > 0;
+    const cached = !forceRefresh ? commandsCacheRef.current.get(cacheKey) : undefined;
+    if (cached) {
+      setHarnessCommands(cached.commands);
+      setHarnessTriggers(cached.triggers);
+      setCommandsLoading(false);
+      return;
+    }
+
+    setHarnessCommands(fallbackCmds);
+    if (!activeModelAgentId) {
+      setCommandsLoading(false);
+      return;
+    }
+
+    let cancelled = false;
+    setCommandsLoading(true);
+    const qs = new URLSearchParams({ provider: activeProvider });
+    if (activeComposerWorkDir) qs.set('work_dir', activeComposerWorkDir);
+    if (forceRefresh) qs.set('refresh', '1');
+
+    apiFetch<AgentCommandsResponse>(`/api/v1/agents/${activeModelAgentId}/commands?${qs.toString()}`)
+      .then((res) => {
+        if (cancelled) return;
+        const nextCmds = Array.isArray(res.commands) && res.commands.length > 0 ? res.commands : fallbackCmds;
+        const nextTrigs =
+          Array.isArray(res.triggers)
+            ? res.triggers.filter((t): t is AutocompleteTrigger => t === '/' || t === '$' || t === '@')
+            : defaultTriggers;
+        commandsCacheRef.current.set(cacheKey, { commands: nextCmds, triggers: nextTrigs });
+        setHarnessCommands(nextCmds);
+        setHarnessTriggers(nextTrigs);
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setHarnessCommands(fallbackCmds);
+          setHarnessTriggers(defaultTriggers);
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setCommandsLoading(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [activeModelAgentId, activeProvider, activeComposerWorkDir, commandsRefreshEpoch]);
+
+  const activeAutocompleteToken = useMemo(
+    () => detectActiveAutocompleteToken(prompt, cursorPos, effectiveTriggers),
+    [prompt, cursorPos, effectiveTriggers]
+  );
+
+  const autocompleteTokenKey = activeAutocompleteToken
+    ? `${activeAutocompleteToken.trigger}:${activeAutocompleteToken.start}:${activeAutocompleteToken.query}`
+    : '';
+
+  const autocompleteOpen =
+    Boolean(activeAutocompleteToken) && autocompleteTokenKey !== dismissedAutocompleteKey;
+
+  // Fetch workspace files when `@` mention autocomplete is open
+  useEffect(() => {
+    if (!autocompleteOpen || activeAutocompleteToken?.trigger !== '@') {
+      setMentionFilesLoading(false);
+      return;
+    }
+    if (!activeModelAgentId) {
+      setMentionFiles([]);
+      setMentionFilesLoading(false);
+      return;
+    }
+
+    let cancelled = false;
+    const query = activeAutocompleteToken.query;
+    setMentionFilesLoading(true);
+    const timer = window.setTimeout(() => {
+      const qs = new URLSearchParams({ limit: '40' });
+      if (activeComposerWorkDir) qs.set('work_dir', activeComposerWorkDir);
+      if (query) qs.set('q', query);
+      apiFetch<SearchFilesResponse>(`/api/v1/agents/${activeModelAgentId}/files?${qs.toString()}`)
+        .then((res) => {
+          if (!cancelled) {
+            setMentionFiles(Array.isArray(res.entries) ? res.entries : []);
+          }
+        })
+        .catch(() => {
+          if (!cancelled) setMentionFiles([]);
+        })
+        .finally(() => {
+          if (!cancelled) setMentionFilesLoading(false);
+        });
+    }, 90);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [autocompleteOpen, activeAutocompleteToken?.trigger, activeAutocompleteToken?.query, activeModelAgentId, activeComposerWorkDir]);
+
+  const autocompleteItems = useMemo<ComposerSuggestionItem[]>(() => {
+    if (!activeAutocompleteToken || !autocompleteOpen) return [];
+    const { trigger, query } = activeAutocompleteToken;
+    if (trigger === '@') {
+      const agentMentions = buildCommandSuggestions(harnessCommands, '@', query);
+      const fileMentions = buildFileMentionSuggestions(mentionFiles, query);
+      return [...agentMentions, ...fileMentions];
+    }
+    return buildCommandSuggestions(harnessCommands, trigger, query);
+  }, [activeAutocompleteToken, autocompleteOpen, harnessCommands, mentionFiles]);
+
+  // Reset highlighted index when query or trigger changes
+  useEffect(() => {
+    setAutocompleteActiveIndex(0);
+  }, [autocompleteTokenKey, autocompleteItems.length]);
+
+  // Dismiss autocomplete when clicking outside the composer form
+  useEffect(() => {
+    if (!autocompleteOpen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (composerFormRef.current && !composerFormRef.current.contains(e.target as Node)) {
+        setDismissedAutocompleteKey(autocompleteTokenKey);
+      }
+    };
+    document.addEventListener('mousedown', onPointerDown);
+    return () => document.removeEventListener('mousedown', onPointerDown);
+  }, [autocompleteOpen, autocompleteTokenKey]);
+
+  const handleSelectAutocomplete = useCallback(
+    (item: ComposerSuggestionItem) => {
+      if (!activeAutocompleteToken) return;
+      const { nextText, nextCursor } = applyAutocompleteSelection(prompt, activeAutocompleteToken, item);
+      setPrompt(nextText);
+      setCursorPos(nextCursor);
+      setDismissedAutocompleteKey('');
+      requestAnimationFrame(() => {
+        const el = textareaRef.current;
+        if (el) {
+          el.focus();
+          el.setSelectionRange(nextCursor, nextCursor);
+        }
+      });
+    },
+    [activeAutocompleteToken, prompt]
+  );
+
+  const handleInsertTriggerButton = useCallback(
+    (trigger: AutocompleteTrigger) => {
+      const currentCursor = textareaRef.current?.selectionStart ?? cursorPos;
+      const { nextText, nextCursor } = insertTriggerIntoPrompt(prompt, currentCursor, trigger);
+      setPrompt(nextText);
+      setCursorPos(nextCursor);
+      setDismissedAutocompleteKey('');
+      requestAnimationFrame(() => {
+        const el = textareaRef.current;
+        if (el) {
+          el.focus();
+          el.setSelectionRange(nextCursor, nextCursor);
+        }
+      });
+    },
+    [prompt, cursorPos]
+  );
+
+  const activeLeadingSlashCommand = useMemo(() => {
+    if (autocompleteOpen && activeAutocompleteToken?.trigger === '/') return null;
+    if (!effectiveTriggers.includes('/')) return null;
+    return findLeadingSlashCommand(prompt, harnessCommands);
+  }, [autocompleteOpen, activeAutocompleteToken?.trigger, effectiveTriggers, prompt, harnessCommands]);
+
+  const handleComposerKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+      e.preventDefault();
+      if (autocompleteTokenKey) setDismissedAutocompleteKey(autocompleteTokenKey);
+      handleSubmitMessage();
+      return;
+    }
+
+    if (autocompleteOpen && !e.nativeEvent.isComposing) {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setDismissedAutocompleteKey(autocompleteTokenKey);
+        return;
+      }
+      if (autocompleteItems.length > 0) {
+        if (e.key === 'ArrowDown') {
+          e.preventDefault();
+          setAutocompleteActiveIndex((idx) => (idx + 1) % autocompleteItems.length);
+          return;
+        }
+        if (e.key === 'ArrowUp') {
+          e.preventDefault();
+          setAutocompleteActiveIndex((idx) => (idx - 1 + autocompleteItems.length) % autocompleteItems.length);
+          return;
+        }
+        if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey)) {
+          e.preventDefault();
+          const chosen = autocompleteItems[autocompleteActiveIndex] || autocompleteItems[0];
+          if (chosen) {
+            handleSelectAutocomplete(chosen);
+          }
+          return;
+        }
+      }
+    }
+  };
 
   const composerPlaceholder = !selection
     ? composerQueueReason === 'agent_offline'
@@ -3478,6 +3733,14 @@ export function ChatPage({
               isRunning={isReviewSessionActive}
               eventsLoading={activeReviewEventsLoading}
               refreshSignal={reviewRefreshSignal}
+              sessionProvider={activeProvider}
+              contextHint={
+                selection?.source === 'managed'
+                  ? activeManagedSession?.title || activeManagedSession?.prompt || ''
+                  : selection?.source === 'local'
+                    ? localDetail?.title || ''
+                    : ''
+              }
               onOpenReviewSettings={onOpenReviewSettings}
             />
           )}
@@ -3599,6 +3862,7 @@ export function ChatPage({
               )}
 
               <form
+                ref={composerFormRef}
                 onSubmit={handleSubmitMessage}
                 onDragOver={(e) => {
                   e.preventDefault();
@@ -3612,6 +3876,29 @@ export function ChatPage({
                     : 'border-slate-800 focus-within:border-indigo-500/70'
                 }`}
               >
+                <ComposerAutocompletePopup
+                  open={autocompleteOpen}
+                  trigger={activeAutocompleteToken?.trigger || null}
+                  query={activeAutocompleteToken?.query || ''}
+                  provider={activeProvider}
+                  items={autocompleteItems}
+                  activeIndex={autocompleteActiveIndex}
+                  loading={
+                    activeAutocompleteToken?.trigger === '@'
+                      ? mentionFilesLoading || commandsLoading
+                      : commandsLoading
+                  }
+                  onActiveIndexChange={setAutocompleteActiveIndex}
+                  onSelect={handleSelectAutocomplete}
+                  onRefresh={
+                    activeAutocompleteToken?.trigger !== '@'
+                      ? () => setCommandsRefreshEpoch((n) => n + 1)
+                      : undefined
+                  }
+                />
+
+                <ComposerCommandHintBar command={activeLeadingSlashCommand} />
+
                 {/* Attachment Preview Strip */}
                 {attachments.length > 0 && (
                   <div className="flex flex-wrap gap-2 px-1 pt-0.5">
@@ -3652,7 +3939,20 @@ export function ChatPage({
                   ref={textareaRef}
                   rows={1}
                   value={prompt}
-                  onChange={(e) => setPrompt(e.target.value)}
+                  onChange={(e) => {
+                    setPrompt(e.target.value);
+                    setCursorPos(e.target.selectionStart ?? e.target.value.length);
+                    setDismissedAutocompleteKey('');
+                  }}
+                  onClick={(e) => {
+                    setCursorPos(e.currentTarget.selectionStart ?? prompt.length);
+                  }}
+                  onKeyUp={(e) => {
+                    setCursorPos(e.currentTarget.selectionStart ?? prompt.length);
+                  }}
+                  onSelect={(e) => {
+                    setCursorPos(e.currentTarget.selectionStart ?? prompt.length);
+                  }}
                   onPaste={handlePaste}
                   onKeyDown={handleComposerKeyDown}
                   placeholder={composerPlaceholder}
@@ -3680,6 +3980,46 @@ export function ChatPage({
                       <Paperclip className="w-3.5 h-3.5 text-slate-400" />
                       <ImageIcon className="w-3.5 h-3.5 text-slate-400 hidden sm:inline" />
                     </button>
+                    {effectiveTriggers.length > 0 && (
+                      <div className="inline-flex items-center gap-0.5 shrink-0">
+                        {effectiveTriggers.includes('/') && (
+                          <button
+                            type="button"
+                            onMouseDown={(e) => e.preventDefault()}
+                            onClick={() => handleInsertTriggerButton('/')}
+                            aria-label="スラッシュコマンドを挿入"
+                            title={`${providerDisplayName(activeProvider)} コマンド (/)`}
+                            className="inline-flex items-center justify-center w-6 h-6 sm:w-6.5 sm:h-6.5 rounded-lg bg-slate-950 hover:bg-slate-800 border border-slate-800 text-xs font-mono font-semibold text-indigo-300 hover:text-indigo-200 transition shrink-0"
+                          >
+                            /
+                          </button>
+                        )}
+                        {effectiveTriggers.includes('$') && (
+                          <button
+                            type="button"
+                            onMouseDown={(e) => e.preventDefault()}
+                            onClick={() => handleInsertTriggerButton('$')}
+                            aria-label="スキル ($) を挿入"
+                            title={`${providerDisplayName(activeProvider)} スキル ($)`}
+                            className="inline-flex items-center justify-center w-6 h-6 sm:w-6.5 sm:h-6.5 rounded-lg bg-slate-950 hover:bg-slate-800 border border-slate-800 text-xs font-mono font-semibold text-emerald-300 hover:text-emerald-200 transition shrink-0"
+                          >
+                            $
+                          </button>
+                        )}
+                        {effectiveTriggers.includes('@') && (
+                          <button
+                            type="button"
+                            onMouseDown={(e) => e.preventDefault()}
+                            onClick={() => handleInsertTriggerButton('@')}
+                            aria-label="ファイル・メンション (@) を挿入"
+                            title="ファイル・メンション (@)"
+                            className="inline-flex items-center justify-center w-6 h-6 sm:w-6.5 sm:h-6.5 rounded-lg bg-slate-950 hover:bg-slate-800 border border-slate-800 text-xs font-mono font-semibold text-sky-300 hover:text-sky-200 transition shrink-0"
+                          >
+                            @
+                          </button>
+                        )}
+                      </div>
+                    )}
                     <ModelSelect
                       className="min-w-0 [&>div:first-child]:min-w-0"
                       provider={activeProvider}
