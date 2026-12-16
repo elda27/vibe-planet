@@ -12,7 +12,7 @@ import (
 
 // Build-time metadata injected via -ldflags.
 var (
-	Version   = "0.1.23"
+	Version   = "0.1.24"
 	Commit    = ""
 	BuildTime = ""
 )
