@@ -199,12 +199,16 @@ export function CodeDiffModal({
   const [activePath, setActivePath] = useState<string>(initialPath || files[0]?.path || '');
 
   useEffect(() => {
-    if (initialPath && files.some((f) => f.path === initialPath)) {
+    if (initialPath) {
       setActivePath(initialPath);
-    } else if (!files.some((f) => f.path === activePath)) {
+    }
+  }, [initialPath]);
+
+  useEffect(() => {
+    if (!files.some((f) => f.path === activePath)) {
       setActivePath(files[0]?.path || '');
     }
-  }, [files, initialPath, activePath]);
+  }, [files, activePath]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
