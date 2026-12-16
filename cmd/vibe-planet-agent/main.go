@@ -68,6 +68,9 @@ func main() {
 			os.Exit(1)
 		}
 
+	case "service":
+		runServiceCommand(ctx, os.Args[2:])
+
 	case "renew":
 		fs := flag.NewFlagSet("renew", flag.ExitOnError)
 		stateDir := fs.String("state-dir", agent.DefaultStateDir(), "Directory containing enrolled agent credentials")
@@ -134,10 +137,107 @@ func usage() {
 Usage:
   vibe-planet-agent enroll --server <url> --token <vpe_...> [--name <name>] [--roots /dir1,/dir2]
   vibe-planet-agent run [--state-dir <dir>]
+  vibe-planet-agent service <install|uninstall|start|stop|restart|status> [--state-dir <dir>] [--roots /dir1,/dir2] [--name <service-name>]
   vibe-planet-agent renew [--state-dir <dir>]
   vibe-planet-agent update [--state-dir <dir>] [--force]
   vibe-planet-agent status [--state-dir <dir>]
   vibe-planet-agent version`)
+}
+
+func runServiceCommand(ctx context.Context, args []string) {
+	if len(args) < 1 {
+		fmt.Fprintln(os.Stderr, "Usage: vibe-planet-agent service <install|uninstall|start|stop|restart|status> [flags]")
+		os.Exit(1)
+	}
+	sub := args[0]
+	mgr := agent.DefaultServiceManager()
+
+	switch sub {
+	case "install":
+		fs := flag.NewFlagSet("service install", flag.ExitOnError)
+		stateDir := fs.String("state-dir", agent.DefaultStateDir(), "Directory containing enrolled agent credentials")
+		roots := fs.String("roots", os.Getenv("VP_ALLOWED_ROOTS"), "Extra comma-separated allowed root directories")
+		svcName := fs.String("name", "", "Custom OS service unit/label name (optional)")
+		_ = fs.Parse(args[1:])
+
+		res, err := mgr.Install(ctx, agent.ServiceOptions{
+			Name:         *svcName,
+			StateDir:     *stateDir,
+			AllowedRoots: splitCSV(*roots),
+		})
+		if err != nil {
+			slog.Error("service install failed", "err", err)
+			os.Exit(1)
+		}
+		fmt.Printf("Daemon service installed and started!\n  Manager:      %s\n  Service Name: %s\n  Service File: %s\n  Binary Path:  %s\n  State Dir:    %s\n",
+			res.Manager, res.ServiceName, res.ServicePath, res.ExecPath, res.StateDir)
+		if res.Manager == "systemd" {
+			fmt.Printf("  Logs:         journalctl --user -u %s -f\n", res.ServiceName)
+		} else if res.Manager == "launchd" {
+			fmt.Printf("  Logs:         tail -f %s/agent.log\n", res.StateDir)
+		}
+
+	case "uninstall":
+		fs := flag.NewFlagSet("service uninstall", flag.ExitOnError)
+		svcName := fs.String("name", "", "Custom OS service unit/label name (optional)")
+		_ = fs.Parse(args[1:])
+
+		if err := mgr.Uninstall(ctx, *svcName); err != nil {
+			slog.Error("service uninstall failed", "err", err)
+			os.Exit(1)
+		}
+		fmt.Println("Daemon service stopped and uninstalled.")
+
+	case "start":
+		fs := flag.NewFlagSet("service start", flag.ExitOnError)
+		svcName := fs.String("name", "", "Custom OS service unit/label name (optional)")
+		_ = fs.Parse(args[1:])
+
+		if err := mgr.Start(ctx, *svcName); err != nil {
+			slog.Error("service start failed", "err", err)
+			os.Exit(1)
+		}
+		fmt.Println("Daemon service started.")
+
+	case "stop":
+		fs := flag.NewFlagSet("service stop", flag.ExitOnError)
+		svcName := fs.String("name", "", "Custom OS service unit/label name (optional)")
+		_ = fs.Parse(args[1:])
+
+		if err := mgr.Stop(ctx, *svcName); err != nil {
+			slog.Error("service stop failed", "err", err)
+			os.Exit(1)
+		}
+		fmt.Println("Daemon service stopped.")
+
+	case "restart":
+		fs := flag.NewFlagSet("service restart", flag.ExitOnError)
+		svcName := fs.String("name", "", "Custom OS service unit/label name (optional)")
+		_ = fs.Parse(args[1:])
+
+		if err := mgr.Restart(ctx, *svcName); err != nil {
+			slog.Error("service restart failed", "err", err)
+			os.Exit(1)
+		}
+		fmt.Println("Daemon service restarted.")
+
+	case "status":
+		fs := flag.NewFlagSet("service status", flag.ExitOnError)
+		svcName := fs.String("name", "", "Custom OS service unit/label name (optional)")
+		_ = fs.Parse(args[1:])
+
+		st, err := mgr.Status(ctx, *svcName)
+		if err != nil {
+			slog.Error("service status failed", "err", err)
+			os.Exit(1)
+		}
+		fmt.Printf("Manager:      %s\nService Name: %s\nService File: %s\nInstalled:    %v\nRunning:      %v\nState:        %s\n",
+			st.Manager, st.ServiceName, st.ServicePath, st.Installed, st.Running, st.State)
+
+	default:
+		fmt.Fprintf(os.Stderr, "Unknown service subcommand %q\nUsage: vibe-planet-agent service <install|uninstall|start|stop|restart|status> [flags]\n", sub)
+		os.Exit(1)
+	}
 }
 
 func splitCSV(v string) []string {

@@ -91,7 +91,13 @@ vibe-planet-agent enroll \
   --name my-devbox \
   --token vpe_...
 
+# フォアグラウンド実行（非デーモン）
 vibe-planet-agent run
+
+# OS サービスとして常駐化（Linux: systemd --user / macOS: launchd）
+vibe-planet-agent service install
+# 状態確認・停止・アンインストール:
+# vibe-planet-agent service status | restart | stop | uninstall
 ```
 
 ### エージェントのワンクリック更新 (サーバー配信 & 耐量子署名検証)
