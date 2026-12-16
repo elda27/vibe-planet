@@ -61,9 +61,13 @@ cleanup() {
 }
 trap cleanup EXIT
 
+APP_VERSION="${IMAGE_TAG}"
+if [[ "$APP_VERSION" == v[0-9]* ]]; then
+  APP_VERSION="${APP_VERSION#v}"
+fi
 GIT_COMMIT="$(git -C "$ROOT_DIR" rev-parse --short HEAD 2>/dev/null || true)"
 BUILD_TIME="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-LDFLAGS="-s -w -X github.com/elda27/vibe-planet/internal/version.Version=${IMAGE_TAG} -X github.com/elda27/vibe-planet/internal/version.Commit=${GIT_COMMIT} -X github.com/elda27/vibe-planet/internal/version.BuildTime=${BUILD_TIME}"
+LDFLAGS="-s -w -X github.com/elda27/vibe-planet/internal/version.Version=${APP_VERSION} -X github.com/elda27/vibe-planet/internal/version.Commit=${GIT_COMMIT} -X github.com/elda27/vibe-planet/internal/version.BuildTime=${BUILD_TIME}"
 
 mkdir -p "$BUILD_CTX/agent-binaries"
 (cd "$ROOT_DIR" && \

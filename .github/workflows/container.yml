@@ -36,6 +36,9 @@ jobs:
         id: build_meta
         run: |
           VERSION="${GITHUB_REF_NAME}"
+          if [[ "${VERSION}" == v[0-9]* ]]; then
+            VERSION="${VERSION#v}"
+          fi
           COMMIT="$(git rev-parse --short HEAD)"
           BUILD_TIME="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           {

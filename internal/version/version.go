@@ -26,6 +26,9 @@ var (
 // DisplayVersion returns a human-readable version string (including short commit when set).
 func DisplayVersion() string {
 	v := strings.TrimSpace(Version)
+	if len(v) >= 2 && (v[0] == 'v' || v[0] == 'V') && v[1] >= '0' && v[1] <= '9' {
+		v = v[1:]
+	}
 	if v == "" {
 		v = "dev"
 	}
