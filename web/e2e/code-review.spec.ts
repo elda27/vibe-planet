@@ -703,7 +703,7 @@ test.describe('Chat code review (Apply / Revert / Highlighted Diff) & User Revie
 
     // User prompt and processing indicator are visible
     await expect(page.getByText('agentlessモードを実装した場合の懸念とかってありますか？')).toBeVisible();
-    await expect(page.getByText(/応答を処理中/)).toBeVisible();
+    await expect(page.getByText(/が処理中/)).toBeVisible();
 
     // Review panel must stay hidden while running with zero writes in this conversation
     await expect(page.getByTestId('chat-review-panel')).toBeHidden();

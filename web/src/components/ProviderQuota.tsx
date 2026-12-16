@@ -224,19 +224,22 @@ function QuotaBucketRow({ bucket, compact = false }: { bucket: QuotaBucket; comp
   );
 }
 
-interface ProviderQuotaBadgeProps {
-  provider?: string;
-  agentId?: string;
-  model?: string;
-  className?: string;
+export interface ProviderQuotaState {
+  normProvider: string;
+  supported: boolean;
+  quota: AgentQuotaResponse | null;
+  loading: boolean;
+  error: string;
+  primaryGroup: QuotaGroup | undefined;
+  minRemaining: number;
+  loadQuota: (refresh?: boolean) => Promise<void>;
 }
 
-export function ProviderQuotaBadge({
-  provider,
-  agentId,
-  model,
-  className = '',
-}: ProviderQuotaBadgeProps) {
+export function useProviderQuota(
+  provider?: string,
+  agentId?: string,
+  model?: string
+): ProviderQuotaState {
   const normProvider = normalizeQuotaProvider(provider);
   const supported = supportsQuotaProvider(normProvider);
   const [quota, setQuota] = useState<AgentQuotaResponse | null>(() => {
@@ -246,8 +249,6 @@ export function ProviderQuotaBadge({
   });
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
-  const [open, setOpen] = useState(false);
-  const containerRef = useRef<HTMLDivElement | null>(null);
 
   const loadQuota = useCallback(
     async (refresh = false) => {
@@ -274,7 +275,6 @@ export function ProviderQuotaBadge({
   );
 
   useEffect(() => {
-    setOpen(false);
     if (!agentId || !supported) {
       setQuota(null);
       setError('');
@@ -291,6 +291,150 @@ export function ProviderQuotaBadge({
     setQuota(null);
     loadQuota(false);
   }, [agentId, normProvider, supported, loadQuota]);
+
+  const primaryGroup = useMemo(
+    () => (quota?.available ? pickPrimaryGroup(quota.groups, normProvider, model) : undefined),
+    [quota, normProvider, model]
+  );
+
+  const minRemaining =
+    primaryGroup && primaryGroup.buckets.length > 0
+      ? Math.min(...primaryGroup.buckets.map((b) => roundPct(b.remaining_percent)))
+      : 100;
+
+  return {
+    normProvider,
+    supported,
+    quota,
+    loading,
+    error,
+    primaryGroup,
+    minRemaining,
+    loadQuota,
+  };
+}
+
+export function ProviderQuotaDetails({ state }: { state: ProviderQuotaState }) {
+  const { normProvider, quota, loading, error, primaryGroup, loadQuota } = state;
+
+  return (
+    <div className="space-y-3 text-left">
+      <div className="flex items-center justify-between gap-2 border-b border-slate-800 pb-2">
+        <div className="min-w-0">
+          <div className="flex items-center gap-1.5">
+            <Gauge className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
+            <span className="text-xs font-semibold text-white truncate">
+              {providerDisplayName(normProvider)} Quota
+            </span>
+            {quota?.plan && (
+              <span className="text-[10px] px-1.5 py-0.5 rounded bg-indigo-500/15 border border-indigo-500/30 text-indigo-200 font-mono uppercase">
+                {quota.plan}
+              </span>
+            )}
+          </div>
+          {quota?.fetched_at && (
+            <div className="text-[10px] text-slate-500 mt-0.5">
+              更新: {formatUpdatedAt(quota.fetched_at)}
+              {quota.source === 'cache' ? ' (キャッシュ)' : ''}
+            </div>
+          )}
+        </div>
+        <button
+          type="button"
+          onClick={() => loadQuota(true)}
+          disabled={loading}
+          className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 disabled:opacity-50 border border-slate-700 text-[11px] text-slate-200 shrink-0"
+          title="最新の残Quotaを再取得"
+        >
+          <RefreshCw className={`w-3 h-3 ${loading ? 'animate-spin' : ''}`} />
+          更新
+        </button>
+      </div>
+
+      {quota?.available && quota.groups.length > 0 ? (
+        <div className="space-y-3 max-h-60 overflow-y-auto pr-0.5">
+          {quota.groups.map((grp) => {
+            const isSelectedGroup = primaryGroup?.id === grp.id && quota.groups.length > 1;
+            return (
+              <div
+                key={grp.id}
+                className={`p-2 rounded-lg border space-y-2 ${
+                  isSelectedGroup
+                    ? 'bg-indigo-500/5 border-indigo-500/30'
+                    : 'bg-slate-900/60 border-slate-800/80'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-semibold text-slate-200 truncate">{grp.name}</span>
+                  {isSelectedGroup && (
+                    <span className="text-[9px] px-1.5 py-0.5 rounded bg-indigo-500/20 text-indigo-200 shrink-0">
+                      現在のモデル
+                    </span>
+                  )}
+                </div>
+                <div className="space-y-2">
+                  {grp.buckets.map((bucket) => (
+                    <QuotaBucketRow key={bucket.id} bucket={bucket} compact />
+                  ))}
+                </div>
+              </div>
+            );
+          })}
+
+          {quota.credits && (quota.credits.unlimited || quota.credits.has_credits) && (
+            <div className="flex items-center justify-between text-[11px] px-2 py-1.5 rounded-lg bg-slate-900/70 border border-slate-800">
+              <span className="text-slate-400">Credits</span>
+              <span className="font-mono text-slate-200">
+                {quota.credits.unlimited ? 'Unlimited' : quota.credits.balance || 'Available'}
+              </span>
+            </div>
+          )}
+        </div>
+      ) : loading ? (
+        <div className="flex items-center gap-2 py-3 text-xs text-slate-400">
+          <Loader2 className="w-3.5 h-3.5 animate-spin text-indigo-400" />
+          <span>{providerDisplayName(normProvider)} の残Quotaを取得中...</span>
+        </div>
+      ) : (
+        <div className="flex items-start gap-2 py-2 text-xs text-slate-400">
+          <AlertCircle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+          <div className="space-y-1 min-w-0">
+            <div className="text-slate-200">
+              {quota?.source === 'offline'
+                ? 'エージェントがオフラインのため取得できません'
+                : '残Quotaを取得できませんでした'}
+            </div>
+            {(error || quota?.warning) && (
+              <div className="text-[11px] text-slate-400 break-words">{error || quota?.warning}</div>
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+interface ProviderQuotaBadgeProps {
+  provider?: string;
+  agentId?: string;
+  model?: string;
+  className?: string;
+}
+
+export function ProviderQuotaBadge({
+  provider,
+  agentId,
+  model,
+  className = '',
+}: ProviderQuotaBadgeProps) {
+  const quotaState = useProviderQuota(provider, agentId, model);
+  const { normProvider, supported, quota, loading, primaryGroup, minRemaining } = quotaState;
+  const [open, setOpen] = useState(false);
+  const containerRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    setOpen(false);
+  }, [agentId, normProvider]);
 
   useEffect(() => {
     if (!open) return;
@@ -310,17 +454,8 @@ export function ProviderQuotaBadge({
     };
   }, [open]);
 
-  const primaryGroup = useMemo(
-    () => (quota?.available ? pickPrimaryGroup(quota.groups, normProvider, model) : undefined),
-    [quota, normProvider, model]
-  );
-
   if (!supported || !agentId) return null;
 
-  const minRemaining =
-    primaryGroup && primaryGroup.buckets.length > 0
-      ? Math.min(...primaryGroup.buckets.map((b) => roundPct(b.remaining_percent)))
-      : 100;
   const tone = quota?.available
     ? toneForRemaining(minRemaining)
     : {
@@ -361,98 +496,8 @@ export function ProviderQuotaBadge({
       </button>
 
       {open && (
-        <div className="absolute bottom-full left-0 mb-2 z-50 w-80 max-w-[calc(100vw-2rem)] rounded-xl bg-slate-950 border border-slate-700 shadow-2xl p-3 space-y-3 text-left">
-          <div className="flex items-center justify-between gap-2 border-b border-slate-800 pb-2">
-            <div className="min-w-0">
-              <div className="flex items-center gap-1.5">
-                <Gauge className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
-                <span className="text-xs font-semibold text-white truncate">
-                  {providerDisplayName(normProvider)} Quota
-                </span>
-                {quota?.plan && (
-                  <span className="text-[10px] px-1.5 py-0.5 rounded bg-indigo-500/15 border border-indigo-500/30 text-indigo-200 font-mono uppercase">
-                    {quota.plan}
-                  </span>
-                )}
-              </div>
-              {quota?.fetched_at && (
-                <div className="text-[10px] text-slate-500 mt-0.5">
-                  更新: {formatUpdatedAt(quota.fetched_at)}
-                  {quota.source === 'cache' ? ' (キャッシュ)' : ''}
-                </div>
-              )}
-            </div>
-            <button
-              type="button"
-              onClick={() => loadQuota(true)}
-              disabled={loading}
-              className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 disabled:opacity-50 border border-slate-700 text-[11px] text-slate-200 shrink-0"
-              title="最新の残Quotaを再取得"
-            >
-              <RefreshCw className={`w-3 h-3 ${loading ? 'animate-spin' : ''}`} />
-              更新
-            </button>
-          </div>
-
-          {quota?.available && quota.groups.length > 0 ? (
-            <div className="space-y-3 max-h-72 overflow-y-auto pr-0.5">
-              {quota.groups.map((grp) => {
-                const isSelectedGroup = primaryGroup?.id === grp.id && quota.groups.length > 1;
-                return (
-                  <div
-                    key={grp.id}
-                    className={`p-2 rounded-lg border space-y-2 ${
-                      isSelectedGroup
-                        ? 'bg-indigo-500/5 border-indigo-500/30'
-                        : 'bg-slate-900/60 border-slate-800/80'
-                    }`}
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-[11px] font-semibold text-slate-200 truncate">{grp.name}</span>
-                      {isSelectedGroup && (
-                        <span className="text-[9px] px-1.5 py-0.5 rounded bg-indigo-500/20 text-indigo-200 shrink-0">
-                          現在のモデル
-                        </span>
-                      )}
-                    </div>
-                    <div className="space-y-2">
-                      {grp.buckets.map((bucket) => (
-                        <QuotaBucketRow key={bucket.id} bucket={bucket} compact />
-                      ))}
-                    </div>
-                  </div>
-                );
-              })}
-
-              {quota.credits && (quota.credits.unlimited || quota.credits.has_credits) && (
-                <div className="flex items-center justify-between text-[11px] px-2 py-1.5 rounded-lg bg-slate-900/70 border border-slate-800">
-                  <span className="text-slate-400">Credits</span>
-                  <span className="font-mono text-slate-200">
-                    {quota.credits.unlimited ? 'Unlimited' : quota.credits.balance || 'Available'}
-                  </span>
-                </div>
-              )}
-            </div>
-          ) : loading ? (
-            <div className="flex items-center gap-2 py-3 text-xs text-slate-400">
-              <Loader2 className="w-3.5 h-3.5 animate-spin text-indigo-400" />
-              <span>{providerDisplayName(normProvider)} の残Quotaを取得中...</span>
-            </div>
-          ) : (
-            <div className="flex items-start gap-2 py-2 text-xs text-slate-400">
-              <AlertCircle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
-              <div className="space-y-1 min-w-0">
-                <div className="text-slate-200">
-                  {quota?.source === 'offline'
-                    ? 'エージェントがオフラインのため取得できません'
-                    : '残Quotaを取得できませんでした'}
-                </div>
-                {(error || quota?.warning) && (
-                  <div className="text-[11px] text-slate-400 break-words">{error || quota?.warning}</div>
-                )}
-              </div>
-            </div>
-          )}
+        <div className="absolute bottom-full left-0 mb-2 z-50 w-80 max-w-[calc(100vw-2rem)] rounded-xl bg-slate-950 border border-slate-700 shadow-2xl p-3">
+          <ProviderQuotaDetails state={quotaState} />
         </div>
       )}
     </div>

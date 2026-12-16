@@ -11,12 +11,10 @@ import {
   KeyRound,
   Layers,
   ListPlus,
-  Loader2,
   LogIn,
   Paperclip,
   Send,
   ShieldAlert,
-  Square,
   Terminal,
   User as UserIcon,
   Wrench,
@@ -446,28 +444,10 @@ function ElicitationQuestionCard({
   );
 }
 
-function TurnElapsedTime({ startedAt }: { startedAt?: string }) {
-  const [openedAt] = useState(Date.now);
-  const [now, setNow] = useState(openedAt);
-  useEffect(() => {
-    const timer = window.setInterval(() => setNow(Date.now()), 1000);
-    return () => window.clearInterval(timer);
-  }, []);
-
-  const start = Date.parse(startedAt || '');
-  const seconds = Math.max(0, Math.floor((now - (start > 0 ? start : openedAt)) / 1000));
-  return (
-    <div className="text-[10px] text-indigo-300/70 font-mono">
-      経過時間 {Math.floor(seconds / 60)}:{String(seconds % 60).padStart(2, '0')}
-    </div>
-  );
-}
-
 export function ChatTimeline({
   events,
   provider,
   isRunning,
-  onStop,
   onRespondPermission,
   onRequestLogin,
   onQueueFailedPrompt,
@@ -496,11 +476,9 @@ export function ChatTimeline({
 
   // Step 1: Merge consecutive stdout/stderr lines
   // Step 2: Collapse consecutive tool/thinking/system activity entries into a single ActivityGroup
-  const { blocks, turnStartedAt } = useMemo(() => {
-    let turnStartedAt: string | undefined;
+  const blocks = useMemo(() => {
     const entries: SingleEntry[] = [];
     for (const ev of events) {
-      if (ev.kind === 'user_prompt') turnStartedAt = ev.created_at;
       if (ev.kind === 'permission_response') continue;
       if (
         ev.kind === 'permission_request' &&
@@ -552,7 +530,7 @@ export function ChatTimeline({
         out.push({ type: 'message', entry });
       }
     }
-    return { blocks: out, turnStartedAt };
+    return out;
   }, [events, answeredPermIds]);
 
   useLayoutEffect(() => {
@@ -942,37 +920,6 @@ export function ChatTimeline({
 
           return null;
         })}
-
-        {/* Prominent bottom live processing indicator */}
-        {isRunning && (
-          <div className="pl-0 sm:pl-9">
-            <div className="rounded-xl bg-indigo-500/10 border border-indigo-500/35 px-3.5 py-2.5 flex items-center justify-between gap-3">
-              <div className="flex items-center gap-2.5 min-w-0">
-                <Loader2 className="w-4 h-4 text-indigo-400 animate-spin shrink-0" />
-                <div className="min-w-0">
-                  <div className="text-xs font-medium text-indigo-200 flex items-center gap-1.5">
-                    <span>{provider ? `${provider} が処理中` : 'エージェントが処理中'}</span>
-                    <span className="inline-flex gap-0.5">
-                      <span className="w-1 h-1 rounded-full bg-indigo-300 animate-bounce [animation-delay:-0.3s]" />
-                      <span className="w-1 h-1 rounded-full bg-indigo-300 animate-bounce [animation-delay:-0.15s]" />
-                      <span className="w-1 h-1 rounded-full bg-indigo-300 animate-bounce" />
-                    </span>
-                  </div>
-                  <TurnElapsedTime startedAt={turnStartedAt} />
-                </div>
-              </div>
-              {onStop && (
-                <button
-                  type="button"
-                  onClick={onStop}
-                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-rose-600/25 border border-rose-500/40 text-rose-200 hover:bg-rose-600/35 text-xs font-medium shrink-0"
-                >
-                  <Square className="w-3 h-3" /> 停止
-                </button>
-              )}
-            </div>
-          </div>
-        )}
       </div>
     </div>
   );

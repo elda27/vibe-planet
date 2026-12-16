@@ -29,6 +29,7 @@ import {
   Send,
   Shield,
   ShieldAlert,
+  SlidersHorizontal,
   Sparkles,
   Square,
   Terminal as TerminalIcon,
@@ -53,7 +54,7 @@ import { ChatTimeline, TimelineItem } from '../components/ChatTimeline';
 import { ImportProjectsModal } from '../components/ImportProjectsModal';
 import { LocalPathPicker } from '../components/LocalPathPicker';
 import { ModelSelect, formatEffortLabel } from '../components/ModelSelect';
-import { ProviderQuotaBadge } from '../components/ProviderQuota';
+import { ProviderQuotaBadge, ProviderQuotaDetails, useProviderQuota } from '../components/ProviderQuota';
 import { PromptQueuePanel } from '../components/PromptQueuePanel';
 import { ProviderLoginModal } from '../components/ProviderLoginModal';
 import { WorkDirAutocomplete, WorkDirSuggestion } from '../components/WorkDirAutocomplete';
@@ -186,10 +187,12 @@ function PermissionModeSelect({
   provider,
   value,
   onChange,
+  fullWidth = false,
 }: {
   provider?: string;
   value: string;
   onChange: (v: string) => void;
+  fullWidth?: boolean;
 }) {
   const options = getPermissionModes(provider);
   const current = options.find((o) => o.id === value) || options[0];
@@ -197,7 +200,9 @@ function PermissionModeSelect({
 
   return (
     <div
-      className={`col-span-2 justify-self-start inline-flex items-center gap-1 px-2 py-1 rounded-lg border text-xs transition min-w-0 max-w-[180px] ${
+      className={`inline-flex items-center gap-1.5 px-2 py-1 rounded-lg border text-xs transition min-w-0 ${
+        fullWidth ? 'w-full py-1.5' : 'max-w-[180px]'
+      } ${
         elevated
           ? 'bg-amber-500/10 border-amber-500/40 text-amber-200'
           : 'bg-slate-950 border-slate-800 text-slate-300'
@@ -219,6 +224,42 @@ function PermissionModeSelect({
       </select>
     </div>
   );
+}
+
+function ActiveTurnElapsed({ startedAt }: { startedAt?: string }) {
+  const [openedAt] = useState(Date.now);
+  const [now, setNow] = useState(openedAt);
+  useEffect(() => {
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  const start = Date.parse(startedAt || '');
+  const seconds = Math.max(0, Math.floor((now - (start > 0 ? start : openedAt)) / 1000));
+  return (
+    <span className="text-[11px] font-mono text-indigo-300/75 shrink-0 tabular-nums">
+      {Math.floor(seconds / 60)}:{String(seconds % 60).padStart(2, '0')}
+    </span>
+  );
+}
+
+function useIsMobileViewport(): boolean {
+  const [isMobile, setIsMobile] = useState(() =>
+    typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      ? window.matchMedia('(max-width: 639px)').matches
+      : false
+  );
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+    const mq = window.matchMedia('(max-width: 639px)');
+    const onChange = (e: MediaQueryListEvent) => setIsMobile(e.matches);
+    setIsMobile(mq.matches);
+    mq.addEventListener('change', onChange);
+    return () => mq.removeEventListener('change', onChange);
+  }, []);
+
+  return isMobile;
 }
 
 function relativeTime(iso?: string): string {
@@ -442,6 +483,10 @@ export function ChatPage({
   const clearedAuthSigsRef = useRef<Set<string>>(new Set());
   const prevOnlineAgentIdsRef = useRef<Set<string>>(new Set());
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const mobileSettingsRef = useRef<HTMLDivElement | null>(null);
+  const isMobileViewport = useIsMobileViewport();
+  const [mobileSettingsOpen, setMobileSettingsOpen] = useState(false);
   const newChatScrollRef = useRef<HTMLDivElement | null>(null);
   const newChatScrollTrackerRef = useRef<ScrollDirectionTracker>(new ScrollDirectionTracker());
   const lastEventSeqRef = useRef<number>(0);
@@ -2469,17 +2514,66 @@ export function ChatPage({
 
   const composerPlaceholder = !selection
     ? composerQueueReason === 'agent_offline'
-      ? `${activeProvider} への指示を入力...（オフラインのためキューに保存されます）`
-      : `${activeProvider} への指示を入力...（画像・ファイルのコピペ添付可）`
+      ? `${activeProvider} への指示をキューに追加...`
+      : `${activeProvider} への指示を入力...`
     : composerQueueReason === 'auth_required'
-      ? `${activeProvider} のログイン完了後に実行する指示をキューに追加...`
+      ? `ログイン後に実行する指示をキューに追加...`
       : composerQueueReason === 'agent_offline'
-        ? `${activeProvider} への指示をキューに追加...（オンライン復帰時に送信）`
+        ? `復帰後に送信する指示をキューに追加...`
         : composerQueueReason === 'busy'
-          ? `次の指示をキューに追加...（処理完了後に自動送信）`
-          : selection.source === 'local'
-            ? `${activeProvider} のこの会話をそのまま続ける...（画像コピペ可）`
-            : `${activeProvider} に続けて指示を送る...（画像コピペ可）`;
+          ? `次の指示をキューに追加...`
+          : `${activeProvider} に続けて指示...`;
+
+  // Auto-grow composer textarea from 1 line up to ~6 lines
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    el.style.height = `${Math.min(el.scrollHeight, 144)}px`;
+  }, [prompt, selectionKey]);
+
+  // Close mobile settings popover on viewport change, conversation switch, outside click, or Escape
+  useEffect(() => {
+    setMobileSettingsOpen(false);
+  }, [isMobileViewport, selectionKey]);
+
+  useEffect(() => {
+    if (!mobileSettingsOpen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (mobileSettingsRef.current && !mobileSettingsRef.current.contains(e.target as Node)) {
+        setMobileSettingsOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setMobileSettingsOpen(false);
+    };
+    document.addEventListener('mousedown', onPointerDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [mobileSettingsOpen]);
+
+  const mobileQuotaState = useProviderQuota(
+    activeProvider,
+    isMobileViewport ? activeModelAgentId : undefined,
+    model
+  );
+
+  const isElevatedPermission = useMemo(() => {
+    const opts = getPermissionModes(activeProvider);
+    const cur = opts.find((o) => o.id === permissionMode) || opts[0];
+    return Boolean(cur?.elevated);
+  }, [activeProvider, permissionMode]);
+
+  const mobileSettingsAlertTone: 'rose' | 'amber' | null =
+    mobileQuotaState.supported && mobileQuotaState.quota?.available && mobileQuotaState.minRemaining < 20
+      ? 'rose'
+      : (mobileQuotaState.supported && mobileQuotaState.quota?.available && mobileQuotaState.minRemaining < 50) ||
+          isElevatedPermission
+        ? 'amber'
+        : null;
 
   const showAlwaysComposer = !(selection?.source === 'managed' && managedSubView !== 'chat');
 
@@ -2503,6 +2597,16 @@ export function ChatPage({
       : selection?.source === 'local'
         ? localCombinedEvents
         : [];
+
+  const activeTurnStartedAt = useMemo(() => {
+    let ts: string | undefined;
+    for (const ev of activeReviewEvents) {
+      if (ev.kind === 'user_prompt' && ev.created_at) {
+        ts = ev.created_at;
+      }
+    }
+    return ts;
+  }, [activeReviewEvents]);
 
   const activeReviewSessionKey =
     selection?.source === 'managed'
@@ -3145,47 +3249,49 @@ export function ChatPage({
                 {activeWorkspace ? (
                   <span
                     data-testid="conversation-workdir"
-                    className="inline-flex items-center gap-1 px-1.5 py-0.2 rounded bg-slate-900 border border-slate-800 font-mono text-indigo-300 text-[10px] truncate max-w-[160px] sm:max-w-[260px]"
+                    className="inline-flex items-center gap-1 font-mono text-indigo-300/90 text-[11px] truncate max-w-[160px] sm:max-w-[260px]"
                     title={activeWorkspace.worktree_path || activeWorkspace.branch}
                   >
-                    <GitBranch className="w-2.5 h-2.5 shrink-0" />
+                    <GitBranch className="w-3 h-3 shrink-0" />
                     <span className="truncate">{activeWorkspace.branch}</span>
                   </span>
                 ) : (
                   activeManagedSession?.work_dir && (
                     <span
                       data-testid="conversation-workdir"
-                      className="inline-flex items-center gap-1 px-1.5 py-0.2 rounded bg-slate-900 border border-slate-800 font-mono text-slate-200 text-[10px] truncate max-w-[160px] sm:max-w-[260px]"
+                      className="inline-flex items-center gap-1 font-mono text-slate-400 text-[11px] truncate max-w-[160px] sm:max-w-[260px]"
                       title={activeManagedSession.work_dir}
                     >
-                      <FolderGit2 className="w-2.5 h-2.5 text-indigo-400 shrink-0" />
+                      <FolderGit2 className="w-3 h-3 text-indigo-400/80 shrink-0" />
                       <span className="truncate">{shortPath(activeManagedSession.work_dir)}</span>
                     </span>
                   )
                 )}
                 {activeManagedAgent && (
-                  <span className="inline-flex items-center gap-1 px-1.5 py-0.2 rounded bg-slate-900 border border-slate-800 text-slate-300 text-[10px]">
-                    <Cpu className="w-2.5 h-2.5 text-emerald-400" /> {activeManagedAgent.name}
-                  </span>
+                  <>
+                    <span className="text-slate-700">·</span>
+                    <span className="inline-flex items-center gap-1 text-slate-400 text-[11px]">
+                      <Cpu className="w-3 h-3 text-emerald-400/80" /> {activeManagedAgent.name}
+                    </span>
+                  </>
                 )}
                 {activeManagedSession && (
-                  <span
-                    className={`px-1.5 py-0.2 rounded border font-mono text-[10px] ${
-                      PROVIDER_BADGE[activeManagedSession.provider] || PROVIDER_BADGE.shell
-                    }`}
-                  >
-                    {activeManagedSession.provider}
-                    {activeManagedSession.model || activeManagedSession.reasoning_effort
-                      ? ` (${[
-                          activeManagedSession.model,
-                          activeManagedSession.reasoning_effort
-                            ? formatEffortLabel(activeManagedSession.reasoning_effort)
-                            : '',
-                        ]
-                          .filter(Boolean)
-                          .join(' · ')})`
-                      : ''}
-                  </span>
+                  <>
+                    <span className="text-slate-700">·</span>
+                    <span className="font-mono text-[11px] text-slate-400">
+                      {activeManagedSession.provider}
+                      {activeManagedSession.model || activeManagedSession.reasoning_effort
+                        ? ` (${[
+                            activeManagedSession.model,
+                            activeManagedSession.reasoning_effort
+                              ? formatEffortLabel(activeManagedSession.reasoning_effort)
+                              : '',
+                          ]
+                            .filter(Boolean)
+                            .join(' · ')})`
+                        : ''}
+                    </span>
+                  </>
                 )}
                 {activeLinkedTask && (
                   <button
@@ -3276,44 +3382,47 @@ export function ChatPage({
                 {localDetail?.cwd && (
                   <span
                     data-testid="conversation-workdir"
-                    className="inline-flex items-center gap-1 px-1.5 py-0.2 rounded bg-slate-900 border border-slate-800 font-mono text-slate-200 text-[10px] truncate max-w-[160px] sm:max-w-[260px]"
+                    className="inline-flex items-center gap-1 font-mono text-slate-400 text-[11px] truncate max-w-[160px] sm:max-w-[260px]"
                     title={localDetail.cwd}
                   >
-                    <FolderGit2 className="w-2.5 h-2.5 text-indigo-400 shrink-0" />
+                    <FolderGit2 className="w-3 h-3 text-indigo-400/80 shrink-0" />
                     <span className="truncate">{shortPath(localDetail.cwd)}</span>
                   </span>
                 )}
                 {localDetail?.branch && (
-                  <span className="inline-flex items-center gap-1 font-mono text-indigo-300">
-                    <GitBranch className="w-3 h-3 shrink-0" /> {localDetail.branch}
-                  </span>
+                  <>
+                    <span className="text-slate-700">·</span>
+                    <span className="inline-flex items-center gap-1 font-mono text-indigo-300/90 text-[11px]">
+                      <GitBranch className="w-3 h-3 shrink-0" /> {localDetail.branch}
+                    </span>
+                  </>
                 )}
-                <span className="px-1.5 py-0.2 rounded bg-slate-800 text-slate-200 border border-slate-700 text-[10px]">
+                {localDetail?.cwd && <span className="text-slate-700">·</span>}
+                <span className="text-slate-400 text-[11px]">
                   {localDetail?.agent_name || agentMap.get(selection.agentId)?.name || selection.agentId}
                 </span>
                 {localDetail?.provider && (
-                  <span
-                    className={`px-1.5 py-0.2 rounded border font-mono text-[10px] ${
-                      PROVIDER_BADGE[localDetail.provider] || PROVIDER_BADGE.shell
-                    }`}
-                  >
-                    {localDetail.provider}
-                    {activeLocalContinueSession?.model ||
-                    localDetail.model ||
-                    activeLocalContinueSession?.reasoning_effort ||
-                    localDetail.reasoning_effort
-                      ? ` (${[
-                          activeLocalContinueSession?.model || localDetail.model,
-                          activeLocalContinueSession?.reasoning_effort || localDetail.reasoning_effort
-                            ? formatEffortLabel(
-                                activeLocalContinueSession?.reasoning_effort || localDetail.reasoning_effort
-                              )
-                            : '',
-                        ]
-                          .filter(Boolean)
-                          .join(' · ')})`
-                      : ''}
-                  </span>
+                  <>
+                    <span className="text-slate-700">·</span>
+                    <span className="font-mono text-[11px] text-slate-400">
+                      {localDetail.provider}
+                      {activeLocalContinueSession?.model ||
+                      localDetail.model ||
+                      activeLocalContinueSession?.reasoning_effort ||
+                      localDetail.reasoning_effort
+                        ? ` (${[
+                            activeLocalContinueSession?.model || localDetail.model,
+                            activeLocalContinueSession?.reasoning_effort || localDetail.reasoning_effort
+                              ? formatEffortLabel(
+                                  activeLocalContinueSession?.reasoning_effort || localDetail.reasoning_effort
+                                )
+                              : '',
+                          ]
+                            .filter(Boolean)
+                            .join(' · ')})`
+                        : ''}
+                    </span>
+                  </>
                 )}
               </ConversationHeading>
 
@@ -3329,7 +3438,7 @@ export function ChatPage({
                   }
                   loadLocalDetail(selection.agentId, selection.id, { ignoreVersion: true });
                 }}
-                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-800 text-xs text-slate-300 shrink-0"
+                className="inline-flex items-center gap-1 p-1.5 sm:px-2.5 sm:py-1.5 rounded-lg bg-transparent sm:bg-slate-900 hover:bg-slate-800 border border-transparent sm:border-slate-800 text-xs text-slate-400 hover:text-slate-200 shrink-0 transition"
                 title="最新のローカルログを再読み込み"
                 aria-busy={localDetailLoading}
               >
@@ -3476,17 +3585,23 @@ export function ChatPage({
                 onRequestLogin={openProviderLogin}
               />
 
-              {/* Compact sticky processing status bar right above the input while running */}
+              {/* Unified slim processing status bar right above the composer */}
               {isActiveRunning && (
-                <div className="px-3 py-1.5 rounded-lg bg-indigo-500/10 border border-indigo-500/30 flex items-center justify-between gap-2 text-xs text-indigo-200">
+                <div
+                  data-testid="active-processing-bar"
+                  className="px-2.5 py-1 rounded-lg bg-indigo-500/10 border border-indigo-500/25 flex items-center justify-between gap-2 text-xs text-indigo-200"
+                >
                   <div className="flex items-center gap-2 min-w-0">
                     <Loader2 className="w-3.5 h-3.5 text-indigo-400 animate-spin shrink-0" />
-                    <span className="truncate">{activeProvider} が応答を処理中...</span>
+                    <span className="truncate font-medium">
+                      {activeProvider ? `${activeProvider} が処理中` : 'エージェントが処理中'}
+                    </span>
+                    <ActiveTurnElapsed startedAt={activeTurnStartedAt} />
                   </div>
                   <button
                     type="button"
                     onClick={handleStopActive}
-                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-rose-600/25 border border-rose-500/40 text-rose-200 hover:bg-rose-600/35 text-[11px] shrink-0"
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-rose-600/20 border border-rose-500/35 text-rose-200 hover:bg-rose-600/35 text-[11px] font-medium shrink-0 transition"
                   >
                     <Square className="w-2.5 h-2.5" /> 停止
                   </button>
@@ -3501,7 +3616,7 @@ export function ChatPage({
                 }}
                 onDragLeave={() => setDragOver(false)}
                 onDrop={handleDrop}
-                className={`rounded-2xl bg-slate-900/90 border p-2 sm:p-2.5 space-y-2 transition ${
+                className={`relative rounded-2xl bg-slate-900/90 border p-1.5 sm:p-2.5 space-y-1.5 sm:space-y-2 transition ${
                   dragOver
                     ? 'border-indigo-400 ring-2 ring-indigo-500/30'
                     : 'border-slate-800 focus-within:border-indigo-500/70'
@@ -3544,17 +3659,18 @@ export function ChatPage({
                 )}
 
                 <textarea
-                  rows={2}
+                  ref={textareaRef}
+                  rows={1}
                   value={prompt}
                   onChange={(e) => setPrompt(e.target.value)}
                   onPaste={handlePaste}
                   onKeyDown={handleComposerKeyDown}
                   placeholder={composerPlaceholder}
-                  className="w-full bg-transparent px-2 py-1 text-base sm:text-sm text-slate-100 placeholder:text-slate-500 focus:outline-none resize-none leading-relaxed"
+                  className="w-full max-h-36 overflow-y-auto bg-transparent px-2 py-1 text-base sm:text-sm text-slate-100 placeholder:text-slate-500 focus:outline-none resize-none leading-relaxed"
                 />
 
-                <div className="flex items-center justify-between gap-2 px-1">
-                  <div className="grid grid-cols-[auto_minmax(0,1fr)] sm:flex items-center gap-1.5 sm:gap-2 min-w-0">
+                <div className="flex items-center justify-between gap-1.5 sm:gap-2 px-0.5 sm:px-1">
+                  <div className="flex items-center gap-1.5 sm:gap-2 min-w-0 flex-1">
                     <input
                       ref={fileInputRef}
                       type="file"
@@ -3568,7 +3684,7 @@ export function ChatPage({
                     <button
                       type="button"
                       onClick={() => fileInputRef.current?.click()}
-                      className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-slate-950 hover:bg-slate-800 border border-slate-800 text-xs text-slate-300 hover:text-white transition shrink-0"
+                      className="inline-flex items-center justify-center gap-1 p-1.5 sm:px-2 sm:py-1 rounded-lg bg-slate-950 hover:bg-slate-800 border border-slate-800 text-xs text-slate-300 hover:text-white transition shrink-0"
                       title="ファイル・画像を添付（貼り付けも可）"
                     >
                       <Paperclip className="w-3.5 h-3.5 text-slate-400" />
@@ -3586,24 +3702,94 @@ export function ChatPage({
                         setReasoningEffort(nextEffort);
                       }}
                     />
-                    <div className="col-span-2 flex flex-nowrap items-center gap-1.5 min-w-0 sm:contents">
-                      <PermissionModeSelect
-                        provider={activeProvider}
-                        value={permissionMode}
-                        onChange={setPermissionMode}
-                      />
-                      <ProviderQuotaBadge
-                        provider={activeProvider}
-                        agentId={activeModelAgentId}
-                        model={model}
-                      />
-                    </div>
+                    {!isMobileViewport ? (
+                      <>
+                        <PermissionModeSelect
+                          provider={activeProvider}
+                          value={permissionMode}
+                          onChange={setPermissionMode}
+                        />
+                        <ProviderQuotaBadge
+                          provider={activeProvider}
+                          agentId={activeModelAgentId}
+                          model={model}
+                        />
+                      </>
+                    ) : (
+                      <div ref={mobileSettingsRef} className="relative shrink-0">
+                        <button
+                          type="button"
+                          data-testid="composer-settings-toggle"
+                          aria-label="詳細設定"
+                          aria-expanded={mobileSettingsOpen}
+                          onClick={() => setMobileSettingsOpen((v) => !v)}
+                          title="権限モード・残Quota"
+                          className={`relative inline-flex items-center justify-center p-1.5 rounded-lg border text-xs transition ${
+                            mobileSettingsOpen
+                              ? 'bg-indigo-600/20 border-indigo-500/60 text-indigo-200'
+                              : mobileSettingsAlertTone === 'rose'
+                                ? 'bg-rose-500/10 border-rose-500/45 text-rose-200'
+                                : mobileSettingsAlertTone === 'amber'
+                                  ? 'bg-amber-500/10 border-amber-500/45 text-amber-200'
+                                  : 'bg-slate-950 border-slate-800 text-slate-300 hover:bg-slate-800 hover:text-white'
+                          }`}
+                        >
+                          <SlidersHorizontal className="w-3.5 h-3.5" />
+                          {mobileSettingsAlertTone && (
+                            <span
+                              data-testid="composer-settings-alert-dot"
+                              className={`absolute -top-0.5 -right-0.5 w-2 h-2 rounded-full ring-2 ring-slate-900 ${
+                                mobileSettingsAlertTone === 'rose' ? 'bg-rose-500' : 'bg-amber-400'
+                              }`}
+                            />
+                          )}
+                        </button>
+
+                        {mobileSettingsOpen && (
+                          <div
+                            data-testid="composer-settings-popover"
+                            role="dialog"
+                            aria-label="チャット設定"
+                            className="fixed sm:absolute inset-x-3 bottom-[5.5rem] sm:inset-x-auto sm:bottom-full sm:right-0 sm:mb-2 z-40 rounded-2xl bg-slate-950 border border-slate-700/90 shadow-2xl p-3.5 space-y-3"
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-xs font-semibold text-white">チャット設定</span>
+                              <button
+                                type="button"
+                                onClick={() => setMobileSettingsOpen(false)}
+                                className="p-1 rounded-lg hover:bg-slate-800 text-slate-400 hover:text-white transition"
+                                aria-label="設定を閉じる"
+                              >
+                                <X className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+
+                            <div className="space-y-1.5">
+                              <div className="text-[11px] font-medium text-slate-400">権限モード</div>
+                              <PermissionModeSelect
+                                provider={activeProvider}
+                                value={permissionMode}
+                                onChange={setPermissionMode}
+                                fullWidth
+                              />
+                            </div>
+
+                            {mobileQuotaState.supported && activeModelAgentId && (
+                              <div className="pt-1 border-t border-slate-800/80">
+                                <ProviderQuotaDetails state={mobileQuotaState} />
+                              </div>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    )}
                   </div>
 
                   <button
                     type="submit"
                     disabled={!canSend}
-                    className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl disabled:opacity-40 text-white text-xs font-medium transition shrink-0 ${
+                    aria-label={composerQueueReason !== null ? 'キューに追加' : selection ? 'Send' : 'Start'}
+                    className={`inline-flex items-center justify-center gap-1.5 px-2.5 sm:px-3.5 py-1.5 rounded-xl disabled:opacity-40 text-white text-xs font-medium transition shrink-0 ${
                       composerQueueReason !== null
                         ? 'bg-amber-600 hover:bg-amber-500'
                         : 'bg-indigo-600 hover:bg-indigo-500'
@@ -3616,7 +3802,14 @@ export function ChatPage({
                     ) : (
                       <Send className="w-3.5 h-3.5" />
                     )}
-                    <span>{composerQueueReason !== null ? 'キューに追加' : selection ? 'Send' : 'Start'}</span>
+                    {composerQueueReason !== null ? (
+                      <>
+                        <span className="sm:hidden">キュー</span>
+                        <span className="hidden sm:inline">キューに追加</span>
+                      </>
+                    ) : (
+                      <span className="hidden sm:inline">{selection ? 'Send' : 'Start'}</span>
+                    )}
                   </button>
                 </div>
               </form>
