@@ -90,6 +90,7 @@ import {
   savePromptQueue,
 } from '../utils/promptQueue';
 import {
+  combineLocalAndLiveEvents,
   hasPendingPermissionRequest,
   mergeLatestTurnEvents,
   mergeSessionEvents,
@@ -1547,21 +1548,10 @@ export function ChatPage({
     ? sessions.find((s) => s.id === localContinueSessionId) || null
     : null;
 
-  const localCombinedEvents = useMemo<TimelineItem[]>(() => {
-    const base: TimelineItem[] = localEvents.map((e) => ({
-      id: e.id,
-      kind: e.kind,
-      payload: e.payload,
-      created_at: e.created_at,
-    }));
-    const live: TimelineItem[] = localLiveEvents.map((e) => ({
-      id: 1_000_000 + e.id,
-      kind: e.kind,
-      payload: e.payload,
-      created_at: e.created_at,
-    }));
-    return [...base, ...live];
-  }, [localEvents, localLiveEvents]);
+  const localCombinedEvents = useMemo<TimelineItem[]>(
+    () => combineLocalAndLiveEvents(localEvents, localLiveEvents),
+    [localEvents, localLiveEvents]
+  );
 
   const persistLastChatSettings = useCallback((next: LastChatSettings) => {
     const saved = saveLastChatSettings(next);
