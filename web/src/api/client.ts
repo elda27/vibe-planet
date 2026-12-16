@@ -307,12 +307,53 @@ export interface Task {
   updated_at: string;
 }
 
+export type KanbanColumnHookAction = 'launch_review' | 'launch_agent' | 'update_task';
+
+export interface KanbanColumnHook {
+  id: string;
+  name: string;
+  enabled: boolean;
+  action: KanbanColumnHookAction;
+  provider?: string;
+  model?: string;
+  reasoning_effort?: string;
+  agent_id?: string;
+  prompt?: string;
+  require_permission?: boolean;
+  reuse_workspace?: boolean;
+  add_labels?: string[];
+  remove_labels?: string[];
+  set_status?: string;
+  set_automation_note?: string;
+  cooldown_sec?: number;
+  trigger_on_sync?: boolean;
+}
+
 export interface KanbanColumnConfig {
   id: string;
   label: string;
   cel?: string;
   color?: string;
   hidden?: boolean;
+  hooks?: KanbanColumnHook[];
+}
+
+export interface KanbanHookRun {
+  id: string;
+  workspace_id: string;
+  workspace_name: string;
+  column_id: string;
+  column_label: string;
+  hook_id: string;
+  hook_name: string;
+  task_id: string;
+  action: KanbanColumnHookAction | string;
+  status: 'running' | 'succeeded' | 'failed' | 'skipped' | string;
+  session_id?: string;
+  summary?: string;
+  error_message?: string;
+  created_at: string;
+  finished_at?: string;
 }
 
 export interface KanbanWorkspace {

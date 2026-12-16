@@ -165,7 +165,7 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 				replyErr(-32602, "invalid status")
 				return
 			}
-			data, err = s.resources.CreateTask(r.Context(), p.User.ID, store.Task{
+			createdTask, cerr := s.resources.CreateTask(r.Context(), p.User.ID, store.Task{
 				ProjectID:      projectID,
 				Title:          title,
 				Description:    strArg("description"),
@@ -173,6 +173,10 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 				Status:         taskStatus,
 				AutomationNote: store.SanitizeAutomationNote(strArg("automation_note")),
 			})
+			data, err = createdTask, cerr
+			if cerr == nil {
+				s.triggerKanbanColumnHooks(p.User.ID, nil, createdTask, hookDispatchOptions{Source: "mcp"})
+			}
 		case "move_task":
 			if !p.HasScope("tasks:write") {
 				replyErr(-32001, "token lacks tasks:write scope")
@@ -183,7 +187,17 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 				replyErr(-32602, "invalid status")
 				return
 			}
-			data, err = s.resources.MoveTask(r.Context(), p.User.ID, strArg("task_id"), nextStatus, 0)
+			taskID := strArg("task_id")
+			beforeTask, _ := s.resources.GetTask(r.Context(), p.User.ID, taskID)
+			movedTask, merr := s.resources.MoveTask(r.Context(), p.User.ID, taskID, nextStatus, 0)
+			data, err = movedTask, merr
+			if merr == nil {
+				if beforeTask.ID != "" {
+					s.triggerKanbanColumnHooks(p.User.ID, &beforeTask, movedTask, hookDispatchOptions{Source: "mcp"})
+				} else {
+					s.triggerKanbanColumnHooks(p.User.ID, nil, movedTask, hookDispatchOptions{Source: "mcp"})
+				}
+			}
 		default:
 			replyErr(-32601, "unknown tool: "+call.Name)
 			return

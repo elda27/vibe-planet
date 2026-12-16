@@ -425,3 +425,40 @@ BEGIN
     END IF;
 END
 $$;
+
+-- Kanban Column Hook Execution History (tenant-isolated via RLS)
+CREATE TABLE IF NOT EXISTS kanban_hook_runs (
+    id             TEXT PRIMARY KEY,
+    owner_user_id  TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    workspace_id   TEXT NOT NULL DEFAULT '',
+    workspace_name TEXT NOT NULL DEFAULT '',
+    column_id      TEXT NOT NULL DEFAULT '',
+    column_label   TEXT NOT NULL DEFAULT '',
+    hook_id        TEXT NOT NULL DEFAULT '',
+    hook_name      TEXT NOT NULL DEFAULT '',
+    task_id        TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    action         TEXT NOT NULL DEFAULT '',
+    status         TEXT NOT NULL DEFAULT 'running',
+    session_id     TEXT NOT NULL DEFAULT '',
+    summary        TEXT NOT NULL DEFAULT '',
+    error_message  TEXT NOT NULL DEFAULT '',
+    created_at     TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    finished_at    TIMESTAMPTZ
+);
+
+CREATE INDEX IF NOT EXISTS idx_kanban_hook_runs_task ON kanban_hook_runs(owner_user_id, task_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_kanban_hook_runs_dedup ON kanban_hook_runs(owner_user_id, task_id, workspace_id, column_id, hook_id, created_at DESC);
+
+DO $$
+BEGIN
+    ALTER TABLE kanban_hook_runs ENABLE ROW LEVEL SECURITY;
+    ALTER TABLE kanban_hook_runs FORCE ROW LEVEL SECURITY;
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_policies WHERE schemaname = current_schema() AND tablename = 'kanban_hook_runs' AND policyname = 'tenant_isolation'
+    ) THEN
+        CREATE POLICY tenant_isolation ON kanban_hook_runs
+            USING (current_setting('app.bypass_rls', true) = 'on' OR owner_user_id = current_setting('app.current_user_id', true))
+            WITH CHECK (current_setting('app.bypass_rls', true) = 'on' OR owner_user_id = current_setting('app.current_user_id', true));
+    END IF;
+END
+$$;

@@ -33,6 +33,7 @@ import {
   Sparkles,
   Trash2,
   X,
+  Zap,
 } from 'lucide-react';
 import {
   Agent,
@@ -40,6 +41,7 @@ import {
   AgentSession,
   GitHubSyncResponse,
   KanbanColumnConfig,
+  KanbanHookRun,
   KanbanWorkspace,
   LiveEvent,
   Project,
@@ -174,6 +176,7 @@ export function KanbanPage({
   const [showNewProject, setShowNewProject] = useState(false);
   const [showImportProjects, setShowImportProjects] = useState(false);
   const [attempts, setAttempts] = useState<TaskAttempt[]>([]);
+  const [hookRuns, setHookRuns] = useState<KanbanHookRun[]>([]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
 
@@ -277,7 +280,7 @@ export function KanbanPage({
   const activeColumns = useMemo<ResolvedKanbanColumn[]>(() => {
     const resolved = resolveWorkspaceColumns(activeKanbanWorkspace?.columns);
     const visible = resolved.filter((c) => !c.hidden);
-    return visible.length > 0 ? visible : DEFAULT_KANBAN_COLUMNS.map((c) => ({ ...c, hidden: false }));
+    return visible.length > 0 ? visible : DEFAULT_KANBAN_COLUMNS.map((c) => ({ ...c, hidden: false, hooks: [] }));
   }, [activeKanbanWorkspace]);
 
   const compiledColumnCELById = useMemo(() => {
@@ -429,6 +432,7 @@ export function KanbanPage({
   useEffect(() => {
     if (!selectedTask) {
       setAttempts([]);
+      setHookRuns([]);
       setIsEditingTask(false);
       return;
     }
@@ -449,7 +453,27 @@ export function KanbanPage({
     apiFetch<{ attempts: TaskAttempt[] }>(`/api/v1/tasks/${selectedTask.id}/attempts`)
       .then((res) => setAttempts(res.attempts || []))
       .catch(() => {});
+    apiFetch<{ runs: KanbanHookRun[] }>(`/api/v1/tasks/${selectedTask.id}/hook-runs`)
+      .then((res) => setHookRuns(res.runs || []))
+      .catch(() => {});
   }, [selectedTask?.id, selectedTask?.active_session_id]);
+
+  useEffect(() => {
+    if (!selectedTask || liveEvents.length === 0) return;
+    const latest = liveEvents[liveEvents.length - 1];
+    if (latest?.type === 'hook.run' && latest.payload?.task_id === selectedTask.id) {
+      const incoming = latest.payload as KanbanHookRun;
+      setHookRuns((prev) => {
+        const idx = prev.findIndex((r) => r.id === incoming.id);
+        if (idx >= 0) {
+          const next = [...prev];
+          next[idx] = incoming;
+          return next;
+        }
+        return [incoming, ...prev].slice(0, 30);
+      });
+    }
+  }, [liveEvents, selectedTask]);
 
   const openEditForTask = (task: Task) => {
     onSelectTask(task);
@@ -1486,6 +1510,19 @@ export function KanbanPage({
                           {col.label}
                         </span>
                       </button>
+                      {col.hooks.filter((h) => h.enabled).length > 0 && (
+                        <span
+                          data-testid={`kanban-col-hooks-badge-${col.id}`}
+                          title={`進入時 Hook (${col.hooks
+                            .filter((h) => h.enabled)
+                            .map((h) => h.name)
+                            .join(', ')})`}
+                          className="inline-flex items-center gap-0.5 text-[10px] font-mono px-1.5 py-0.5 rounded-full bg-amber-500/15 border border-amber-500/40 text-amber-300 shrink-0"
+                        >
+                          <Zap className="w-2.5 h-2.5" />
+                          {col.hooks.filter((h) => h.enabled).length}
+                        </span>
+                      )}
                       <span className="text-[11px] px-1.5 py-0.5 rounded-full bg-slate-800 text-slate-400 shrink-0">
                         {colTasks.length}
                       </span>
@@ -2185,6 +2222,62 @@ export function KanbanPage({
                     <span className="text-emerald-400">({a.status})</span>
                   </span>
                 ))}
+              </div>
+            )}
+
+            {hookRuns.length > 0 && (
+              <div
+                data-testid="task-hook-runs"
+                className="p-3 rounded-xl bg-slate-900/80 border border-slate-800 space-y-2"
+              >
+                <div className="flex items-center gap-1.5 text-xs font-medium text-amber-300">
+                  <Zap className="w-3.5 h-3.5" />
+                  <span>カラム Hook 実行履歴 ({hookRuns.length})</span>
+                </div>
+                <div className="space-y-1.5 max-h-40 overflow-y-auto">
+                  {hookRuns.map((run) => {
+                    const statusStyle =
+                      run.status === 'succeeded'
+                        ? 'bg-emerald-500/15 border-emerald-500/35 text-emerald-300'
+                        : run.status === 'failed'
+                        ? 'bg-rose-500/15 border-rose-500/40 text-rose-300'
+                        : run.status === 'running'
+                        ? 'bg-indigo-500/15 border-indigo-500/40 text-indigo-300'
+                        : 'bg-slate-800 border-slate-700 text-slate-400';
+                    return (
+                      <div
+                        key={run.id}
+                        className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-slate-950/70 border border-slate-800/80 text-[11px]"
+                      >
+                        <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                          <span className={`px-1.5 py-0.5 rounded border text-[10px] font-mono ${statusStyle}`}>
+                            {run.status}
+                          </span>
+                          <span className="font-medium text-slate-100">{run.hook_name || run.hook_id}</span>
+                          {run.column_label && (
+                            <span className="px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 text-[10px]">
+                              {run.column_label}
+                            </span>
+                          )}
+                          {(run.summary || run.error_message) && (
+                            <span
+                              className={`truncate max-w-md ${
+                                run.error_message ? 'text-rose-300' : 'text-slate-400'
+                              }`}
+                            >
+                              {run.error_message || run.summary}
+                            </span>
+                          )}
+                        </div>
+                        {run.session_id && (
+                          <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-indigo-500/15 text-indigo-300 shrink-0">
+                            session: {run.session_id.slice(0, 12)}
+                          </span>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
               </div>
             )}
 

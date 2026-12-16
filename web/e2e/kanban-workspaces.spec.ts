@@ -348,6 +348,9 @@ async function setupKanbanWorkspaceRoutes(page: Page) {
   await page.route('**/api/v1/tasks/*/attempts', (route) =>
     route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ attempts: [] }) })
   );
+  await page.route('**/api/v1/tasks/*/hook-runs', (route) =>
+    route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ runs: [] }) })
+  );
 
   await page.route('**/api/v1/tasks/*/move', async (route) => {
     const match = route.request().url().match(/\/api\/v1\/tasks\/([^/]+)\/move/);
@@ -1172,6 +1175,9 @@ test.describe('Kanban Workspaces, CEL Filtering, Editing & Parent Issue Grouping
     await page.route('**/api/v1/tasks/*/attempts', (route) =>
       route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ attempts: [] }) })
     );
+    await page.route('**/api/v1/tasks/*/hook-runs', (route) =>
+      route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ runs: [] }) })
+    );
     await page.route('**/api/v1/tasks/*/move', async (route) => {
       const match = route.request().url().match(/\/api\/v1\/tasks\/([^/]+)\/move/);
       const taskId = match?.[1] || '';
@@ -1258,5 +1264,159 @@ test.describe('Kanban Workspaces, CEL Filtering, Editing & Parent Issue Grouping
     await expect(drawerStatusSelect).toBeVisible();
     await expect(drawerStatusSelect.locator('option[value="plan_review"]')).toHaveCount(1);
     await expect(drawerStatusSelect.locator('option[value="verifying"]')).toHaveCount(1);
+  });
+
+  test('configures per-column hooks (auto review), shows column hook badge on board, and displays hook run history in task drawer', async ({ page }) => {
+    await page.setViewportSize({ width: 1280, height: 800 });
+
+    const tasks: MockTask[] = [
+      {
+        id: 't-review-hook-1',
+        project_id: 'proj-1',
+        title: 'Add mTLS cert rotation',
+        description: 'Implement automatic cert renewal',
+        status: 'in_review',
+        priority: 'high',
+        target_provider: 'claude',
+        labels: ['security', 'needs-review'],
+        position: 0,
+        active_session_id: 'sess-review-99',
+        agent_status: 'completed',
+        automation_note: '自動レビュー完了',
+        created_at: '2026-01-01T00:00:00Z',
+        updated_at: '2026-01-01T00:00:00Z',
+      },
+    ];
+
+    const savedWorkspaces: any[] = [];
+    const createdPayloads: any[] = [];
+
+    await page.route('**/api/v1/auth/config', (route) =>
+      route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(mockAuthConfig) })
+    );
+    await page.route('**/api/v1/auth/me', (route) =>
+      route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ user: mockUser, has_password: true }) })
+    );
+    await page.routeWebSocket('**/api/v1/ws**', () => {});
+    await page.route('**/api/v1/projects/remotes', (route) =>
+      route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ remotes: {} }) })
+    );
+    await page.route('**/api/v1/projects', (route) =>
+      route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ projects: [mockProject] }) })
+    );
+    await page.route('**/api/v1/agents/*/models**', (route) =>
+      route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ provider: 'codex', models: [] }) })
+    );
+    await page.route('**/api/v1/agents', (route) =>
+      route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ agents: [mockAgent], releases: [] }) })
+    );
+    await page.route('**/api/v1/workspaces', (route) =>
+      route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ workspaces: [] }) })
+    );
+    await page.route('**/api/v1/sessions', (route) =>
+      route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ sessions: [] }) })
+    );
+    await page.route('**/api/v1/local-history**', (route) =>
+      route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ sessions: [], errors: [] }) })
+    );
+    await page.route('**/api/v1/tasks/*/attempts', (route) =>
+      route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ attempts: [] }) })
+    );
+    await page.route('**/api/v1/tasks/*/hook-runs', (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          runs: [
+            {
+              id: 'run-1',
+              workspace_id: 'kw-hook-board',
+              workspace_name: 'Auto Review Board',
+              column_id: 'in_review',
+              column_label: 'レビュー待ち',
+              hook_id: 'hook_1',
+              hook_name: '自動コードレビュー',
+              task_id: 't-review-hook-1',
+              action: 'launch_review',
+              status: 'succeeded',
+              session_id: 'sess-review-99',
+              summary: 'Provider codex でセッションを起動しました',
+              created_at: '2026-01-02T10:00:00Z',
+            },
+          ],
+        }),
+      })
+    );
+    await page.route('**/api/v1/tasks', (route) =>
+      route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ tasks }) })
+    );
+    await page.route('**/api/v1/kanban/workspaces', async (route) => {
+      if (route.request().method() === 'POST') {
+        const body = route.request().postDataJSON();
+        createdPayloads.push(body);
+        const created = {
+          id: 'kw-hook-board',
+          project_id: '',
+          project_ids: body.project_ids || [],
+          project_cel: body.project_cel || '',
+          name: body.name,
+          description: body.description || '',
+          github_repo: body.github_repo || '',
+          filter_cel: body.filter_cel || '',
+          group_by_parent: Boolean(body.group_by_parent),
+          columns: body.columns || [],
+          position: 0,
+          created_at: '2026-01-02T00:00:00Z',
+          updated_at: '2026-01-02T00:00:00Z',
+        };
+        savedWorkspaces.push(created);
+        await route.fulfill({ status: 201, contentType: 'application/json', body: JSON.stringify(created) });
+        return;
+      }
+      await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ workspaces: savedWorkspaces }) });
+    });
+
+    await page.goto('/#kanban');
+    await page.getByTestId('kanban-new-workspace-btn').click();
+    await expect(page.getByTestId('kanban-workspace-modal')).toBeVisible();
+
+    await page.getByTestId('workspace-name-input').fill('Auto Review Board');
+
+    // Expand Hooks panel for the in_review column and add Auto Review preset
+    await page.getByTestId('workspace-col-hooks-toggle-in_review').click();
+    await page.getByTestId('workspace-col-hook-preset-launch_review-in_review').click();
+
+    // Verify hook controls appear, trigger_on_sync defaults to unchecked, customize provider & prompt
+    const hookCard = page.getByTestId('workspace-col-hook-in_review-0');
+    await expect(hookCard).toBeVisible();
+    await expect(hookCard.getByTestId('hook-trigger-on-sync')).not.toBeChecked();
+    await hookCard.getByTestId('hook-provider-select').selectOption('codex');
+    await hookCard.getByTestId('hook-prompt-input').fill('Diffを厳密にレビューしてください: {{task.title}}');
+
+    await page.getByTestId('workspace-save-btn').click();
+    await expect(page.getByTestId('kanban-workspace-modal')).toHaveCount(0);
+
+    // Verify saved payload includes per-column hooks
+    await expect.poll(() => createdPayloads.length).toBe(1);
+    const reviewCol = createdPayloads[0].columns.find((c: any) => c.id === 'in_review');
+    expect(reviewCol.hooks).toHaveLength(1);
+    expect(reviewCol.hooks[0].action).toBe('launch_review');
+    expect(reviewCol.hooks[0].provider).toBe('codex');
+    expect(reviewCol.hooks[0].reuse_workspace).toBe(true);
+    expect(reviewCol.hooks[0].trigger_on_sync).toBe(false);
+    expect(reviewCol.hooks[0].prompt).toBe('Diffを厳密にレビューしてください: {{task.title}}');
+
+    // Verify board column header shows hook badge on in_review and NOT on todo
+    await expect(page.getByTestId('kanban-col-hooks-badge-in_review')).toBeVisible();
+    await expect(page.getByTestId('kanban-col-hooks-badge-in_review')).toContainText('1');
+    await expect(page.getByTestId('kanban-col-hooks-badge-todo')).toHaveCount(0);
+
+    // Open task drawer and verify Hook Run History is displayed
+    await page.getByText('Add mTLS cert rotation').click();
+    const hookRunsBox = page.getByTestId('task-hook-runs');
+    await expect(hookRunsBox).toBeVisible();
+    await expect(hookRunsBox).toContainText('自動コードレビュー');
+    await expect(hookRunsBox).toContainText('レビュー待ち');
+    await expect(hookRunsBox).toContainText('Provider codex でセッションを起動しました');
   });
 });

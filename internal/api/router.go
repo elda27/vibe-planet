@@ -52,6 +52,9 @@ type Server struct {
 	sec              securityStore
 	resources        tenantResourceStore
 	userSettings     userSettingsStore
+	hookRuns         hookRunStore
+	hookLauncher     hookSessionLauncher
+	syncHooks        bool
 	rpc              agentRPCCaller
 	auth             *auth.Service
 	ca               *vpcrypto.CA
@@ -65,10 +68,12 @@ func NewServer(cfg config.ServerConfig, st *store.Store, authSvc *auth.Service, 
 	var sec securityStore
 	var res tenantResourceStore
 	var us userSettingsStore
+	var hrs hookRunStore
 	if st != nil {
 		sec = st
 		res = st
 		us = st
+		hrs = st
 	}
 	var caller agentRPCCaller
 	if h != nil {
@@ -79,18 +84,25 @@ func NewServer(cfg config.ServerConfig, st *store.Store, authSvc *auth.Service, 
 			h.DisconnectUserSession(userID, sessionID, "session revoked")
 		})
 	}
-	return &Server{
+	srv := &Server{
 		cfg:          cfg,
 		store:        st,
 		sec:          sec,
 		resources:    res,
 		userSettings: us,
+		hookRuns:     hrs,
 		rpc:          caller,
 		auth:         authSvc,
 		ca:           ca,
 		hub:          h,
 		releases:     agentdist.NewCatalog(cfg.AgentBinDir),
 	}
+	if h != nil {
+		h.SetTaskTransitionCallback(func(userID string, before, after store.Task) {
+			srv.triggerKanbanColumnHooks(userID, &before, after, hookDispatchOptions{Source: "hub"})
+		})
+	}
+	return srv
 }
 
 func (s *Server) SetReleaseCatalog(cat *agentdist.Catalog) {
@@ -235,6 +247,7 @@ func (s *Server) authedMux() *http.ServeMux {
 	authed.HandleFunc("POST /api/v1/tasks/{id}/move", requireScope("tasks:write", s.handleMoveTask))
 	authed.HandleFunc("GET /api/v1/tasks/{id}/attempts", requireAnyScope([]string{"workspace:read", "tasks:write"}, s.handleListTaskAttempts))
 	authed.HandleFunc("POST /api/v1/tasks/{id}/attempts", requireAllScopes([]string{"tasks:write", "workspace:write"}, s.handleStartTaskAttempt))
+	authed.HandleFunc("GET /api/v1/tasks/{id}/hook-runs", requireAnyScope([]string{"workspace:read", "tasks:write"}, s.handleListTaskHookRuns))
 	authed.HandleFunc("GET /api/v1/kanban/workspaces", requireAnyScope([]string{"workspace:read", "tasks:write"}, s.handleListKanbanWorkspaces))
 	authed.HandleFunc("POST /api/v1/kanban/workspaces", requireScope("tasks:write", s.handleCreateKanbanWorkspace))
 	authed.HandleFunc("PUT /api/v1/kanban/workspaces/{id}", requireScope("tasks:write", s.handleUpdateKanbanWorkspace))

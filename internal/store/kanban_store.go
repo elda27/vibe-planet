@@ -40,12 +40,52 @@ type Task struct {
 	UpdatedAt         time.Time `json:"updated_at"`
 }
 
+type KanbanColumnHook struct {
+	ID                string   `json:"id"`
+	Name              string   `json:"name"`
+	Enabled           bool     `json:"enabled"`
+	Action            string   `json:"action"` // "launch_review" | "launch_agent" | "update_task"
+	Provider          string   `json:"provider,omitempty"`
+	Model             string   `json:"model,omitempty"`
+	ReasoningEffort   string   `json:"reasoning_effort,omitempty"`
+	AgentID           string   `json:"agent_id,omitempty"`
+	Prompt            string   `json:"prompt,omitempty"`
+	RequirePermission bool     `json:"require_permission,omitempty"`
+	ReuseWorkspace    bool     `json:"reuse_workspace,omitempty"`
+	AddLabels         []string `json:"add_labels,omitempty"`
+	RemoveLabels      []string `json:"remove_labels,omitempty"`
+	SetStatus         string   `json:"set_status,omitempty"`
+	SetAutomationNote string   `json:"set_automation_note,omitempty"`
+	CooldownSec       int      `json:"cooldown_sec,omitempty"`
+	TriggerOnSync     bool     `json:"trigger_on_sync,omitempty"`
+}
+
 type KanbanColumnConfig struct {
-	ID     string `json:"id"`
-	Label  string `json:"label"`
-	CEL    string `json:"cel,omitempty"`
-	Color  string `json:"color,omitempty"`
-	Hidden bool   `json:"hidden,omitempty"`
+	ID     string             `json:"id"`
+	Label  string             `json:"label"`
+	CEL    string             `json:"cel,omitempty"`
+	Color  string             `json:"color,omitempty"`
+	Hidden bool               `json:"hidden,omitempty"`
+	Hooks  []KanbanColumnHook `json:"hooks,omitempty"`
+}
+
+type KanbanHookRun struct {
+	ID            string     `json:"id"`
+	OwnerUserID   string     `json:"owner_user_id"`
+	WorkspaceID   string     `json:"workspace_id"`
+	WorkspaceName string     `json:"workspace_name"`
+	ColumnID      string     `json:"column_id"`
+	ColumnLabel   string     `json:"column_label"`
+	HookID        string     `json:"hook_id"`
+	HookName      string     `json:"hook_name"`
+	TaskID        string     `json:"task_id"`
+	Action        string     `json:"action"`
+	Status        string     `json:"status"` // "running" | "succeeded" | "failed" | "skipped"
+	SessionID     string     `json:"session_id,omitempty"`
+	Summary       string     `json:"summary,omitempty"`
+	ErrorMessage  string     `json:"error_message,omitempty"`
+	CreatedAt     time.Time  `json:"created_at"`
+	FinishedAt    *time.Time `json:"finished_at,omitempty"`
 }
 
 type KanbanWorkspace struct {
@@ -601,4 +641,113 @@ func (s *Store) UpdateReviewCommentStatus(ctx context.Context, userID, commentID
 		}
 		return nil
 	})
+}
+
+// Kanban Column Hook Runs
+
+func (s *Store) CreateKanbanHookRun(ctx context.Context, userID string, run KanbanHookRun) (KanbanHookRun, error) {
+	if run.ID == "" {
+		run.ID = uuid.NewString()
+	}
+	run.OwnerUserID = userID
+	if run.Status == "" {
+		run.Status = "running"
+	}
+	run.Summary = SanitizeAutomationNote(run.Summary)
+	run.ErrorMessage = SanitizeAutomationNote(run.ErrorMessage)
+	err := s.WithUserTx(ctx, userID, func(tx pgx.Tx) error {
+		if err := ensureOwnedTask(ctx, tx, run.TaskID, userID); err != nil {
+			return err
+		}
+		return tx.QueryRow(ctx, `
+			INSERT INTO kanban_hook_runs (
+				id, owner_user_id, workspace_id, workspace_name, column_id, column_label,
+				hook_id, hook_name, task_id, action, status, session_id, summary, error_message, finished_at
+			)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+			RETURNING created_at
+		`, run.ID, userID, run.WorkspaceID, run.WorkspaceName, run.ColumnID, run.ColumnLabel,
+			run.HookID, run.HookName, run.TaskID, run.Action, run.Status, run.SessionID,
+			run.Summary, run.ErrorMessage, run.FinishedAt).
+			Scan(&run.CreatedAt)
+	})
+	return run, err
+}
+
+func (s *Store) UpdateKanbanHookRun(ctx context.Context, userID string, run KanbanHookRun) (KanbanHookRun, error) {
+	run.Summary = SanitizeAutomationNote(run.Summary)
+	run.ErrorMessage = SanitizeAutomationNote(run.ErrorMessage)
+	err := s.WithUserTx(ctx, userID, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, `
+			UPDATE kanban_hook_runs
+			SET status = $3, session_id = $4, summary = $5, error_message = $6, finished_at = $7
+			WHERE id = $1 AND owner_user_id = $2
+		`, run.ID, userID, run.Status, run.SessionID, run.Summary, run.ErrorMessage, run.FinishedAt)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() == 0 {
+			return ErrNotFound
+		}
+		return nil
+	})
+	run.OwnerUserID = userID
+	return run, err
+}
+
+func (s *Store) ListTaskHookRuns(ctx context.Context, userID, taskID string, limit int) ([]KanbanHookRun, error) {
+	if limit <= 0 || limit > 100 {
+		limit = 30
+	}
+	out := []KanbanHookRun{}
+	err := s.WithUserTx(ctx, userID, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, `
+			SELECT id, owner_user_id, workspace_id, workspace_name, column_id, column_label,
+			       hook_id, hook_name, task_id, action, status, session_id, summary, error_message, created_at, finished_at
+			FROM kanban_hook_runs
+			WHERE owner_user_id = $1 AND task_id = $2
+			ORDER BY created_at DESC
+			LIMIT $3
+		`, userID, taskID, limit)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var r KanbanHookRun
+			if err := rows.Scan(
+				&r.ID, &r.OwnerUserID, &r.WorkspaceID, &r.WorkspaceName, &r.ColumnID, &r.ColumnLabel,
+				&r.HookID, &r.HookName, &r.TaskID, &r.Action, &r.Status, &r.SessionID,
+				&r.Summary, &r.ErrorMessage, &r.CreatedAt, &r.FinishedAt,
+			); err != nil {
+				return err
+			}
+			out = append(out, r)
+		}
+		return rows.Err()
+	})
+	return out, err
+}
+
+func (s *Store) HasRecentHookRun(ctx context.Context, userID, taskID, workspaceID, columnID, hookID string, within time.Duration) (bool, error) {
+	if within <= 0 {
+		return false, nil
+	}
+	cutoff := time.Now().UTC().Add(-within)
+	var exists bool
+	err := s.WithUserTx(ctx, userID, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, `
+			SELECT EXISTS(
+				SELECT 1 FROM kanban_hook_runs
+				WHERE owner_user_id = $1
+				  AND task_id = $2
+				  AND workspace_id = $3
+				  AND column_id = $4
+				  AND hook_id = $5
+				  AND status <> 'skipped'
+				  AND created_at >= $6
+			)
+		`, userID, taskID, workspaceID, columnID, hookID, cutoff).Scan(&exists)
+	})
+	return exists, err
 }

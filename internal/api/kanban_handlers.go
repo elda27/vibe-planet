@@ -276,6 +276,7 @@ func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.hub.Events().Publish(p.User.ID, "task.created", task)
+	s.triggerKanbanColumnHooks(p.User.ID, nil, task, hookDispatchOptions{Source: "api"})
 	writeJSON(w, http.StatusCreated, task)
 }
 
@@ -420,6 +421,7 @@ func (s *Server) handleUpdateTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.hub.Events().Publish(p.User.ID, "task.updated", updated)
+	s.triggerKanbanColumnHooks(p.User.ID, &existing, updated, hookDispatchOptions{Source: "api"})
 	writeJSON(w, http.StatusOK, updated)
 }
 
@@ -437,12 +439,19 @@ func (s *Server) handleMoveTask(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid status")
 		return
 	}
-	updated, err := s.resources.MoveTask(r.Context(), p.User.ID, r.PathValue("id"), req.Status, req.Position)
+	taskID := r.PathValue("id")
+	before, _ := s.resources.GetTask(r.Context(), p.User.ID, taskID)
+	updated, err := s.resources.MoveTask(r.Context(), p.User.ID, taskID, req.Status, req.Position)
 	if err != nil {
 		handleStoreErr(w, err)
 		return
 	}
 	s.hub.Events().Publish(p.User.ID, "task.updated", updated)
+	if before.ID != "" {
+		s.triggerKanbanColumnHooks(p.User.ID, &before, updated, hookDispatchOptions{Source: "api"})
+	} else {
+		s.triggerKanbanColumnHooks(p.User.ID, nil, updated, hookDispatchOptions{Source: "api"})
+	}
 	writeJSON(w, http.StatusOK, updated)
 }
 
@@ -795,7 +804,7 @@ func (s *Server) handleCreateKanbanWorkspace(w http.ResponseWriter, r *http.Requ
 		writeError(w, http.StatusBadRequest, "invalid CEL filter: "+err.Error())
 		return
 	}
-	sanitizedCols, colErr := sanitizeKanbanColumns(req.Columns)
+	sanitizedCols, colErr := s.sanitizeKanbanColumnsForUser(r.Context(), p.User.ID, req.Columns)
 	if colErr != nil {
 		writeError(w, http.StatusBadRequest, colErr.Error())
 		return
@@ -864,7 +873,7 @@ func (s *Server) handleUpdateKanbanWorkspace(w http.ResponseWriter, r *http.Requ
 		next.GroupByParent = *patch.GroupByParent
 	}
 	if patch.Columns != nil {
-		sanitizedCols, colErr := sanitizeKanbanColumns(*patch.Columns)
+		sanitizedCols, colErr := s.sanitizeKanbanColumnsForUser(r.Context(), p.User.ID, *patch.Columns)
 		if colErr != nil {
 			writeError(w, http.StatusBadRequest, colErr.Error())
 			return
@@ -1055,6 +1064,7 @@ func (s *Server) handleSyncGitHubIssues(w http.ResponseWriter, r *http.Request) 
 		}
 
 		if cur, exists := byIssueNum[iss.Number]; exists {
+			beforeSync := cur
 			cur.Title = iss.Title
 			cur.Description = iss.Body
 			cur.Labels = labels
@@ -1081,6 +1091,7 @@ func (s *Server) handleSyncGitHubIssues(w http.ResponseWriter, r *http.Request) 
 			}
 			updatedCount++
 			synced = append(synced, upd)
+			s.triggerKanbanColumnHooks(p.User.ID, &beforeSync, upd, hookDispatchOptions{Source: "github_sync"})
 		} else {
 			newTask := store.Task{
 				ProjectID:         proj.ID,
@@ -1106,6 +1117,7 @@ func (s *Server) handleSyncGitHubIssues(w http.ResponseWriter, r *http.Request) 
 			}
 			importedCount++
 			synced = append(synced, created)
+			s.triggerKanbanColumnHooks(p.User.ID, nil, created, hookDispatchOptions{Source: "github_sync"})
 		}
 	}
 

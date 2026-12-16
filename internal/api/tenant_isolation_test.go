@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
 
 	"github.com/elda27/vibe-planet/internal/auth"
@@ -14,6 +15,7 @@ import (
 )
 
 type fakeTenantResourceStore struct {
+	mu               sync.RWMutex
 	agents           map[string]store.Agent
 	projects         map[string]store.Project
 	workspaces       map[string]store.Workspace
@@ -72,6 +74,8 @@ func newFakeTenantResourceStore() *fakeTenantResourceStore {
 }
 
 func (f *fakeTenantResourceStore) GetAgent(_ context.Context, userID, agentID string) (store.Agent, error) {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
 	a, ok := f.agents[agentID]
 	if !ok || a.OwnerUserID != userID {
 		return store.Agent{}, store.ErrNotFound
@@ -80,6 +84,8 @@ func (f *fakeTenantResourceStore) GetAgent(_ context.Context, userID, agentID st
 }
 
 func (f *fakeTenantResourceStore) ListAgents(_ context.Context, userID string) ([]store.Agent, error) {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
 	var out []store.Agent
 	for _, a := range f.agents {
 		if a.OwnerUserID == userID {
@@ -90,6 +96,8 @@ func (f *fakeTenantResourceStore) ListAgents(_ context.Context, userID string) (
 }
 
 func (f *fakeTenantResourceStore) GetProject(_ context.Context, userID, projectID string) (store.Project, error) {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
 	p, ok := f.projects[projectID]
 	if !ok || p.OwnerUserID != userID {
 		return store.Project{}, store.ErrNotFound
@@ -98,6 +106,8 @@ func (f *fakeTenantResourceStore) GetProject(_ context.Context, userID, projectI
 }
 
 func (f *fakeTenantResourceStore) ListProjects(_ context.Context, userID string) ([]store.Project, error) {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
 	var out []store.Project
 	for _, p := range f.projects {
 		if p.OwnerUserID == userID {
@@ -108,6 +118,8 @@ func (f *fakeTenantResourceStore) ListProjects(_ context.Context, userID string)
 }
 
 func (f *fakeTenantResourceStore) CreateProject(_ context.Context, userID string, p store.Project) (store.Project, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	p.ID = "proj-new"
 	p.OwnerUserID = userID
 	f.projects[p.ID] = p
@@ -115,6 +127,8 @@ func (f *fakeTenantResourceStore) CreateProject(_ context.Context, userID string
 }
 
 func (f *fakeTenantResourceStore) UpdateProject(_ context.Context, userID string, p store.Project) (store.Project, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.updateProjectCalls++
 	cur, ok := f.projects[p.ID]
 	if !ok || cur.OwnerUserID != userID {
@@ -132,6 +146,8 @@ func (f *fakeTenantResourceStore) UpdateProject(_ context.Context, userID string
 }
 
 func (f *fakeTenantResourceStore) GetWorkspace(_ context.Context, userID, workspaceID string) (store.Workspace, error) {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
 	ws, ok := f.workspaces[workspaceID]
 	if !ok || ws.OwnerUserID != userID {
 		return store.Workspace{}, store.ErrNotFound
@@ -140,6 +156,8 @@ func (f *fakeTenantResourceStore) GetWorkspace(_ context.Context, userID, worksp
 }
 
 func (f *fakeTenantResourceStore) GetAgentSession(_ context.Context, userID, sessionID string) (store.AgentSession, error) {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
 	s, ok := f.sessions[sessionID]
 	if !ok || s.OwnerUserID != userID {
 		return store.AgentSession{}, store.ErrNotFound
@@ -148,6 +166,8 @@ func (f *fakeTenantResourceStore) GetAgentSession(_ context.Context, userID, ses
 }
 
 func (f *fakeTenantResourceStore) ListTasks(_ context.Context, userID, projectID, status string) ([]store.Task, error) {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
 	var out []store.Task
 	for _, t := range f.tasks {
 		if t.OwnerUserID != userID {
@@ -165,6 +185,8 @@ func (f *fakeTenantResourceStore) ListTasks(_ context.Context, userID, projectID
 }
 
 func (f *fakeTenantResourceStore) GetTask(_ context.Context, userID, taskID string) (store.Task, error) {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
 	t, ok := f.tasks[taskID]
 	if !ok || t.OwnerUserID != userID {
 		return store.Task{}, store.ErrNotFound
@@ -173,6 +195,8 @@ func (f *fakeTenantResourceStore) GetTask(_ context.Context, userID, taskID stri
 }
 
 func (f *fakeTenantResourceStore) CreateTask(_ context.Context, userID string, t store.Task) (store.Task, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.createTaskCalls++
 	// Simulate PostgreSQL FK check bypassing RLS: any existing project ID would succeed at the FK layer.
 	if _, exists := f.projects[t.ProjectID]; !exists {
@@ -186,6 +210,8 @@ func (f *fakeTenantResourceStore) CreateTask(_ context.Context, userID string, t
 }
 
 func (f *fakeTenantResourceStore) UpdateTask(_ context.Context, userID string, t store.Task) (store.Task, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.updateTaskCalls++
 	cur, ok := f.tasks[t.ID]
 	if !ok || cur.OwnerUserID != userID {
@@ -197,6 +223,8 @@ func (f *fakeTenantResourceStore) UpdateTask(_ context.Context, userID string, t
 }
 
 func (f *fakeTenantResourceStore) MoveTask(_ context.Context, userID, taskID, status string, position int) (store.Task, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	t, ok := f.tasks[taskID]
 	if !ok || t.OwnerUserID != userID {
 		return store.Task{}, store.ErrNotFound
@@ -208,6 +236,8 @@ func (f *fakeTenantResourceStore) MoveTask(_ context.Context, userID, taskID, st
 }
 
 func (f *fakeTenantResourceStore) CreateReviewComment(_ context.Context, userID string, c store.ReviewComment) (store.ReviewComment, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.createCommentCalls++
 	c.ID = "comment-new"
 	c.OwnerUserID = userID
@@ -215,6 +245,8 @@ func (f *fakeTenantResourceStore) CreateReviewComment(_ context.Context, userID 
 }
 
 func (f *fakeTenantResourceStore) ListKanbanWorkspaces(_ context.Context, userID string) ([]store.KanbanWorkspace, error) {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
 	out := []store.KanbanWorkspace{}
 	for _, kw := range f.kanbanWorkspaces {
 		if kw.OwnerUserID == userID {
@@ -225,6 +257,8 @@ func (f *fakeTenantResourceStore) ListKanbanWorkspaces(_ context.Context, userID
 }
 
 func (f *fakeTenantResourceStore) GetKanbanWorkspace(_ context.Context, userID, workspaceID string) (store.KanbanWorkspace, error) {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
 	kw, ok := f.kanbanWorkspaces[workspaceID]
 	if !ok || kw.OwnerUserID != userID {
 		return store.KanbanWorkspace{}, store.ErrNotFound
@@ -233,6 +267,8 @@ func (f *fakeTenantResourceStore) GetKanbanWorkspace(_ context.Context, userID, 
 }
 
 func (f *fakeTenantResourceStore) CreateKanbanWorkspace(_ context.Context, userID string, kw store.KanbanWorkspace) (store.KanbanWorkspace, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.nextKWSeq++
 	kw.ID = fmt.Sprintf("kw-%d", f.nextKWSeq)
 	kw.OwnerUserID = userID
@@ -241,6 +277,8 @@ func (f *fakeTenantResourceStore) CreateKanbanWorkspace(_ context.Context, userI
 }
 
 func (f *fakeTenantResourceStore) UpdateKanbanWorkspace(_ context.Context, userID string, kw store.KanbanWorkspace) (store.KanbanWorkspace, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	cur, ok := f.kanbanWorkspaces[kw.ID]
 	if !ok || cur.OwnerUserID != userID {
 		return store.KanbanWorkspace{}, store.ErrNotFound
@@ -251,6 +289,8 @@ func (f *fakeTenantResourceStore) UpdateKanbanWorkspace(_ context.Context, userI
 }
 
 func (f *fakeTenantResourceStore) DeleteKanbanWorkspace(_ context.Context, userID, workspaceID string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	cur, ok := f.kanbanWorkspaces[workspaceID]
 	if !ok || cur.OwnerUserID != userID {
 		return store.ErrNotFound

@@ -20,11 +20,14 @@ import {
   Trash2,
   Wand2,
   X,
+  Zap,
 } from 'lucide-react';
 import {
   Agent,
   CELGenerateResponse,
   KanbanColumnConfig,
+  KanbanColumnHook,
+  KanbanColumnHookAction,
   KanbanWorkspace,
   Project,
   ProjectRemoteInfo,
@@ -66,6 +69,7 @@ export interface ResolvedKanbanColumn {
   color: ColumnColorName;
   accent: string;
   hidden: boolean;
+  hooks: KanbanColumnHook[];
 }
 
 export const COLUMN_COLOR_OPTIONS: { id: ColumnColorName; label: string; border: string; dot: string }[] = [
@@ -283,7 +287,7 @@ export function defaultColumnCEL(colId: string): string {
 export function resolveWorkspaceColumns(configured?: KanbanColumnConfig[]): ResolvedKanbanColumn[] {
   const defaultMap = new Map(DEFAULT_KANBAN_COLUMNS.map((c) => [c.id, c]));
   if (!configured || configured.length === 0) {
-    return DEFAULT_KANBAN_COLUMNS.map((c) => ({ ...c, hidden: false }));
+    return DEFAULT_KANBAN_COLUMNS.map((c) => ({ ...c, hidden: false, hooks: [] }));
   }
   const result: ResolvedKanbanColumn[] = [];
   const seen = new Set<string>();
@@ -309,10 +313,11 @@ export function resolveWorkspaceColumns(configured?: KanbanColumnConfig[]): Reso
       color,
       accent: borderClassForColor(color),
       hidden: Boolean(col.hidden),
+      hooks: Array.isArray(col.hooks) ? col.hooks : [],
     });
   }
   if (result.length === 0) {
-    return DEFAULT_KANBAN_COLUMNS.map((c) => ({ ...c, hidden: false }));
+    return DEFAULT_KANBAN_COLUMNS.map((c) => ({ ...c, hidden: false, hooks: [] }));
   }
   return result;
 }
@@ -324,6 +329,7 @@ interface EditableColumnRow {
   cel: string;
   color: ColumnColorName;
   hidden: boolean;
+  hooks: KanbanColumnHook[];
 }
 
 let rowKeySeq = 1;
@@ -340,7 +346,79 @@ function templateToEditableRows(templateId: WorkspaceTemplate['id']): EditableCo
     cel: c.cel,
     color: c.color,
     hidden: false,
+    hooks: [],
   }));
+}
+
+function nextHookId(existing: KanbanColumnHook[]): string {
+  const used = new Set(existing.map((h) => h.id));
+  for (let i = 1; i <= 999; i++) {
+    const cand = `hook_${i}`;
+    if (!used.has(cand)) return cand;
+  }
+  return `hook_${Date.now()}`;
+}
+
+function buildHookPreset(
+  preset: 'launch_review' | 'launch_agent' | 'shell' | 'update_task',
+  existing: KanbanColumnHook[]
+): KanbanColumnHook {
+  const id = nextHookId(existing);
+  switch (preset) {
+    case 'launch_review':
+      return {
+        id,
+        name: '自動コードレビュー',
+        enabled: true,
+        action: 'launch_review',
+        provider: 'codex',
+        reuse_workspace: true,
+        require_permission: false,
+        prompt:
+          '以下のタスクの変更差分 (git diff) をレビューし、バグ・セキュリティリスク・改善点を報告してください。\n\nタスク: {{task.title}}\n説明:\n{{task.description}}',
+        cooldown_sec: 60,
+        trigger_on_sync: false,
+      };
+    case 'launch_agent':
+      return {
+        id,
+        name: 'エージェント自動実行',
+        enabled: true,
+        action: 'launch_agent',
+        provider: 'claude',
+        reuse_workspace: false,
+        require_permission: false,
+        prompt: 'タスク「{{task.title}}」を実行してください。\n\n{{task.description}}',
+        cooldown_sec: 60,
+        trigger_on_sync: false,
+      };
+    case 'shell':
+      return {
+        id,
+        name: 'シェル検証・Plan実行',
+        enabled: true,
+        action: 'launch_agent',
+        provider: 'shell',
+        reuse_workspace: true,
+        require_permission: true,
+        prompt: 'git status && echo "Running checks for {{task.title}}"',
+        cooldown_sec: 60,
+        trigger_on_sync: false,
+      };
+    case 'update_task':
+      return {
+        id,
+        name: 'タグ・メモ自動更新',
+        enabled: true,
+        action: 'update_task',
+        add_labels: [],
+        remove_labels: [],
+        set_status: '',
+        set_automation_note: '',
+        cooldown_sec: 60,
+        trigger_on_sync: false,
+      };
+  }
 }
 
 function nextNeutralStateId(existing: EditableColumnRow[]): string {
@@ -425,6 +503,7 @@ export function KanbanWorkspaceModal({
   const [columns, setColumns] = useState<EditableColumnRow[]>([]);
   const [activeTemplateId, setActiveTemplateId] = useState<WorkspaceTemplate['id'] | ''>('agent_automation');
   const [activeColHelperKey, setActiveColHelperKey] = useState<string | null>(null);
+  const [expandedHooksKey, setExpandedHooksKey] = useState<string | null>(null);
   const [projectPrompt, setProjectPrompt] = useState('');
   const [projectCelNotice, setProjectCelNotice] = useState('');
   const [generatingProjectCel, setGeneratingProjectCel] = useState(false);
@@ -482,6 +561,7 @@ export function KanbanWorkspaceModal({
           cel: c.cel,
           color: c.color,
           hidden: c.hidden,
+          hooks: Array.isArray(c.hooks) ? c.hooks.map((h) => ({ ...h })) : [],
         }))
       );
     } else {
@@ -497,6 +577,7 @@ export function KanbanWorkspaceModal({
       setColumns(templateToEditableRows('agent_automation'));
     }
     setActiveColHelperKey(null);
+    setExpandedHooksKey(null);
     setShowBoardCelHelper(false);
     setProjectPrompt('');
     setProjectCelNotice('');
@@ -706,6 +787,7 @@ export function KanbanWorkspaceModal({
         cel: `status == "${id}"`,
         color,
         hidden: false,
+        hooks: [],
       },
     ]);
   };
@@ -722,8 +804,39 @@ export function KanbanWorkspaceModal({
         cel: preset.cel,
         color: preset.color,
         hidden: false,
+        hooks: [],
       },
     ]);
+  };
+
+  const addHookToColumn = (colIdx: number, preset: 'launch_review' | 'launch_agent' | 'shell' | 'update_task') => {
+    setColumns((prev) =>
+      prev.map((c, i) => {
+        if (i !== colIdx) return c;
+        return { ...c, hooks: [...c.hooks, buildHookPreset(preset, c.hooks)] };
+      })
+    );
+  };
+
+  const updateHookInColumn = (colIdx: number, hookIdx: number, patch: Partial<KanbanColumnHook>) => {
+    setColumns((prev) =>
+      prev.map((c, i) => {
+        if (i !== colIdx) return c;
+        return {
+          ...c,
+          hooks: c.hooks.map((h, hi) => (hi === hookIdx ? { ...h, ...patch } : h)),
+        };
+      })
+    );
+  };
+
+  const removeHookFromColumn = (colIdx: number, hookIdx: number) => {
+    setColumns((prev) =>
+      prev.map((c, i) => {
+        if (i !== colIdx) return c;
+        return { ...c, hooks: c.hooks.filter((_, hi) => hi !== hookIdx) };
+      })
+    );
   };
 
   const handleColIdChange = (idx: number, rawNextId: string) => {
@@ -766,13 +879,25 @@ export function KanbanWorkspaceModal({
       group_by_parent: groupByParent,
       columns: columns.map((c) => {
         const cleanId = c.id.trim();
-        return {
+        const colOut: KanbanColumnConfig = {
           id: cleanId,
           label: c.label.trim() || cleanId,
           cel: (c.cel || '').trim(),
           color: c.color,
           hidden: Boolean(c.hidden),
         };
+        if (c.hooks.length > 0) {
+          colOut.hooks = c.hooks.map((h) => ({
+            ...h,
+            name: h.name.trim() || h.id,
+            prompt: (h.prompt || '').trim(),
+            model: (h.model || '').trim(),
+            agent_id: (h.agent_id || '').trim(),
+            set_status: (h.set_status || '').trim(),
+            set_automation_note: (h.set_automation_note || '').trim(),
+          }));
+        }
+        return colOut;
       }),
     });
   };
@@ -1342,6 +1467,337 @@ export function KanbanWorkspaceModal({
                           }
                           compact
                         />
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Per-column on_enter Hooks editor */}
+                  <div className="pt-1.5 border-t border-slate-800/80 space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <button
+                        type="button"
+                        data-testid={`workspace-col-hooks-toggle-${testKey}`}
+                        onClick={() =>
+                          setExpandedHooksKey((prev) => (prev === col.rowKey ? null : col.rowKey))
+                        }
+                        className="inline-flex items-center gap-1.5 text-[11px] text-amber-300 hover:text-amber-200"
+                      >
+                        {expandedHooksKey === col.rowKey ? (
+                          <ChevronDown className="w-3 h-3" />
+                        ) : (
+                          <ChevronRight className="w-3 h-3" />
+                        )}
+                        <Zap className="w-3 h-3" />
+                        <span>カラム進入時 Hooks</span>
+                        <span className="font-mono px-1.5 py-0.2 rounded-full bg-amber-500/15 border border-amber-500/35 text-[10px]">
+                          {col.hooks.filter((h) => h.enabled).length}/{col.hooks.length}
+                        </span>
+                      </button>
+                      <span className="text-[10px] text-slate-500">
+                        タスクがこのカラムに入ったときに自動発火
+                      </span>
+                    </div>
+
+                    {expandedHooksKey === col.rowKey && (
+                      <div className="space-y-2 pl-2 border-l-2 border-amber-500/30">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="text-[10px] text-slate-400">プリセット追加:</span>
+                          <button
+                            type="button"
+                            data-testid={`workspace-col-hook-preset-launch_review-${testKey}`}
+                            onClick={() => addHookToColumn(idx, 'launch_review')}
+                            className="px-2 py-0.5 rounded bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 text-[11px] text-amber-200"
+                          >
+                            + 自動コードレビュー
+                          </button>
+                          <button
+                            type="button"
+                            data-testid={`workspace-col-hook-preset-launch_agent-${testKey}`}
+                            onClick={() => addHookToColumn(idx, 'launch_agent')}
+                            className="px-2 py-0.5 rounded bg-indigo-500/15 hover:bg-indigo-500/25 border border-indigo-500/40 text-[11px] text-indigo-200"
+                          >
+                            + エージェント自動実行
+                          </button>
+                          <button
+                            type="button"
+                            data-testid={`workspace-col-hook-preset-shell-${testKey}`}
+                            onClick={() => addHookToColumn(idx, 'shell')}
+                            className="px-2 py-0.5 rounded bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/40 text-[11px] text-emerald-200"
+                          >
+                            + シェル検証 / Plan
+                          </button>
+                          <button
+                            type="button"
+                            data-testid={`workspace-col-hook-preset-update_task-${testKey}`}
+                            onClick={() => addHookToColumn(idx, 'update_task')}
+                            className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[11px] text-slate-200"
+                          >
+                            + タグ・メモ自動更新
+                          </button>
+                        </div>
+
+                        {col.hooks.length === 0 ? (
+                          <div className="text-[11px] text-slate-500 py-1">
+                            Hook は未設定です。上のプリセットから追加してください。
+                          </div>
+                        ) : (
+                          col.hooks.map((hook, hIdx) => {
+                            const isSessionAction =
+                              hook.action === 'launch_review' || hook.action === 'launch_agent';
+                            return (
+                              <div
+                                key={hook.id}
+                                data-testid={`workspace-col-hook-${testKey}-${hIdx}`}
+                                className="p-2.5 rounded-lg bg-slate-900/90 border border-slate-800 space-y-2"
+                              >
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <label className="inline-flex items-center gap-1 text-[11px] text-slate-300 cursor-pointer shrink-0">
+                                    <input
+                                      type="checkbox"
+                                      checked={hook.enabled}
+                                      onChange={(e) =>
+                                        updateHookInColumn(idx, hIdx, { enabled: e.target.checked })
+                                      }
+                                    />
+                                    有効
+                                  </label>
+                                  <input
+                                    value={hook.name}
+                                    onChange={(e) =>
+                                      updateHookInColumn(idx, hIdx, { name: e.target.value })
+                                    }
+                                    placeholder="Hook名"
+                                    className="flex-1 min-w-[120px] bg-slate-950 border border-slate-700 rounded px-2 py-1 text-xs text-white"
+                                  />
+                                  <select
+                                    value={hook.action}
+                                    onChange={(e) =>
+                                      updateHookInColumn(idx, hIdx, {
+                                        action: e.target.value as KanbanColumnHookAction,
+                                      })
+                                    }
+                                    className="bg-slate-950 border border-slate-700 rounded px-2 py-1 text-xs text-slate-200"
+                                  >
+                                    <option value="launch_review">自動レビュー発火 (launch_review)</option>
+                                    <option value="launch_agent">エージェント実行 (launch_agent)</option>
+                                    <option value="update_task">タスク自動更新 (update_task)</option>
+                                  </select>
+                                  <button
+                                    type="button"
+                                    onClick={() => removeHookFromColumn(idx, hIdx)}
+                                    className="p-1 rounded text-slate-400 hover:text-rose-400 hover:bg-rose-950/60"
+                                    title="この Hook を削除"
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5" />
+                                  </button>
+                                </div>
+
+                                {isSessionAction ? (
+                                  <div className="space-y-2">
+                                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                                      <div>
+                                        <label className="block text-[10px] text-slate-400 mb-0.5">
+                                          Provider
+                                        </label>
+                                        <select
+                                          data-testid="hook-provider-select"
+                                          value={hook.provider || ''}
+                                          onChange={(e) =>
+                                            updateHookInColumn(idx, hIdx, { provider: e.target.value })
+                                          }
+                                          className="w-full bg-slate-950 border border-slate-700 rounded px-2 py-1 text-xs text-slate-200"
+                                        >
+                                          <option value="">タスク設定を引き継ぐ</option>
+                                          <option value="claude">claude</option>
+                                          <option value="codex">codex</option>
+                                          <option value="agy">agy (Antigravity)</option>
+                                          <option value="opencode">opencode</option>
+                                          <option value="copilot">copilot</option>
+                                          <option value="shell">shell</option>
+                                        </select>
+                                      </div>
+                                      <div>
+                                        <label className="block text-[10px] text-slate-400 mb-0.5">
+                                          実行 Agent（任意）
+                                        </label>
+                                        <select
+                                          value={hook.agent_id || ''}
+                                          onChange={(e) =>
+                                            updateHookInColumn(idx, hIdx, { agent_id: e.target.value })
+                                          }
+                                          className="w-full bg-slate-950 border border-slate-700 rounded px-2 py-1 text-xs text-slate-200"
+                                        >
+                                          <option value="">Auto（プロジェクト既定）</option>
+                                          {agents
+                                            .filter((a) => a.status !== 'revoked')
+                                            .map((a) => (
+                                              <option key={a.id} value={a.id}>
+                                                {a.name}
+                                              </option>
+                                            ))}
+                                        </select>
+                                      </div>
+                                      <div>
+                                        <label className="block text-[10px] text-slate-400 mb-0.5">
+                                          Model（任意）
+                                        </label>
+                                        <input
+                                          value={hook.model || ''}
+                                          onChange={(e) =>
+                                            updateHookInColumn(idx, hIdx, { model: e.target.value })
+                                          }
+                                          placeholder="例: gpt-5.3-codex / sonnet"
+                                          className="w-full bg-slate-950 border border-slate-700 rounded px-2 py-1 text-xs font-mono text-slate-200"
+                                        />
+                                      </div>
+                                    </div>
+                                    <div>
+                                      <label className="block text-[10px] text-slate-400 mb-0.5">
+                                        プロンプト / コマンドテンプレート（変数: {'{{task.title}}'}, {'{{task.description}}'}, {'{{column.label}}'}, {'{{project.name}}'}）
+                                      </label>
+                                      <textarea
+                                        rows={2}
+                                        data-testid="hook-prompt-input"
+                                        value={hook.prompt || ''}
+                                        onChange={(e) =>
+                                          updateHookInColumn(idx, hIdx, { prompt: e.target.value })
+                                        }
+                                        placeholder="空欄の場合は既定のレビュー/実行プロンプトを使用"
+                                        className="w-full bg-slate-950 border border-slate-700 rounded px-2.5 py-1.5 text-xs text-slate-100"
+                                      />
+                                    </div>
+                                  </div>
+                                ) : (
+                                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                                    <div>
+                                      <label className="block text-[10px] text-slate-400 mb-0.5">
+                                        追加するタグ（カンマ区切り）
+                                      </label>
+                                      <input
+                                        value={(hook.add_labels || []).join(', ')}
+                                        onChange={(e) =>
+                                          updateHookInColumn(idx, hIdx, {
+                                            add_labels: e.target.value
+                                              .split(',')
+                                              .map((s) => s.trim())
+                                              .filter(Boolean),
+                                          })
+                                        }
+                                        placeholder="例: reviewed, triaged"
+                                        className="w-full bg-slate-950 border border-slate-700 rounded px-2 py-1 text-xs text-slate-200"
+                                      />
+                                    </div>
+                                    <div>
+                                      <label className="block text-[10px] text-slate-400 mb-0.5">
+                                        除外するタグ（カンマ区切り）
+                                      </label>
+                                      <input
+                                        value={(hook.remove_labels || []).join(', ')}
+                                        onChange={(e) =>
+                                          updateHookInColumn(idx, hIdx, {
+                                            remove_labels: e.target.value
+                                              .split(',')
+                                              .map((s) => s.trim())
+                                              .filter(Boolean),
+                                          })
+                                        }
+                                        placeholder="例: needs-triage"
+                                        className="w-full bg-slate-950 border border-slate-700 rounded px-2 py-1 text-xs text-slate-200"
+                                      />
+                                    </div>
+                                    <div>
+                                      <label className="block text-[10px] text-slate-400 mb-0.5">
+                                        遷移先状態ID（任意）
+                                      </label>
+                                      <input
+                                        value={hook.set_status || ''}
+                                        onChange={(e) =>
+                                          updateHookInColumn(idx, hIdx, { set_status: e.target.value })
+                                        }
+                                        placeholder="例: needs_attention"
+                                        className="w-full bg-slate-950 border border-slate-700 rounded px-2 py-1 text-xs font-mono text-slate-200"
+                                      />
+                                    </div>
+                                    <div>
+                                      <label className="block text-[10px] text-slate-400 mb-0.5">
+                                        自動化メモ（任意）
+                                      </label>
+                                      <input
+                                        value={hook.set_automation_note || ''}
+                                        onChange={(e) =>
+                                          updateHookInColumn(idx, hIdx, {
+                                            set_automation_note: e.target.value,
+                                          })
+                                        }
+                                        placeholder="例: レビュー対象として自動分類"
+                                        className="w-full bg-slate-950 border border-slate-700 rounded px-2 py-1 text-xs text-slate-200"
+                                      />
+                                    </div>
+                                  </div>
+                                )}
+
+                                <div className="flex flex-wrap items-center gap-3 text-[11px] text-slate-400 pt-0.5">
+                                  {isSessionAction && (
+                                    <>
+                                      <label className="inline-flex items-center gap-1 cursor-pointer">
+                                        <input
+                                          type="checkbox"
+                                          checked={Boolean(hook.reuse_workspace)}
+                                          onChange={(e) =>
+                                            updateHookInColumn(idx, hIdx, {
+                                              reuse_workspace: e.target.checked,
+                                            })
+                                          }
+                                        />
+                                        既存 Worktree 再利用
+                                      </label>
+                                      <label className="inline-flex items-center gap-1 cursor-pointer">
+                                        <input
+                                          type="checkbox"
+                                          checked={Boolean(hook.require_permission)}
+                                          onChange={(e) =>
+                                            updateHookInColumn(idx, hIdx, {
+                                              require_permission: e.target.checked,
+                                            })
+                                          }
+                                        />
+                                        承認ゲート必須
+                                      </label>
+                                    </>
+                                  )}
+                                  <label className="inline-flex items-center gap-1 cursor-pointer">
+                                    <input
+                                      type="checkbox"
+                                      data-testid="hook-trigger-on-sync"
+                                      checked={Boolean(hook.trigger_on_sync)}
+                                      onChange={(e) =>
+                                        updateHookInColumn(idx, hIdx, {
+                                          trigger_on_sync: e.target.checked,
+                                        })
+                                      }
+                                    />
+                                    GitHub同期時にも発火
+                                  </label>
+                                  <label className="inline-flex items-center gap-1 ml-auto">
+                                    <span>クールダウン(秒)</span>
+                                    <input
+                                      type="number"
+                                      min={0}
+                                      max={86400}
+                                      value={hook.cooldown_sec ?? 60}
+                                      onChange={(e) =>
+                                        updateHookInColumn(idx, hIdx, {
+                                          cooldown_sec: Math.max(0, parseInt(e.target.value || '0', 10) || 0),
+                                        })
+                                      }
+                                      className="w-16 bg-slate-950 border border-slate-700 rounded px-1.5 py-0.5 text-xs font-mono text-slate-200"
+                                    />
+                                  </label>
+                                </div>
+                              </div>
+                            );
+                          })
+                        )}
                       </div>
                     )}
                   </div>

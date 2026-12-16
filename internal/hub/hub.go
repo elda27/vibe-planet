@@ -59,6 +59,9 @@ type Hub struct {
 	popMu         sync.Mutex
 	popChallenges map[string]popChallenge
 	popTickets    map[string]popTicket
+
+	hookMu           sync.RWMutex
+	onTaskTransition func(userID string, before, after store.Task)
 }
 
 type popChallenge struct {
@@ -84,6 +87,21 @@ func NewHub(st *store.Store) *Hub {
 
 func (h *Hub) Events() *EventBroker       { return h.events }
 func (h *Hub) Terminals() *TerminalBroker { return h.terminals }
+
+func (h *Hub) SetTaskTransitionCallback(fn func(userID string, before, after store.Task)) {
+	h.hookMu.Lock()
+	h.onTaskTransition = fn
+	h.hookMu.Unlock()
+}
+
+func (h *Hub) notifyTaskTransition(userID string, before, after store.Task) {
+	h.hookMu.RLock()
+	fn := h.onTaskTransition
+	h.hookMu.RUnlock()
+	if fn != nil {
+		fn(userID, before, after)
+	}
+}
 
 const (
 	maxPendingPoPChallenges = 4096
@@ -456,6 +474,7 @@ func (h *Hub) applyTaskAutomationTransition(ctx context.Context, ts taskAutomati
 	if err != nil {
 		return
 	}
+	before := t
 
 	switch sessionStatus {
 	case "running":
@@ -466,6 +485,7 @@ func (h *Hub) applyTaskAutomationTransition(ctx context.Context, ts taskAutomati
 		t.AutomationNote = ""
 		if updated, err := ts.UpdateTask(ctx, userID, t); err == nil {
 			h.events.Publish(userID, "task.updated", updated)
+			h.notifyTaskTransition(userID, before, updated)
 		}
 	case "waiting_permission":
 		note := extractSessionPayloadNote(payload, "エージェントが承認・回答待ちです")
@@ -476,6 +496,7 @@ func (h *Hub) applyTaskAutomationTransition(ctx context.Context, ts taskAutomati
 		}
 		if updated, err := ts.UpdateTask(ctx, userID, t); err == nil {
 			h.events.Publish(userID, "task.updated", updated)
+			h.notifyTaskTransition(userID, before, updated)
 		}
 	case "completed":
 		summary := extractSessionPayloadNote(payload, "Agent completed attempt and is ready for review")
@@ -487,6 +508,7 @@ func (h *Hub) applyTaskAutomationTransition(ctx context.Context, ts taskAutomati
 		}
 		if updated, err := ts.UpdateTask(ctx, userID, t); err == nil {
 			h.events.Publish(userID, "task.updated", updated)
+			h.notifyTaskTransition(userID, before, updated)
 		}
 	case "failed":
 		note := extractSessionPayloadNote(payload, "エージェント実行が失敗しました（未処理）")
@@ -498,6 +520,7 @@ func (h *Hub) applyTaskAutomationTransition(ctx context.Context, ts taskAutomati
 		}
 		if updated, err := ts.UpdateTask(ctx, userID, t); err == nil {
 			h.events.Publish(userID, "task.updated", updated)
+			h.notifyTaskTransition(userID, before, updated)
 		}
 	case "cancelled":
 		note := extractSessionPayloadNote(payload, "エージェント実行が中断されました（未処理）")
@@ -509,6 +532,7 @@ func (h *Hub) applyTaskAutomationTransition(ctx context.Context, ts taskAutomati
 		}
 		if updated, err := ts.UpdateTask(ctx, userID, t); err == nil {
 			h.events.Publish(userID, "task.updated", updated)
+			h.notifyTaskTransition(userID, before, updated)
 		}
 	}
 }
