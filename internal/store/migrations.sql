@@ -462,3 +462,70 @@ BEGIN
     END IF;
 END
 $$;
+
+-- User Notifications (tenant-isolated via RLS)
+CREATE TABLE IF NOT EXISTS notifications (
+    id            TEXT PRIMARY KEY,
+    owner_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    kind          TEXT NOT NULL,
+    severity      TEXT NOT NULL DEFAULT 'info',
+    title         TEXT NOT NULL,
+    body          TEXT NOT NULL DEFAULT '',
+    session_id    TEXT NOT NULL DEFAULT '',
+    task_id       TEXT NOT NULL DEFAULT '',
+    agent_id      TEXT NOT NULL DEFAULT '',
+    url           TEXT NOT NULL DEFAULT '/',
+    metadata      JSONB NOT NULL DEFAULT '{}'::JSONB,
+    read_at       TIMESTAMPTZ,
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_notifications_owner_created ON notifications(owner_user_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_notifications_owner_unread ON notifications(owner_user_id, read_at) WHERE read_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_notifications_owner_session ON notifications(owner_user_id, session_id) WHERE session_id <> '';
+
+DO $$
+BEGIN
+    ALTER TABLE notifications ENABLE ROW LEVEL SECURITY;
+    ALTER TABLE notifications FORCE ROW LEVEL SECURITY;
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_policies WHERE schemaname = current_schema() AND tablename = 'notifications' AND policyname = 'tenant_isolation'
+    ) THEN
+        CREATE POLICY tenant_isolation ON notifications
+            USING (current_setting('app.bypass_rls', true) = 'on' OR owner_user_id = current_setting('app.current_user_id', true))
+            WITH CHECK (current_setting('app.bypass_rls', true) = 'on' OR owner_user_id = current_setting('app.current_user_id', true));
+    END IF;
+END
+$$;
+
+-- Web Push Subscriptions (RFC 8291 / VAPID, tenant-isolated via RLS)
+CREATE TABLE IF NOT EXISTS push_subscriptions (
+    id            TEXT PRIMARY KEY,
+    owner_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    endpoint      TEXT NOT NULL,
+    p256dh        TEXT NOT NULL,
+    auth_secret   TEXT NOT NULL,
+    user_agent    TEXT NOT NULL DEFAULT '',
+    device_label  TEXT NOT NULL DEFAULT '',
+    last_used_at  TIMESTAMPTZ,
+    last_error    TEXT NOT NULL DEFAULT '',
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at    TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    UNIQUE (owner_user_id, endpoint)
+);
+
+CREATE INDEX IF NOT EXISTS idx_push_subscriptions_owner ON push_subscriptions(owner_user_id, updated_at DESC);
+
+DO $$
+BEGIN
+    ALTER TABLE push_subscriptions ENABLE ROW LEVEL SECURITY;
+    ALTER TABLE push_subscriptions FORCE ROW LEVEL SECURITY;
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_policies WHERE schemaname = current_schema() AND tablename = 'push_subscriptions' AND policyname = 'tenant_isolation'
+    ) THEN
+        CREATE POLICY tenant_isolation ON push_subscriptions
+            USING (current_setting('app.bypass_rls', true) = 'on' OR owner_user_id = current_setting('app.current_user_id', true))
+            WITH CHECK (current_setting('app.bypass_rls', true) = 'on' OR owner_user_id = current_setting('app.current_user_id', true));
+    END IF;
+END
+$$;
