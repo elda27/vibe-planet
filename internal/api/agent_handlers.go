@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"strings"
 	"time"
@@ -50,6 +51,14 @@ func buildEnrollmentCommands(relayURL, mtlsURL, caSHA, name, rawTok string) (for
 // zero-friction copy-pasteable pairing commands for the user's machine.
 func (s *Server) handleCreateEnrollmentToken(w http.ResponseWriter, r *http.Request) {
 	p, _ := auth.PrincipalFrom(r.Context())
+	if err := s.auth.RequirePrivilegedMFA(p); err != nil {
+		writeError(w, http.StatusForbidden, err.Error())
+		return
+	}
+	if err := s.auth.RequireRecentReauth(p); err != nil {
+		writeError(w, http.StatusForbidden, err.Error())
+		return
+	}
 	var req struct {
 		Name         string   `json:"name"`
 		AllowedRoots []string `json:"allowed_roots"`
@@ -72,12 +81,12 @@ func (s *Server) handleCreateEnrollmentToken(w http.ResponseWriter, r *http.Requ
 		writeError(w, http.StatusInternalServerError, "generate enrollment token")
 		return
 	}
-	rec, err := s.store.CreateEnrollmentToken(r.Context(), p.User.ID, name, vpcrypto.SHA256Hex(rawTok), req.AllowedRoots, ttl)
+	rec, err := s.sec.CreateEnrollmentToken(r.Context(), p.User.ID, name, vpcrypto.SHA256Hex(rawTok), req.AllowedRoots, ttl)
 	if err != nil {
 		handleStoreErr(w, err)
 		return
 	}
-	s.store.RecordAudit(r.Context(), p.User.ID, "user", "agent.enrollment_token.create", "enrollment_token", rec.ID, s.clientIP(r), map[string]any{"name": name})
+	s.recordAudit(r.Context(), p.User.ID, "user", "agent.enrollment_token.create", "enrollment_token", rec.ID, s.clientIP(r), map[string]any{"name": name})
 
 	relayURL := s.cfg.AgentRelayURL
 	if relayURL == "" {
@@ -118,6 +127,7 @@ func (s *Server) handleListEnrollmentTokens(w http.ResponseWriter, r *http.Reque
 func (s *Server) handleAgentEnroll(w http.ResponseWriter, r *http.Request) {
 	ip := s.clientIP(r)
 	if !s.auth.AllowAttempt("agent-enroll:"+ip, 15, 10*time.Minute) {
+		slog.Warn("security: rate limit exceeded", "action", "agent_enroll", "ip", ip)
 		writeError(w, http.StatusTooManyRequests, "too many enrollment attempts")
 		return
 	}
@@ -140,16 +150,23 @@ func (s *Server) handleAgentEnroll(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "token and csr_pem are required")
 		return
 	}
+	if !strings.HasPrefix(req.Token, "vpe_") || len(req.Token) < 20 {
+		slog.Warn("security: malformed enrollment token rejected", "ip", ip)
+		writeError(w, http.StatusUnauthorized, "enrollment token is invalid, expired, or already used")
+		return
+	}
 
 	agentID := uuid.NewString()
-	tokRec, err := s.store.ConsumeEnrollmentToken(r.Context(), vpcrypto.SHA256Hex(req.Token), agentID)
+	tokRec, err := s.sec.ConsumeEnrollmentToken(r.Context(), vpcrypto.SHA256Hex(req.Token), agentID)
 	if err != nil {
+		slog.Warn("security: enrollment token rejected", "ip", ip)
 		writeError(w, http.StatusUnauthorized, "enrollment token is invalid, expired, or already used")
 		return
 	}
 
 	certPEM, ident, err := s.ca.SignAgentCSR([]byte(req.CSRPEM), tokRec.OwnerUserID, agentID, s.auth.AgentCertTTL())
 	if err != nil {
+		slog.Warn("security: invalid agent CSR rejected", "ip", ip, "error", err)
 		writeError(w, http.StatusBadRequest, "invalid CSR: "+err.Error())
 		return
 	}
@@ -165,7 +182,7 @@ func (s *Server) handleAgentEnroll(w http.ResponseWriter, r *http.Request) {
 		roots = req.AllowedRoots
 	}
 
-	agentRec, certRec, err := s.store.CreateEnrolledAgent(r.Context(), store.Agent{
+	agentRec, certRec, err := s.sec.CreateEnrolledAgent(r.Context(), store.Agent{
 		ID:             agentID,
 		OwnerUserID:    tokRec.OwnerUserID,
 		Name:           name,
@@ -193,7 +210,7 @@ func (s *Server) handleAgentEnroll(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.store.RecordAudit(r.Context(), tokRec.OwnerUserID, "agent", "agent.enrolled", "agent", agentID, ip, map[string]any{
+	s.recordAudit(r.Context(), tokRec.OwnerUserID, "agent", "agent.enrolled", "agent", agentID, ip, map[string]any{
 		"name":      agentRec.Name,
 		"spiffe_id": certRec.SPIFFEID,
 		"serial":    certRec.SerialHex,
@@ -227,6 +244,7 @@ func (s *Server) handleAgentEnroll(w http.ResponseWriter, r *http.Request) {
 // handleAgentChallenge issues a fresh random nonce for X.509 Proof-of-Possession over Cloudflare Tunnel.
 func (s *Server) handleAgentChallenge(w http.ResponseWriter, r *http.Request) {
 	if !s.auth.AllowAttempt("agent-challenge:"+s.clientIP(r), 60, time.Minute) {
+		slog.Warn("security: rate limit exceeded", "action", "agent_challenge", "ip", s.clientIP(r))
 		writeError(w, http.StatusTooManyRequests, "rate limit exceeded")
 		return
 	}
@@ -244,7 +262,9 @@ func (s *Server) handleAgentChallenge(w http.ResponseWriter, r *http.Request) {
 // handleAgentPoP verifies a CA-signed X.509 client certificate + signature + revocation state
 // and issues a single-use 60s ticket to upgrade to WSS or renew the certificate through Cloudflare Tunnel.
 func (s *Server) handleAgentPoP(w http.ResponseWriter, r *http.Request) {
-	if !s.auth.AllowAttempt("agent-pop:"+s.clientIP(r), 60, time.Minute) {
+	ip := s.clientIP(r)
+	if !s.auth.AllowAttempt("agent-pop:"+ip, 60, time.Minute) {
+		slog.Warn("security: rate limit exceeded", "action", "agent_pop", "ip", ip)
 		writeError(w, http.StatusTooManyRequests, "rate limit exceeded")
 		return
 	}
@@ -258,11 +278,13 @@ func (s *Server) handleAgentPoP(w http.ResponseWriter, r *http.Request) {
 	}
 	nonce, ok := s.hub.ConsumePoPChallenge(req.ChallengeID)
 	if !ok {
+		slog.Warn("security: pop verification failed", "reason", "invalid_challenge", "ip", ip)
 		writeError(w, http.StatusUnauthorized, "challenge expired or invalid")
 		return
 	}
 	cert, ident, err := s.ca.VerifyClientCertPEM([]byte(req.ClientCertPEM))
 	if err != nil {
+		slog.Warn("security: pop verification failed", "reason", "invalid_cert", "ip", ip)
 		writeError(w, http.StatusUnauthorized, "invalid client certificate: "+err.Error())
 		return
 	}
@@ -272,10 +294,12 @@ func (s *Server) handleAgentPoP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := vpcrypto.VerifyChallengeSignature(cert, nonce, sig); err != nil {
+		slog.Warn("security: pop verification failed", "reason", "bad_signature", "agent_id", ident.AgentID, "ip", ip)
 		writeError(w, http.StatusUnauthorized, "proof-of-possession signature failed")
 		return
 	}
-	if err := s.store.CheckActiveCertificate(r.Context(), ident.UserID, ident.AgentID, ident.SerialHex); err != nil {
+	if err := s.sec.CheckActiveCertificate(r.Context(), ident.UserID, ident.AgentID, ident.SerialHex); err != nil {
+		slog.Warn("security: pop verification failed", "reason", "cert_revoked", "agent_id", ident.AgentID, "ip", ip)
 		writeError(w, http.StatusUnauthorized, "certificate revoked or agent disabled")
 		return
 	}
@@ -290,13 +314,16 @@ func (s *Server) handleAgentPoP(w http.ResponseWriter, r *http.Request) {
 // authenticateAgentRequest verifies either a native TLS 1.3 mTLS client certificate (preferred!)
 // or a single-use X.509 Proof-of-Possession ticket (for Cloudflare Tunnel).
 func (s *Server) authenticateAgentRequest(r *http.Request) (ident vpcrypto.AgentIdentity, mode string, ok bool) {
+	ip := s.clientIP(r)
 	// 1. Native TLS 1.3 mTLS PeerCertificate
 	if r.TLS != nil && len(r.TLS.PeerCertificates) > 0 {
 		id, err := s.ca.VerifyClientCert(r.TLS.PeerCertificates[0])
 		if err != nil {
+			slog.Warn("security: mtls verification failed", "reason", "invalid_cert", "ip", ip)
 			return vpcrypto.AgentIdentity{}, "", false
 		}
-		if err := s.store.CheckActiveCertificate(r.Context(), id.UserID, id.AgentID, id.SerialHex); err != nil {
+		if err := s.sec.CheckActiveCertificate(r.Context(), id.UserID, id.AgentID, id.SerialHex); err != nil {
+			slog.Warn("security: mtls verification failed", "reason", "cert_revoked", "agent_id", id.AgentID, "ip", ip)
 			return vpcrypto.AgentIdentity{}, "", false
 		}
 		return id, "mtls", true
@@ -310,14 +337,17 @@ func (s *Server) authenticateAgentRequest(r *http.Request) (ident vpcrypto.Agent
 	if ticket != "" {
 		id, valid := s.hub.ConsumePoPTicket(ticket)
 		if !valid {
+			slog.Warn("security: pop ticket verification failed", "reason", "invalid_ticket", "ip", ip)
 			return vpcrypto.AgentIdentity{}, "", false
 		}
-		if err := s.store.CheckActiveCertificate(r.Context(), id.UserID, id.AgentID, id.SerialHex); err != nil {
+		if err := s.sec.CheckActiveCertificate(r.Context(), id.UserID, id.AgentID, id.SerialHex); err != nil {
+			slog.Warn("security: pop ticket verification failed", "reason", "cert_revoked", "agent_id", id.AgentID, "ip", ip)
 			return vpcrypto.AgentIdentity{}, "", false
 		}
 		return id, "tunnel_pop", true
 	}
 
+	slog.Warn("security: mtls/pop authentication missing credentials", "path", r.URL.Path, "ip", ip)
 	return vpcrypto.AgentIdentity{}, "", false
 }
 
@@ -463,13 +493,13 @@ func (s *Server) handleRevokeAgent(w http.ResponseWriter, r *http.Request) {
 	if !readJSON(w, r, &req) {
 		return
 	}
-	if err := s.store.RevokeAgent(r.Context(), p.User.ID, agentID, strings.TrimSpace(req.Reason)); err != nil {
+	if err := s.sec.RevokeAgent(r.Context(), p.User.ID, agentID, strings.TrimSpace(req.Reason)); err != nil {
 		handleStoreErr(w, err)
 		return
 	}
-	// Immediately drop active WebSocket!
+	// Immediately drop active WebSocket and attached PTY streams!
 	s.hub.KickAgent(p.User.ID, agentID)
-	s.store.RecordAudit(r.Context(), p.User.ID, "user", "agent.revoked", "agent", agentID, s.clientIP(r), map[string]any{"reason": req.Reason})
+	s.recordAudit(r.Context(), p.User.ID, "user", "agent.revoked", "agent", agentID, s.clientIP(r), map[string]any{"reason": req.Reason})
 	s.hub.Events().Publish(p.User.ID, "agent.status", map[string]any{"agent_id": agentID, "status": "revoked"})
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
@@ -478,10 +508,10 @@ func (s *Server) handleDeleteAgent(w http.ResponseWriter, r *http.Request) {
 	p, _ := auth.PrincipalFrom(r.Context())
 	agentID := r.PathValue("id")
 	s.hub.KickAgent(p.User.ID, agentID)
-	if err := s.store.DeleteAgent(r.Context(), p.User.ID, agentID); err != nil {
+	if err := s.sec.DeleteAgent(r.Context(), p.User.ID, agentID); err != nil {
 		handleStoreErr(w, err)
 		return
 	}
-	s.store.RecordAudit(r.Context(), p.User.ID, "user", "agent.deleted", "agent", agentID, s.clientIP(r), nil)
+	s.recordAudit(r.Context(), p.User.ID, "user", "agent.deleted", "agent", agentID, s.clientIP(r), nil)
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }

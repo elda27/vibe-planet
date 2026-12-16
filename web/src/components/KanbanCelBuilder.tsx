@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react';
-import { Sparkles, Tag, Wand2 } from 'lucide-react';
+import { BookOpen, ExternalLink, Sparkles, Tag, Wand2 } from 'lucide-react';
 import { CELGenerateResponse, Task, apiFetch } from '../api/client';
 import { buildCELFromSelections, suggestCELPresetsFromTasks } from '../utils/cel';
 
@@ -123,7 +123,19 @@ export function KanbanCelBuilder({ tasks, value, onChange, compact = false }: Pr
           <span className="inline-flex items-center gap-1.5 text-xs font-medium text-indigo-300">
             <Sparkles className="w-3.5 h-3.5" /> CEL 自動生成（自然言語 / タグビルダー）
           </span>
-          {explanation && <span className="text-[11px] text-emerald-300 truncate">{explanation}</span>}
+          <div className="flex items-center gap-2 min-w-0">
+            {explanation && <span className="text-[11px] text-emerald-300 truncate">{explanation}</span>}
+            <a
+              href="/docs/cel.html"
+              target="_blank"
+              rel="noreferrer"
+              className="inline-flex items-center gap-1 text-[11px] text-slate-400 hover:text-indigo-300 shrink-0"
+            >
+              <BookOpen className="w-3 h-3" />
+              <span>式リファレンス</span>
+              <ExternalLink className="w-2.5 h-2.5" />
+            </a>
+          </div>
         </div>
         <div className="flex gap-2">
           <input

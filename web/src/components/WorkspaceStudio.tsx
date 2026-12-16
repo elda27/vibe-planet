@@ -25,6 +25,7 @@ import {
   LiveEvent,
   ReviewComment,
   SessionEvent,
+  TerminalSession,
   Workspace,
   apiFetch,
 } from '../api/client';
@@ -109,6 +110,47 @@ export function WorkspaceStudio({ workspace, taskId, initialSessionId, initialTa
   const [selectedFile, setSelectedFile] = useState('');
   const [fileContent, setFileContent] = useState('');
   const [fileDirty, setFileDirty] = useState(false);
+
+  // Persistent workspace terminal state (stays mounted once opened, reattaches across reloads)
+  const [terminalMounted, setTerminalMounted] = useState(initialTab === 'terminal');
+  const [terminalLookupDone, setTerminalLookupDone] = useState(false);
+  const [workspaceTerminalId, setWorkspaceTerminalId] = useState('');
+
+  useEffect(() => {
+    setTerminalMounted(initialTab === 'terminal');
+    setTerminalLookupDone(false);
+    setWorkspaceTerminalId('');
+  }, [workspace.id, initialTab]);
+
+  useEffect(() => {
+    if (tab === 'terminal') {
+      setTerminalMounted(true);
+    }
+  }, [tab]);
+
+  useEffect(() => {
+    if (!terminalMounted || terminalLookupDone) return;
+    let cancelled = false;
+    apiFetch<{ terminals: TerminalSession[] }>('/api/v1/terminals')
+      .then((res) => {
+        if (cancelled) return;
+        const match = (res.terminals || []).find((t) => t.workspace_id === workspace.id);
+        if (match) {
+          setWorkspaceTerminalId(match.terminal_id);
+        }
+      })
+      .catch(() => {
+        // ignore and open fresh terminal
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setTerminalLookupDone(true);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [terminalMounted, terminalLookupDone, workspace.id]);
 
   const loadSessions = useCallback(async () => {
     try {
@@ -1070,8 +1112,20 @@ export function WorkspaceStudio({ workspace, taskId, initialSessionId, initialTa
         </div>
       )}
 
-      {/* TAB 3: INTERACTIVE PTY TERMINAL */}
-      {tab === 'terminal' && <TerminalPane workspaceId={workspace.id} className="min-h-[340px]" />}
+      {/* TAB 3: INTERACTIVE PTY TERMINAL (kept mounted once opened so running shell survives tab switches) */}
+      {terminalMounted && terminalLookupDone && (
+        <div className={tab === 'terminal' ? 'flex-1 flex flex-col min-h-0' : 'hidden'}>
+          <TerminalPane
+            workspaceId={workspace.id}
+            terminalId={workspaceTerminalId || undefined}
+            persist
+            syncGeneration={syncGeneration}
+            active={tab === 'terminal'}
+            onTerminalIdChange={setWorkspaceTerminalId}
+            className="min-h-[340px]"
+          />
+        </div>
+      )}
 
       {/* TAB 4: WORKSPACE FILE EXPLORER & EDITOR */}
       {tab === 'files' && (

@@ -5,6 +5,7 @@ import (
 	"testing"
 )
 
+// @owasp ASVS-V15-04
 func TestBuildProviderLoginCommand(t *testing.T) {
 	tests := []struct {
 		provider string
@@ -100,5 +101,24 @@ func TestHeadlessLoginEnv(t *testing.T) {
 	}
 	if !hasNoBrowser {
 		t.Error("expected NO_BROWSER=1 in headless login env")
+	}
+}
+
+// @owasp ASVS-V15-04
+func TestBuildProviderCommandAllowlistRejectsArbitraryProvider(t *testing.T) {
+	// Explicit allowed providers return fixed binary + argument arrays
+	for _, prov := range []string{"claude", "codex", "agy", "gemini", "opencode", "copilot", "shell"} {
+		bin, args, _ := buildProviderCommand(prov, "", "", "hello; rm -rf /", "", "")
+		if bin == "" || len(args) == 0 {
+			t.Fatalf("expected allowed provider %q to build a command, got bin=%q args=%v", prov, bin, args)
+		}
+	}
+
+	// Unlisted/arbitrary providers must NEVER fall through to shell execution
+	for _, bad := range []string{"python3", "bash", "/bin/sh", "evil;id", "", "unknown-cli"} {
+		bin, args, _ := buildProviderCommand(bad, "", "", "whoami", "", "")
+		if bin != "" || len(args) != 0 {
+			t.Fatalf("expected unlisted provider %q to be rejected, got bin=%q args=%v", bad, bin, args)
+		}
 	}
 }

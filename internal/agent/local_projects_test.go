@@ -254,3 +254,66 @@ trust_level = "trusted"
 		}
 	}
 }
+
+func TestParseGitDefaultRemoteAndInspectGitRemote(t *testing.T) {
+	// 1. Branch-configured remote takes precedence over origin
+	cfgBranchRemote := []byte(`
+[remote "origin"]
+	url = https://github.com/fork/repo.git
+[remote "upstream"]
+	url = https://github.com/org/repo.git
+[branch "main"]
+	remote = upstream
+	merge = refs/heads/main
+`)
+	remName, remURL := parseGitDefaultRemote(cfgBranchRemote, "main")
+	if remName != "upstream" || remURL != "https://github.com/org/repo.git" {
+		t.Fatalf("expected upstream remote for main branch, got name=%q url=%q", remName, remURL)
+	}
+
+	// 2. Falls back to origin when branch has no explicit remote
+	remName, remURL = parseGitDefaultRemote(cfgBranchRemote, "develop")
+	if remName != "origin" || remURL != "https://github.com/fork/repo.git" {
+		t.Fatalf("expected origin fallback, got name=%q url=%q", remName, remURL)
+	}
+
+	// 3. Falls back to first remote when origin does not exist
+	cfgCustomOnly := []byte(`
+[remote "gitlab"]
+	url = git@gitlab.com:team/app.git
+`)
+	remName, remURL = parseGitDefaultRemote(cfgCustomOnly, "main")
+	if remName != "gitlab" || remURL != "git@gitlab.com:team/app.git" {
+		t.Fatalf("expected gitlab fallback, got name=%q url=%q", remName, remURL)
+	}
+
+	// 4. InspectGitRemote validates allowed roots and strips credentials
+	tmp := t.TempDir()
+	repoDir := filepath.Join(tmp, "allowed", "my-repo")
+	gitDir := filepath.Join(repoDir, ".git")
+	if err := os.MkdirAll(gitDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(gitDir, "HEAD"), []byte("ref: refs/heads/main\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(gitDir, "config"), []byte("[remote \"origin\"]\n\turl = https://secret_token@github.com/acme/my-repo.git\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	d := &Daemon{allowedRoots: []string{filepath.Join(tmp, "allowed")}}
+	res, err := d.InspectGitRemote(hub.GitRemoteParams{RepoPath: repoDir})
+	if err != nil {
+		t.Fatalf("InspectGitRemote failed: %v", err)
+	}
+	if !res.IsGitRepo || res.RemoteName != "origin" || res.RepoURL != "https://github.com/acme/my-repo.git" || res.DefaultBranch != "main" {
+		t.Fatalf("unexpected InspectGitRemote result: %+v", res)
+	}
+
+	// Disallowed path outside allowed_roots must fail
+	outsideDir := filepath.Join(tmp, "outside")
+	_ = os.MkdirAll(outsideDir, 0o755)
+	if _, err := d.InspectGitRemote(hub.GitRemoteParams{RepoPath: outsideDir}); err == nil {
+		t.Fatalf("expected error for repo_path outside allowed_roots")
+	}
+}

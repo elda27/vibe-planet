@@ -2,12 +2,14 @@ package api
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 
 	"github.com/elda27/vibe-planet/internal/auth"
+	"github.com/elda27/vibe-planet/internal/hub"
 	"github.com/elda27/vibe-planet/internal/store"
 )
 
@@ -249,6 +251,7 @@ func TestKanbanGitHubSyncUpsertsAndResolvesParents(t *testing.T) {
 
 	srv := newTestServer(t)
 	srv.githubAPIBaseURL = ghServer.URL
+	srv.githubHTTPClient = ghServer.Client()
 	fs := newFakeTenantResourceStore()
 	srv.resources = fs
 	authed := srv.authedMux()
@@ -308,5 +311,367 @@ func TestKanbanGitHubSyncUpsertsAndResolvesParents(t *testing.T) {
 	_ = json.Unmarshal(rec2.Body.Bytes(), &res2)
 	if res2.Imported != 0 || res2.Updated != 3 {
 		t.Fatalf("expected 0 imported and 3 updated on re-sync, got %+v", res2)
+	}
+}
+
+// @owasp OWASP-A01-02, OWASP-A05-04, ASVS-V02-03, ASVS-V08-05
+func TestKanbanWorkspaceProjectCELAggregationAndValidation(t *testing.T) {
+	srv := newTestServer(t)
+	fs := newFakeTenantResourceStore()
+	// Add multiple projects for Alice and another matching-named project for Bob (tenant isolation check)
+	fs.projects["proj-alice-web"] = store.Project{
+		ID:              "proj-alice-web",
+		OwnerUserID:     "user-alice",
+		AgentID:         "agent-alice",
+		Name:            "acme-web",
+		RepoPath:        "/workspace/acme/web",
+		RepoURL:         "https://github.com/acme/web.git",
+		DefaultBranch:   "main",
+		DefaultProvider: "agy",
+	}
+	fs.projects["proj-alice-api"] = store.Project{
+		ID:              "proj-alice-api",
+		OwnerUserID:     "user-alice",
+		AgentID:         "agent-alice",
+		Name:            "acme-api",
+		RepoPath:        "/workspace/acme/api",
+		RepoURL:         "https://github.com/acme/api.git",
+		DefaultBranch:   "main",
+		DefaultProvider: "claude",
+	}
+	fs.projects["proj-bob-acme"] = store.Project{
+		ID:              "proj-bob-acme",
+		OwnerUserID:     "user-bob",
+		AgentID:         "agent-bob",
+		Name:            "acme-secret",
+		RepoPath:        "/workspace/acme/secret",
+		RepoURL:         "https://github.com/acme/secret.git",
+		DefaultBranch:   "main",
+		DefaultProvider: "agy",
+	}
+	fs.tasks["task-alice-web"] = store.Task{
+		ID:          "task-alice-web",
+		OwnerUserID: "user-alice",
+		ProjectID:   "proj-alice-web",
+		Title:       "Acme Web Bug",
+		Status:      "todo",
+		Priority:    "high",
+		Labels:      []string{"bug"},
+	}
+	fs.tasks["task-alice-api"] = store.Task{
+		ID:          "task-alice-api",
+		OwnerUserID: "user-alice",
+		ProjectID:   "proj-alice-api",
+		Title:       "Acme API Feature",
+		Status:      "in_progress",
+		Priority:    "medium",
+		Labels:      []string{"feature"},
+	}
+	fs.tasks["task-bob-acme"] = store.Task{
+		ID:          "task-bob-acme",
+		OwnerUserID: "user-bob",
+		ProjectID:   "proj-bob-acme",
+		Title:       "Bob Secret Task",
+		Status:      "todo",
+		Priority:    "urgent",
+		Labels:      []string{"bug"},
+	}
+	fs.kanbanWorkspaces["kw-bob"] = store.KanbanWorkspace{
+		ID:          "kw-bob",
+		OwnerUserID: "user-bob",
+		Name:        "Bob Workspace",
+		ProjectCEL:  `name.startsWith("acme-")`,
+	}
+
+	srv.resources = fs
+	authed := srv.authedMux()
+
+	doReq := func(method, path, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, path, bytes.NewBufferString(body))
+		req = req.WithContext(auth.WithPrincipal(req.Context(), alicePrincipal()))
+		rec := httptest.NewRecorder()
+		authed.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. Invalid project_cel is rejected with 400
+	recBad := doReq(http.MethodPost, "/api/v1/kanban/workspaces", `{
+		"name": "Bad Project CEL",
+		"project_cel": "name.startsWith("
+	}`)
+	if recBad.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid project_cel, got %d body=%s", recBad.Code, recBad.Body.String())
+	}
+
+	// 2. Non-boolean project_cel is rejected with 400
+	recNonBool := doReq(http.MethodPost, "/api/v1/kanban/workspaces", `{
+		"name": "Non-bool Project CEL",
+		"project_cel": "name"
+	}`)
+	if recNonBool.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for non-bool project_cel, got %d body=%s", recNonBool.Code, recNonBool.Body.String())
+	}
+
+	// 3. Create workspace with project_cel matching Alice's two acme-* projects only
+	recCreate := doReq(http.MethodPost, "/api/v1/kanban/workspaces", `{
+		"name": "Acme Platform",
+		"project_cel": "name.startsWith(\"acme-\")",
+		"filter_cel": ""
+	}`)
+	if recCreate.Code != http.StatusCreated {
+		t.Fatalf("expected 201 creating project-CEL workspace, got %d body=%s", recCreate.Code, recCreate.Body.String())
+	}
+	var created store.KanbanWorkspace
+	if err := json.Unmarshal(recCreate.Body.Bytes(), &created); err != nil {
+		t.Fatalf("decode created workspace: %v", err)
+	}
+	if created.ProjectCEL != `name.startsWith("acme-")` {
+		t.Fatalf("expected project_cel persisted, got %q", created.ProjectCEL)
+	}
+	if len(created.MatchedProjectIDs) != 2 {
+		t.Fatalf("expected 2 matched alice projects, got %v", created.MatchedProjectIDs)
+	}
+	for _, pid := range created.MatchedProjectIDs {
+		if pid == "proj-bob-acme" || pid == "proj-alice" {
+			t.Fatalf("unexpected project ID %q in matched_project_ids=%v", pid, created.MatchedProjectIDs)
+		}
+	}
+
+	// 4. List tasks aggregated by kanban_workspace_id returns ONLY tasks in matched projects
+	recTasks := doReq(http.MethodGet, "/api/v1/tasks?kanban_workspace_id="+created.ID, "")
+	if recTasks.Code != http.StatusOK {
+		t.Fatalf("expected 200 listing workspace-aggregated tasks, got %d body=%s", recTasks.Code, recTasks.Body.String())
+	}
+	var tasksResp struct {
+		Tasks             []store.Task `json:"tasks"`
+		MatchedProjectIDs []string     `json:"matched_project_ids"`
+	}
+	if err := json.Unmarshal(recTasks.Body.Bytes(), &tasksResp); err != nil {
+		t.Fatalf("decode tasks response: %v", err)
+	}
+	if len(tasksResp.Tasks) != 2 {
+		t.Fatalf("expected 2 tasks aggregated across acme-web and acme-api, got %d: %+v", len(tasksResp.Tasks), tasksResp.Tasks)
+	}
+	for _, tk := range tasksResp.Tasks {
+		if tk.ID != "task-alice-web" && tk.ID != "task-alice-api" {
+			t.Fatalf("unexpected task %q returned for Acme Platform workspace", tk.ID)
+		}
+	}
+
+	// 5. Cross-tenant kanban_workspace_id is rejected with 404
+	recCross := doReq(http.MethodGet, "/api/v1/tasks?kanban_workspace_id=kw-bob", "")
+	if recCross.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for cross-tenant kanban_workspace_id, got %d body=%s", recCross.Code, recCross.Body.String())
+	}
+
+	// 6. Update project_cel narrows matched projects & invalid project_cel is rejected
+	recBadUpd := doReq(http.MethodPut, "/api/v1/kanban/workspaces/"+created.ID, `{"project_cel":"unknown_ident == 1"}`)
+	if recBadUpd.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 updating invalid project_cel, got %d body=%s", recBadUpd.Code, recBadUpd.Body.String())
+	}
+	recUpd := doReq(http.MethodPut, "/api/v1/kanban/workspaces/"+created.ID, `{"project_cel":"repo == \"acme/web\""}`)
+	if recUpd.Code != http.StatusOK {
+		t.Fatalf("expected 200 updating project_cel, got %d body=%s", recUpd.Code, recUpd.Body.String())
+	}
+	var updated store.KanbanWorkspace
+	if err := json.Unmarshal(recUpd.Body.Bytes(), &updated); err != nil {
+		t.Fatalf("decode updated workspace: %v", err)
+	}
+	if len(updated.MatchedProjectIDs) != 1 || updated.MatchedProjectIDs[0] != "proj-alice-web" {
+		t.Fatalf("expected only proj-alice-web matched after update, got %v", updated.MatchedProjectIDs)
+	}
+
+	// 7. Project CEL auto-generation endpoint (target: "project")
+	recGen := doReq(http.MethodPost, "/api/v1/kanban/cel/generate", `{
+		"target": "project",
+		"prompt": "acme- で始まるプロジェクト",
+		"available_projects": ["acme-web", "acme-api", "Alice Repo"]
+	}`)
+	if recGen.Code != http.StatusOK {
+		t.Fatalf("expected 200 generating project CEL, got %d body=%s", recGen.Code, recGen.Body.String())
+	}
+	var genResp struct {
+		CEL string `json:"cel"`
+	}
+	if err := json.Unmarshal(recGen.Body.Bytes(), &genResp); err != nil {
+		t.Fatalf("decode project CEL generate response: %v", err)
+	}
+	if genResp.CEL == "" {
+		t.Fatalf("expected non-empty generated project CEL, got %+v", genResp)
+	}
+}
+
+type fakeGitRemoteRPC struct {
+	remotes map[string]hub.GitRemoteResult
+}
+
+func (f *fakeGitRemoteRPC) Call(_ context.Context, _, _, method string, params any, out any) error {
+	if method != "git.remote" {
+		return nil
+	}
+	p, ok := params.(hub.GitRemoteParams)
+	if !ok {
+		return nil
+	}
+	if res, found := f.remotes[p.RepoPath]; found {
+		if ptr, ok := out.(*hub.GitRemoteResult); ok {
+			*ptr = res
+		}
+	}
+	return nil
+}
+
+// @owasp OWASP-A01-02, OWASP-A05-04, ASVS-V02-03, ASVS-V08-05
+func TestKanbanWorkspaceMultiProjectPerColumnCELAndAutoRemotes(t *testing.T) {
+	srv := newTestServer(t)
+	fs := newFakeTenantResourceStore()
+	fs.projects["proj-alice-1"] = store.Project{
+		ID:            "proj-alice-1",
+		OwnerUserID:   "user-alice",
+		AgentID:       "agent-alice",
+		Name:          "vibe-planet",
+		RepoPath:      "/workspace/vibe-planet",
+		RepoURL:       "https://github.com/elda27/vibe-planet.git",
+		DefaultBranch: "main",
+	}
+	fs.projects["proj-alice-2"] = store.Project{
+		ID:            "proj-alice-2",
+		OwnerUserID:   "user-alice",
+		AgentID:       "agent-alice",
+		Name:          "vibe-agent",
+		RepoPath:      "/workspace/vibe-agent",
+		RepoURL:       "", // Missing repo_url -> should auto-read via git.remote RPC
+		DefaultBranch: "",
+	}
+	fs.tasks["task-a1"] = store.Task{
+		ID:          "task-a1",
+		OwnerUserID: "user-alice",
+		ProjectID:   "proj-alice-1",
+		Title:       "Planet task",
+		Status:      "todo",
+		Priority:    "urgent",
+		Labels:      []string{"bug"},
+	}
+	fs.tasks["task-a2"] = store.Task{
+		ID:          "task-a2",
+		OwnerUserID: "user-alice",
+		ProjectID:   "proj-alice-2",
+		Title:       "Agent task",
+		Status:      "in_progress",
+		Priority:    "medium",
+		Labels:      []string{"feature"},
+	}
+	fs.tasks["task-other"] = store.Task{
+		ID:          "task-other",
+		OwnerUserID: "user-alice",
+		ProjectID:   "proj-alice",
+		Title:       "Other unselected project task",
+		Status:      "todo",
+		Priority:    "low",
+	}
+
+	srv.resources = fs
+	srv.rpc = &fakeGitRemoteRPC{
+		remotes: map[string]hub.GitRemoteResult{
+			"/workspace/vibe-agent": {
+				IsGitRepo:     true,
+				RemoteName:    "origin",
+				RepoURL:       "git@github.com:elda27/vibe-agent.git",
+				DefaultBranch: "main",
+			},
+		},
+	}
+	authed := srv.authedMux()
+
+	doReq := func(method, path, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, path, bytes.NewBufferString(body))
+		req = req.WithContext(auth.WithPrincipal(req.Context(), alicePrincipal()))
+		rec := httptest.NewRecorder()
+		authed.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. Invalid per-column CEL is rejected with 400
+	recBadColCEL := doReq(http.MethodPost, "/api/v1/kanban/workspaces", `{
+		"name": "Bad Column CEL",
+		"project_ids": ["proj-alice-1"],
+		"columns": [
+			{"id": "todo", "label": "Todo", "cel": "status =="}
+		]
+	}`)
+	if recBadColCEL.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid column CEL, got %d body=%s", recBadColCEL.Code, recBadColCEL.Body.String())
+	}
+
+	// 2. Cross-tenant project ID in project_ids is rejected with 400
+	recCrossProj := doReq(http.MethodPost, "/api/v1/kanban/workspaces", `{
+		"name": "Cross Tenant Multi",
+		"project_ids": ["proj-alice-1", "proj-bob"]
+	}`)
+	if recCrossProj.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for cross-tenant project_ids, got %d body=%s", recCrossProj.Code, recCrossProj.Body.String())
+	}
+
+	// 3. Create multi-project workspace with custom & subset columns (deleted default columns + per-column CEL)
+	recCreate := doReq(http.MethodPost, "/api/v1/kanban/workspaces", `{
+		"name": "Vibe Suite",
+		"project_ids": ["proj-alice-1", "proj-alice-2"],
+		"columns": [
+			{"id": "urgent_bugs", "label": "Urgent Bugs", "cel": "priority == \"urgent\" && \"bug\" in labels"},
+			{"id": "in_progress", "label": "Active", "cel": "status == \"in_progress\""}
+		]
+	}`)
+	if recCreate.Code != http.StatusCreated {
+		t.Fatalf("expected 201 creating multi-project workspace, got %d body=%s", recCreate.Code, recCreate.Body.String())
+	}
+	var created store.KanbanWorkspace
+	if err := json.Unmarshal(recCreate.Body.Bytes(), &created); err != nil {
+		t.Fatalf("decode created workspace: %v", err)
+	}
+	if len(created.ProjectIDs) != 2 || len(created.MatchedProjectIDs) != 2 {
+		t.Fatalf("expected 2 project_ids and 2 matched_project_ids, got %+v", created)
+	}
+	if len(created.Columns) != 2 || created.Columns[0].ID != "urgent_bugs" || created.Columns[0].CEL != `priority == "urgent" && "bug" in labels` {
+		t.Fatalf("expected 2 custom/per-column CEL columns preserved, got %+v", created.Columns)
+	}
+
+	// 4. Listing tasks for this workspace aggregates only the 2 selected projects
+	recTasks := doReq(http.MethodGet, "/api/v1/tasks?kanban_workspace_id="+created.ID, "")
+	if recTasks.Code != http.StatusOK {
+		t.Fatalf("expected 200 listing tasks, got %d body=%s", recTasks.Code, recTasks.Body.String())
+	}
+	var tasksResp struct {
+		Tasks []store.Task `json:"tasks"`
+	}
+	_ = json.Unmarshal(recTasks.Body.Bytes(), &tasksResp)
+	if len(tasksResp.Tasks) != 2 {
+		t.Fatalf("expected 2 tasks from selected projects, got %d: %+v", len(tasksResp.Tasks), tasksResp.Tasks)
+	}
+
+	// 5. Auto-resolve project default remotes via POST /api/v1/projects/remotes
+	recRemotes := doReq(http.MethodPost, "/api/v1/projects/remotes", `{
+		"project_ids": ["proj-alice-1", "proj-alice-2", "proj-bob"]
+	}`)
+	if recRemotes.Code != http.StatusOK {
+		t.Fatalf("expected 200 resolving project remotes, got %d body=%s", recRemotes.Code, recRemotes.Body.String())
+	}
+	var remResp struct {
+		Remotes map[string]resolvedProjectRemote `json:"remotes"`
+	}
+	if err := json.Unmarshal(recRemotes.Body.Bytes(), &remResp); err != nil {
+		t.Fatalf("decode remotes: %v", err)
+	}
+	if _, leaked := remResp.Remotes["proj-bob"]; leaked {
+		t.Fatalf("cross-tenant project remote leaked: %+v", remResp.Remotes)
+	}
+	if remResp.Remotes["proj-alice-1"].GitHubRepo != "elda27/vibe-planet" {
+		t.Fatalf("unexpected remote for proj-alice-1: %+v", remResp.Remotes["proj-alice-1"])
+	}
+	if remResp.Remotes["proj-alice-2"].GitHubRepo != "elda27/vibe-agent" || remResp.Remotes["proj-alice-2"].Source != "git_remote" {
+		t.Fatalf("expected agent git.remote resolution for proj-alice-2, got %+v", remResp.Remotes["proj-alice-2"])
+	}
+	// Verify resolved repo_url was persisted back to project store
+	if fs.projects["proj-alice-2"].RepoURL != "git@github.com:elda27/vibe-agent.git" {
+		t.Fatalf("expected resolved repo_url persisted on project, got %q", fs.projects["proj-alice-2"].RepoURL)
 	}
 }

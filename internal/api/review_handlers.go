@@ -92,7 +92,25 @@ func (s *Server) handleAgentGitChanges(w http.ResponseWriter, r *http.Request) {
 	if workDir == "" && len(ag.AllowedRoots) > 0 {
 		workDir = strings.TrimSpace(ag.AllowedRoots[0])
 	}
-	if workDir == "" {
+
+	rawTouched := r.URL.Query()["touched_path"]
+	var touchedPaths []string
+	if len(rawTouched) > 0 {
+		seen := make(map[string]bool, len(rawTouched))
+		for _, raw := range rawTouched {
+			tp := strings.TrimSpace(raw)
+			if tp == "" || seen[tp] {
+				continue
+			}
+			seen[tp] = true
+			touchedPaths = append(touchedPaths, tp)
+			if len(touchedPaths) >= 64 {
+				break
+			}
+		}
+	}
+
+	if workDir == "" && len(touchedPaths) == 0 {
 		writeError(w, http.StatusBadRequest, "work_dir query parameter is required")
 		return
 	}
@@ -102,6 +120,7 @@ func (s *Server) handleAgentGitChanges(w http.ResponseWriter, r *http.Request) {
 	var res hub.GitReviewChangesResult
 	if err := s.callAgentRPC(ctx, p.User.ID, ag.ID, "git.review_changes", hub.GitReviewChangesParams{
 		WorktreePath: workDir,
+		TouchedPaths: touchedPaths,
 	}, &res); err != nil {
 		handleStoreErr(w, err)
 		return
@@ -110,12 +129,18 @@ func (s *Server) handleAgentGitChanges(w http.ResponseWriter, r *http.Request) {
 	reviewCfg, err := s.getUserReviewSettings(r.Context(), p.User.ID)
 	if err == nil {
 		filterCfg := reviewCfg.FilterConfig()
-		for i := range res.Files {
-			dec := reviewfilter.Evaluate(filterCfg, res.Files[i].Path, res.Files[i].IsNew)
-			res.Files[i].Blocked = dec.Blocked
-			res.Files[i].BlockCategory = dec.Category
-			res.Files[i].BlockReason = dec.Reason
-			res.Files[i].BlockRule = dec.Rule
+		annotateFiles := func(files []hub.GitReviewFile) {
+			for i := range files {
+				dec := reviewfilter.Evaluate(filterCfg, files[i].Path, files[i].IsNew)
+				files[i].Blocked = dec.Blocked
+				files[i].BlockCategory = dec.Category
+				files[i].BlockReason = dec.Reason
+				files[i].BlockRule = dec.Rule
+			}
+		}
+		annotateFiles(res.Files)
+		for i := range res.Repos {
+			annotateFiles(res.Repos[i].Files)
 		}
 	}
 

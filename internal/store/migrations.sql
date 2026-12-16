@@ -387,11 +387,13 @@ CREATE INDEX IF NOT EXISTS idx_tasks_github_issue
     ON tasks (owner_user_id, project_id, github_repo, github_issue_number)
     WHERE github_issue_number > 0;
 
--- Kanban Workspaces (Saved board views with CEL filters, column customization, and parent issue grouping)
+-- Kanban Workspaces (Saved board views with project-containment CEL, task CEL filters, column customization, and parent issue grouping)
 CREATE TABLE IF NOT EXISTS kanban_workspaces (
     id              TEXT PRIMARY KEY,
     owner_user_id   TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     project_id      TEXT NOT NULL DEFAULT '',
+    project_ids     TEXT[] NOT NULL DEFAULT ARRAY[]::TEXT[],
+    project_cel     TEXT NOT NULL DEFAULT '',
     name            TEXT NOT NULL,
     description     TEXT NOT NULL DEFAULT '',
     github_repo     TEXT NOT NULL DEFAULT '',
@@ -402,6 +404,9 @@ CREATE TABLE IF NOT EXISTS kanban_workspaces (
     created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+ALTER TABLE kanban_workspaces ADD COLUMN IF NOT EXISTS project_cel TEXT NOT NULL DEFAULT '';
+ALTER TABLE kanban_workspaces ADD COLUMN IF NOT EXISTS project_ids TEXT[] NOT NULL DEFAULT ARRAY[]::TEXT[];
 
 CREATE INDEX IF NOT EXISTS idx_kanban_workspaces_owner ON kanban_workspaces(owner_user_id, position, created_at);
 

@@ -139,20 +139,52 @@ func buildSyntheticNewFilePatch(repoRoot, rel string) (patch string, adds int, i
 	return b.String(), len(lines), false, false
 }
 
-// GitReviewChanges lists all modified, staged, deleted, renamed, and untracked files
-// along with unified diffs suitable for code-highlighted review in the chat UI.
-func (d *Daemon) GitReviewChanges(ctx context.Context, p hub.GitReviewChangesParams) (hub.GitReviewChangesResult, error) {
-	repoRoot, isRepo, err := d.resolveGitRepoRoot(ctx, p.WorktreePath)
-	if err != nil {
-		return hub.GitReviewChangesResult{}, err
+// resolveGitRepoRootForCandidate resolves the containing Git repository root for a
+// candidate path (which may be a file, a deleted file inside an existing parent dir,
+// or a relative path resolved against baseWorkDir). Every inspected directory is
+// validated against allowed_roots.
+func (d *Daemon) resolveGitRepoRootForCandidate(ctx context.Context, baseWorkDir, candidate string) (string, bool) {
+	c := strings.TrimSpace(candidate)
+	if c == "" {
+		return "", false
 	}
-	if !isRepo {
-		return hub.GitReviewChangesResult{
-			IsGitRepo: false,
-			Files:     []hub.GitReviewFile{},
-		}, nil
+	if !filepath.IsAbs(c) {
+		base := strings.TrimSpace(baseWorkDir)
+		if base == "" && len(d.allowedRoots) > 0 {
+			base = strings.TrimSpace(d.allowedRoots[0])
+		}
+		if base == "" {
+			return "", false
+		}
+		c = filepath.Join(base, c)
+	}
+	c = filepath.Clean(c)
+
+	// Walk up to find the nearest existing directory (e.g. file path or deleted file).
+	dir := c
+	for depth := 0; depth < 8; depth++ {
+		if fi, err := os.Stat(dir); err == nil {
+			if fi.IsDir() {
+				break
+			}
+			dir = filepath.Dir(dir)
+			break
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return "", false
+		}
+		dir = parent
 	}
 
+	root, isRepo, err := d.resolveGitRepoRoot(ctx, dir)
+	if err != nil || !isRepo || root == "" {
+		return "", false
+	}
+	return root, true
+}
+
+func (d *Daemon) gitReviewChangesForRepoRoot(ctx context.Context, repoRoot string) (hub.GitReviewChangesResult, error) {
 	branch, _ := runGit(ctx, repoRoot, "rev-parse", "--abbrev-ref", "HEAD")
 	branch = strings.TrimSpace(branch)
 	if branch == "HEAD" || branch == "" {
@@ -247,6 +279,88 @@ func (d *Daemon) GitReviewChanges(ctx context.Context, p hub.GitReviewChangesPar
 		Branch:    branch,
 		Files:     files,
 	}, nil
+}
+
+// GitReviewChanges lists all modified, staged, deleted, renamed, and untracked files
+// along with unified diffs suitable for code-highlighted review in the chat UI.
+// When TouchedPaths are supplied (inferred from conversation write tool calls), it resolves
+// all unique containing Git repositories within allowed_roots and returns their changes in Repos.
+func (d *Daemon) GitReviewChanges(ctx context.Context, p hub.GitReviewChangesParams) (hub.GitReviewChangesResult, error) {
+	if len(p.TouchedPaths) == 0 {
+		repoRoot, isRepo, err := d.resolveGitRepoRoot(ctx, p.WorktreePath)
+		if err != nil {
+			return hub.GitReviewChangesResult{}, err
+		}
+		if !isRepo {
+			return hub.GitReviewChangesResult{
+				IsGitRepo: false,
+				Files:     []hub.GitReviewFile{},
+			}, nil
+		}
+		return d.gitReviewChangesForRepoRoot(ctx, repoRoot)
+	}
+
+	seenRoots := map[string]bool{}
+	repoRoots := make([]string, 0, len(p.TouchedPaths)+1)
+	addRoot := func(root string) {
+		if root == "" || seenRoots[root] {
+			return
+		}
+		seenRoots[root] = true
+		repoRoots = append(repoRoots, root)
+	}
+
+	// Prioritize repositories explicitly touched by write tool calls.
+	for _, cand := range p.TouchedPaths {
+		if len(repoRoots) >= 16 {
+			break
+		}
+		if root, ok := d.resolveGitRepoRootForCandidate(ctx, p.WorktreePath, cand); ok {
+			addRoot(root)
+		}
+	}
+
+	// Also include the session work_dir itself if it is a valid Git repository.
+	if strings.TrimSpace(p.WorktreePath) != "" {
+		if root, isRepo, err := d.resolveGitRepoRoot(ctx, p.WorktreePath); err == nil && isRepo {
+			addRoot(root)
+		}
+	}
+
+	if len(repoRoots) == 0 {
+		return hub.GitReviewChangesResult{
+			IsGitRepo: false,
+			Files:     []hub.GitReviewFile{},
+			Repos:     []hub.GitReviewChangesResult{},
+		}, nil
+	}
+
+	repos := make([]hub.GitReviewChangesResult, 0, len(repoRoots))
+	for _, root := range repoRoots {
+		r, err := d.gitReviewChangesForRepoRoot(ctx, root)
+		if err != nil {
+			continue
+		}
+		repos = append(repos, r)
+	}
+	if len(repos) == 0 {
+		return hub.GitReviewChangesResult{
+			IsGitRepo: false,
+			Files:     []hub.GitReviewFile{},
+			Repos:     []hub.GitReviewChangesResult{},
+		}, nil
+	}
+
+	// Populate top-level fields from the first dirty repo (or first repo) for backward compatibility.
+	primary := repos[0]
+	for _, r := range repos {
+		if len(r.Files) > 0 {
+			primary = r
+			break
+		}
+	}
+	primary.Repos = repos
+	return primary, nil
 }
 
 // GitApply stages the specified paths, and optionally commits ONLY those paths when AutoCommit is true.

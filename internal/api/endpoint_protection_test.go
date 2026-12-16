@@ -59,12 +59,15 @@ func TestUnauthenticatedRequestsRejectedAcrossProtectedEndpoints(t *testing.T) {
 		{http.MethodDelete, "/api/v1/agents/ag-1"},
 		{http.MethodGet, "/api/v1/agents/ag-1/local-history/session"},
 		{http.MethodGet, "/api/v1/agents/ag-1/models"},
+		{http.MethodGet, "/api/v1/agents/ag-1/quota"},
 		{http.MethodGet, "/api/v1/agents/ag-1/fs/list"},
 		{http.MethodGet, "/api/v1/agents/ag-1/git/changes"},
 		{http.MethodPost, "/api/v1/agents/ag-1/git/apply"},
 		{http.MethodPost, "/api/v1/agents/ag-1/git/revert"},
 		{http.MethodGet, "/api/v1/agents/ag-1/provider-login/ws"},
 		{http.MethodGet, "/api/v1/agents/ag-1/terminal/ws"},
+		{http.MethodGet, "/api/v1/terminals"},
+		{http.MethodDelete, "/api/v1/terminals/t-1"},
 
 		// Projects, Workspaces, Files, Git, Sessions, Local History
 		{http.MethodGet, "/api/v1/projects"},
@@ -586,6 +589,7 @@ func TestAuthedRouteTableInteractiveAndPATScopeEnforcement(t *testing.T) {
 		{http.MethodPost, "/api/v1/agents/ag-1/git/apply"},
 		{http.MethodPost, "/api/v1/agents/ag-1/git/revert"},
 		{http.MethodGet, "/api/v1/agents/ag-1/terminal/ws"},
+		{http.MethodDelete, "/api/v1/terminals/t-1"},
 	}
 	for _, tc := range workspaceWriteRoutes {
 		rec := doWithPrincipal(tc.method, tc.path, readOnlyPAT)
@@ -618,8 +622,10 @@ func TestAuthedRouteTableInteractiveAndPATScopeEnforcement(t *testing.T) {
 		{http.MethodGet, "/api/v1/sessions/s-1"},
 		{http.MethodGet, "/api/v1/sessions/s-1/events"},
 		{http.MethodGet, "/api/v1/local-history"},
+		{http.MethodGet, "/api/v1/terminals"},
 		{http.MethodGet, "/api/v1/agents/ag-1/local-history/session"},
 		{http.MethodGet, "/api/v1/agents/ag-1/models"},
+		{http.MethodGet, "/api/v1/agents/ag-1/quota"},
 		{http.MethodGet, "/api/v1/agents/ag-1/fs/list"},
 		{http.MethodGet, "/api/v1/agents/ag-1/git/changes"},
 		{http.MethodGet, "/api/v1/settings/user"},

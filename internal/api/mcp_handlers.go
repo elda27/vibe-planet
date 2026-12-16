@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/elda27/vibe-planet/internal/auth"
+	"github.com/elda27/vibe-planet/internal/kanban"
 	"github.com/elda27/vibe-planet/internal/store"
 )
 
@@ -57,8 +58,9 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 		reply(map[string]any{
 			"tools": []map[string]any{
 				{"name": "list_projects", "description": "List the authenticated user's Paseo/Kanban projects", "inputSchema": map[string]any{"type": "object", "properties": map[string]any{}}},
+				{"name": "list_kanban_workspaces", "description": "List Kanban Workspaces (project-aggregating workspaces scoped by Project CEL)", "inputSchema": map[string]any{"type": "object", "properties": map[string]any{}}},
 				{"name": "list_agents", "description": "List the authenticated user's enrolled mTLS agents and online status", "inputSchema": map[string]any{"type": "object", "properties": map[string]any{}}},
-				{"name": "list_tasks", "description": "List Kanban tasks (optionally filtered by project_id or status)", "inputSchema": map[string]any{"type": "object", "properties": map[string]any{"project_id": map[string]any{"type": "string"}, "status": map[string]any{"type": "string"}}}},
+				{"name": "list_tasks", "description": "List Kanban tasks (optionally aggregated by kanban_workspace_id or filtered by project_id/status)", "inputSchema": map[string]any{"type": "object", "properties": map[string]any{"kanban_workspace_id": map[string]any{"type": "string"}, "project_id": map[string]any{"type": "string"}, "status": map[string]any{"type": "string"}}}},
 				{"name": "create_task", "description": "Create a new Kanban task in a project", "inputSchema": map[string]any{"type": "object", "required": []string{"project_id", "title"}, "properties": map[string]any{"project_id": map[string]any{"type": "string"}, "title": map[string]any{"type": "string"}, "description": map[string]any{"type": "string"}, "priority": map[string]any{"type": "string"}}}},
 				{"name": "move_task", "description": "Move a Kanban task to another status column", "inputSchema": map[string]any{"type": "object", "required": []string{"task_id", "status"}, "properties": map[string]any{"task_id": map[string]any{"type": "string"}, "status": map[string]any{"type": "string"}}}},
 			},
@@ -82,6 +84,12 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 		switch call.Name {
 		case "list_projects":
 			data, err = s.resources.ListProjects(r.Context(), p.User.ID)
+		case "list_kanban_workspaces":
+			kws, e := s.resources.ListKanbanWorkspaces(r.Context(), p.User.ID)
+			if e == nil {
+				s.populateKanbanWorkspaceMatches(r.Context(), p.User.ID, kws)
+			}
+			data, err = kws, e
 		case "list_agents":
 			agents, e := s.resources.ListAgents(r.Context(), p.User.ID)
 			for i := range agents {
@@ -91,7 +99,46 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 			}
 			data, err = agents, e
 		case "list_tasks":
-			data, err = s.resources.ListTasks(r.Context(), p.User.ID, strArg("project_id"), strArg("status"))
+			kwID := strings.TrimSpace(strArg("kanban_workspace_id"))
+			if kwID != "" {
+				var kw store.KanbanWorkspace
+				kw, err = s.resources.GetKanbanWorkspace(r.Context(), p.User.ID, kwID)
+				if err == nil {
+					projects, perr := s.resources.ListProjects(r.Context(), p.User.ID)
+					if perr != nil {
+						err = perr
+					} else {
+						agents, _ := s.resources.ListAgents(r.Context(), p.User.ID)
+						matched := resolveWorkspaceProjects(kw, projects, agents)
+						projByID := make(map[string]store.Project, len(matched))
+						for _, proj := range matched {
+							projByID[proj.ID] = proj
+						}
+						allTasks, terr := s.resources.ListTasks(r.Context(), p.User.ID, strArg("project_id"), strArg("status"))
+						if terr != nil {
+							err = terr
+						} else {
+							filtered := make([]store.Task, 0, len(allTasks))
+							for _, tk := range allTasks {
+								proj, ok := projByID[tk.ProjectID]
+								if !ok {
+									continue
+								}
+								if strings.TrimSpace(kw.FilterCEL) != "" {
+									okCEL, evalErr := kanban.EvalCEL(kw.FilterCEL, buildTaskIssueContext(tk, proj))
+									if evalErr != nil || !okCEL {
+										continue
+									}
+								}
+								filtered = append(filtered, tk)
+							}
+							data = filtered
+						}
+					}
+				}
+			} else {
+				data, err = s.resources.ListTasks(r.Context(), p.User.ID, strArg("project_id"), strArg("status"))
+			}
 		case "create_task":
 			if !p.HasScope("tasks:write") {
 				replyErr(-32001, "token lacks tasks:write scope")

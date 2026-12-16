@@ -604,8 +604,25 @@ func discoverClaudeProjects(home string) []projectCandidate {
 
 type gitRepoInfo struct {
 	isGitRepo     bool
+	remoteName    string
 	originURL     string
 	defaultBranch string
+}
+
+// InspectGitRemote reads the default remote URL and branch for a local git repository
+// within the daemon's allowed roots.
+func (d *Daemon) InspectGitRemote(p hub.GitRemoteParams) (hub.GitRemoteResult, error) {
+	cleanPath, err := d.validateWorktreePath(p.RepoPath)
+	if err != nil {
+		return hub.GitRemoteResult{}, err
+	}
+	info := inspectGitRepo(cleanPath)
+	return hub.GitRemoteResult{
+		IsGitRepo:     info.isGitRepo,
+		RemoteName:    info.remoteName,
+		RepoURL:       info.originURL,
+		DefaultBranch: info.defaultBranch,
+	}, nil
 }
 
 func inspectGitRepo(dir string) gitRepoInfo {
@@ -647,10 +664,6 @@ func inspectGitRepo(dir string) gitRepoInfo {
 		}
 	}
 
-	if cfgData, err := readSmallFile(filepath.Join(commonDir, "config"), 256*1024); err == nil {
-		info.originURL = sanitizeRepoURL(parseGitOriginURL(cfgData))
-	}
-
 	// 1. Prefer refs/remotes/origin/HEAD for default branch
 	if refData, err := readSmallFile(filepath.Join(commonDir, "refs", "remotes", "origin", "HEAD"), 1024); err == nil {
 		if b := parseGitSymRefBranch(string(refData), "refs/remotes/origin/"); b != "" {
@@ -666,11 +679,32 @@ func inspectGitRepo(dir string) gitRepoInfo {
 		}
 	}
 
+	if cfgData, err := readSmallFile(filepath.Join(commonDir, "config"), 256*1024); err == nil {
+		remoteName, remoteURL := parseGitDefaultRemote(cfgData, info.defaultBranch)
+		info.remoteName = remoteName
+		info.originURL = sanitizeRepoURL(remoteURL)
+	}
+
 	return info
 }
 
 func parseGitOriginURL(cfgData []byte) string {
-	inOrigin := false
+	_, u := parseGitDefaultRemote(cfgData, "")
+	return u
+}
+
+// parseGitDefaultRemote resolves the repository's default remote in priority order:
+// 1. Remote tracked by the current/default branch (`[branch "<name>"] remote = ...`)
+// 2. `[remote "origin"]`
+// 3. First `[remote "<name>"]` with a url
+func parseGitDefaultRemote(cfgData []byte, branch string) (string, string) {
+	remotes := make(map[string]string)
+	var remoteOrder []string
+	branchRemotes := make(map[string]string)
+
+	var curSectionKind string // "remote" | "branch" | ""
+	var curSectionName string
+
 	sc := bufio.NewScanner(bytes.NewReader(cfgData))
 	for sc.Scan() {
 		line := strings.TrimSpace(sc.Text())
@@ -679,16 +713,49 @@ func parseGitOriginURL(cfgData []byte) string {
 		}
 		if strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") {
 			sec := strings.TrimSpace(line[1 : len(line)-1])
-			inOrigin = sec == `remote "origin"`
+			curSectionKind = ""
+			curSectionName = ""
+			if strings.HasPrefix(sec, `remote "`) && strings.HasSuffix(sec, `"`) {
+				curSectionKind = "remote"
+				curSectionName = strings.TrimSuffix(strings.TrimPrefix(sec, `remote "`), `"`)
+			} else if strings.HasPrefix(sec, `branch "`) && strings.HasSuffix(sec, `"`) {
+				curSectionKind = "branch"
+				curSectionName = strings.TrimSuffix(strings.TrimPrefix(sec, `branch "`), `"`)
+			}
 			continue
 		}
-		if inOrigin {
-			if k, v, ok := strings.Cut(line, "="); ok && strings.EqualFold(strings.TrimSpace(k), "url") {
-				return strings.TrimSpace(v)
+		k, v, ok := strings.Cut(line, "=")
+		if !ok {
+			continue
+		}
+		key := strings.ToLower(strings.TrimSpace(k))
+		val := strings.TrimSpace(v)
+		if curSectionKind == "remote" && key == "url" && val != "" {
+			if _, exists := remotes[curSectionName]; !exists {
+				remoteOrder = append(remoteOrder, curSectionName)
+				remotes[curSectionName] = val
+			}
+		} else if curSectionKind == "branch" && key == "remote" && val != "" {
+			branchRemotes[curSectionName] = val
+		}
+	}
+
+	if branch != "" {
+		if remName, ok := branchRemotes[branch]; ok {
+			if u, ok := remotes[remName]; ok && u != "" {
+				return remName, u
 			}
 		}
 	}
-	return ""
+	if u, ok := remotes["origin"]; ok && u != "" {
+		return "origin", u
+	}
+	for _, name := range remoteOrder {
+		if u := remotes[name]; u != "" {
+			return name, u
+		}
+	}
+	return "", ""
 }
 
 func parseGitSymRefBranch(raw, refPrefix string) string {

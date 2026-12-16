@@ -273,9 +273,13 @@ func runClaudeStreamOnIO(ctx context.Context, ds *driverSession, r io.Reader, w 
 							seenToolUseIDs[blk.ID] = true
 						}
 						name := firstNonEmpty(blk.Name, "tool")
-						ds.emitToolCall(name, formatRawJSONPreview(blk.Input, name), map[string]any{
+						extra := map[string]any{
 							"tool_call_id": blk.ID,
-						})
+						}
+						if paths := extractToolInputPaths(blk.Input); len(paths) > 0 {
+							extra["paths"] = paths
+						}
+						ds.emitToolCall(name, formatRawJSONPreview(blk.Input, name), extra)
 					}
 				}
 			}

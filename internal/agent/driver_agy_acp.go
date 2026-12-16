@@ -447,6 +447,9 @@ func handleAgyACPUpdate(ds *driverSession, raw json.RawMessage) {
 		Status     string          `json:"status,omitempty"`
 		RawInput   json.RawMessage `json:"rawInput,omitempty"`
 		RawOutput  json.RawMessage `json:"rawOutput,omitempty"`
+		Locations  []struct {
+			Path string `json:"path,omitempty"`
+		} `json:"locations,omitempty"`
 	}
 	if json.Unmarshal(env.Update, &upd) != nil {
 		return
@@ -464,10 +467,21 @@ func handleAgyACPUpdate(ds *driverSession, raw json.RawMessage) {
 	case "tool_call":
 		name := firstNonEmpty(upd.Title, upd.Kind, "tool")
 		cmdText := formatRawJSONPreview(upd.RawInput, name)
-		ds.emitToolCall(name, cmdText, map[string]any{
+		locPaths := make([]string, 0, len(upd.Locations))
+		for _, loc := range upd.Locations {
+			if p := strings.TrimSpace(loc.Path); p != "" {
+				locPaths = append(locPaths, p)
+			}
+		}
+		paths := mergeToolPaths(locPaths, extractToolInputPaths(upd.RawInput))
+		extra := map[string]any{
 			"tool_call_id": upd.ToolCallID,
 			"kind":         upd.Kind,
-		})
+		}
+		if len(paths) > 0 {
+			extra["paths"] = paths
+		}
+		ds.emitToolCall(name, cmdText, extra)
 	case "tool_call_update":
 		if upd.Status == "completed" || upd.Status == "failed" || len(upd.RawOutput) > 0 {
 			name := firstNonEmpty(upd.Title, upd.Kind, "tool")
@@ -1055,7 +1069,7 @@ func formatRawJSONPreview(raw json.RawMessage, fallback string) string {
 	}
 	var obj map[string]any
 	if json.Unmarshal(raw, &obj) == nil {
-		if cmd := firstStringField(obj, "CommandLine", "command", "cmd", "path", "Path", "file_path", "query"); cmd != "" {
+		if cmd := firstStringField(obj, "CommandLine", "command", "cmd", "path", "Path", "file_path", "filePath", "TargetFile", "AbsolutePath", "notebook_path", "query"); cmd != "" {
 			return cmd
 		}
 		if pretty, err := json.MarshalIndent(obj, "", "  "); err == nil {
@@ -1077,4 +1091,122 @@ func formatRawJSONPreview(raw json.RawMessage, fallback string) string {
 		return trimmed[:2000] + "\n…"
 	}
 	return trimmed
+}
+
+var toolInputPathKeys = map[string]bool{
+	"path":          true,
+	"Path":          true,
+	"file_path":     true,
+	"filePath":      true,
+	"TargetFile":    true,
+	"target_file":   true,
+	"AbsolutePath":  true,
+	"absolute_path": true,
+	"notebook_path": true,
+	"notebookPath":  true,
+	"CodeFile":      true,
+	"new_path":      true,
+	"old_path":      true,
+	"destination":   true,
+	"dest":          true,
+}
+
+func extractToolInputPaths(raw json.RawMessage) []string {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" || trimmed == "{}" {
+		return nil
+	}
+	var out []string
+	var v any
+	if json.Unmarshal(raw, &v) == nil {
+		if s, ok := v.(string); ok {
+			out = append(out, extractPatchHeaderPaths(s)...)
+		} else {
+			collectPathsFromAny(v, &out, 0)
+		}
+	} else {
+		out = append(out, extractPatchHeaderPaths(trimmed)...)
+	}
+	return mergeToolPaths(out)
+}
+
+func extractToolInputPathsFromMap(m map[string]any) []string {
+	if len(m) == 0 {
+		return nil
+	}
+	var out []string
+	collectPathsFromAny(m, &out, 0)
+	return mergeToolPaths(out)
+}
+
+func extractPatchHeaderPaths(text string) []string {
+	if !strings.Contains(text, "*** ") {
+		return nil
+	}
+	var out []string
+	for _, line := range strings.Split(text, "\n") {
+		line = strings.TrimSpace(strings.TrimSuffix(line, "\r"))
+		for _, prefix := range []string{"*** Update File:", "*** Add File:", "*** Delete File:", "*** Move to:"} {
+			if strings.HasPrefix(line, prefix) {
+				if p := strings.TrimSpace(strings.TrimPrefix(line, prefix)); p != "" {
+					out = append(out, p)
+				}
+				break
+			}
+		}
+	}
+	return out
+}
+
+func collectPathsFromAny(v any, out *[]string, depth int) {
+	if depth > 5 || v == nil || len(*out) >= 32 {
+		return
+	}
+	switch x := v.(type) {
+	case map[string]any:
+		for k, val := range x {
+			if toolInputPathKeys[k] {
+				if s, ok := val.(string); ok && strings.TrimSpace(s) != "" {
+					*out = append(*out, strings.TrimSpace(s))
+				}
+			} else if k == "paths" {
+				if arr, ok := val.([]any); ok {
+					for _, item := range arr {
+						if s, ok := item.(string); ok && strings.TrimSpace(s) != "" {
+							*out = append(*out, strings.TrimSpace(s))
+						}
+					}
+				}
+			} else {
+				collectPathsFromAny(val, out, depth+1)
+			}
+		}
+	case []any:
+		for _, item := range x {
+			collectPathsFromAny(item, out, depth+1)
+		}
+	case string:
+		if strings.Contains(x, "*** ") {
+			*out = append(*out, extractPatchHeaderPaths(x)...)
+		}
+	}
+}
+
+func mergeToolPaths(groups ...[]string) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, grp := range groups {
+		for _, raw := range grp {
+			p := strings.TrimSpace(raw)
+			if p == "" || seen[p] {
+				continue
+			}
+			seen[p] = true
+			out = append(out, p)
+			if len(out) >= 32 {
+				return out
+			}
+		}
+	}
+	return out
 }

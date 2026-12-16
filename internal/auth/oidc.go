@@ -295,7 +295,8 @@ func (s *Service) CompleteOIDCLogin(w http.ResponseWriter, r *http.Request) (sto
 		return store.User{}, err
 	}
 
-	exCtx := context.WithValue(r.Context(), oauth2.HTTPClient, newSafeOIDCHTTPClient(s.cfg.AllowInsecureOIDC))
+	safeClient := newSafeOIDCHTTPClient(s.cfg.AllowInsecureOIDC)
+	exCtx := context.WithValue(r.Context(), oauth2.HTTPClient, safeClient)
 	token, err := op.oauth2.Exchange(exCtx, code, oauth2.VerifierOption(ch.Verifier))
 	if err != nil {
 		return store.User{}, fmt.Errorf("oidc token exchange: %w", err)
@@ -304,9 +305,13 @@ func (s *Service) CompleteOIDCLogin(w http.ResponseWriter, r *http.Request) (sto
 	if !ok || rawIDToken == "" {
 		return store.User{}, errors.New("oidc provider did not return id_token")
 	}
-	idToken, err := op.verifier.Verify(r.Context(), rawIDToken)
+	verifyCtx := oidc.ClientContext(r.Context(), safeClient)
+	idToken, err := op.verifier.Verify(verifyCtx, rawIDToken)
 	if err != nil {
 		return store.User{}, fmt.Errorf("verify id_token: %w", err)
+	}
+	if strings.TrimSpace(idToken.Subject) == "" {
+		return store.User{}, errors.New("oidc id_token missing required sub claim")
 	}
 	if !vpcrypto.EqualDigest(idToken.Nonce, ch.Nonce) {
 		return store.User{}, errors.New("oidc nonce mismatch")
@@ -352,10 +357,15 @@ func (s *Service) CompleteOIDCLogin(w http.ResponseWriter, r *http.Request) (sto
 		}
 	}
 
-	if !op.cfg.AutoCreate {
-		if _, err := s.store.GetUserByOIDC(r.Context(), idToken.Issuer, idToken.Subject); errors.Is(err, store.ErrNotFound) {
-			return store.User{}, errors.New("oidc auto-provisioning is disabled")
+	existing, lookupErr := s.store.GetUserByOIDC(r.Context(), idToken.Issuer, idToken.Subject)
+	if lookupErr == nil {
+		if existing.Disabled {
+			return store.User{}, errors.New("account disabled")
 		}
+	} else if !errors.Is(lookupErr, store.ErrNotFound) {
+		return store.User{}, lookupErr
+	} else if !op.cfg.AutoCreate {
+		return store.User{}, errors.New("oidc auto-provisioning is disabled")
 	}
 
 	user, err := s.store.UpsertOIDCUser(r.Context(), idToken.Issuer, idToken.Subject, username, email, name, role)
@@ -373,21 +383,31 @@ func (s *Service) CompleteOIDCLogin(w http.ResponseWriter, r *http.Request) (sto
 
 // CFAccessVerifier validates Cloudflare Access JWTs (Cf-Access-Jwt-Assertion) against Cloudflare's JWKS.
 type CFAccessVerifier struct {
-	verifier *oidc.IDTokenVerifier
+	verifier      *oidc.IDTokenVerifier
+	allowInsecure bool
 }
 
 func NewCFAccessVerifier(ctx context.Context, cfg config.CFAccessCfg) (*CFAccessVerifier, error) {
-	teamURL := strings.TrimRight(cfg.TeamDomain, "/")
+	return NewCFAccessVerifierWithOptions(ctx, cfg, false)
+}
+
+func NewCFAccessVerifierWithOptions(ctx context.Context, cfg config.CFAccessCfg, allowInsecure bool) (*CFAccessVerifier, error) {
+	teamURL := strings.TrimRight(strings.TrimSpace(cfg.TeamDomain), "/")
+	if err := ValidateOIDCIssuerURL(teamURL, allowInsecure); err != nil {
+		return nil, fmt.Errorf("cloudflare access team_domain: %w", err)
+	}
 	jwksURL := teamURL + "/cdn-cgi/access/certs"
-	keySet := oidc.NewRemoteKeySet(ctx, jwksURL)
+	safeCtx := oidc.ClientContext(ctx, newSafeOIDCHTTPClient(allowInsecure))
+	keySet := oidc.NewRemoteKeySet(safeCtx, jwksURL)
 	verifier := oidc.NewVerifier(teamURL, keySet, &oidc.Config{
 		ClientID: cfg.Audience,
 	})
-	return &CFAccessVerifier{verifier: verifier}, nil
+	return &CFAccessVerifier{verifier: verifier, allowInsecure: allowInsecure}, nil
 }
 
 func (v *CFAccessVerifier) Verify(ctx context.Context, rawJWT string) (email, sub string, err error) {
-	tok, err := v.verifier.Verify(ctx, rawJWT)
+	verifyCtx := oidc.ClientContext(ctx, newSafeOIDCHTTPClient(v.allowInsecure))
+	tok, err := v.verifier.Verify(verifyCtx, rawJWT)
 	if err != nil {
 		return "", "", err
 	}
@@ -400,6 +420,9 @@ func (v *CFAccessVerifier) Verify(ctx context.Context, rawJWT string) (email, su
 	}
 	if claims.Sub == "" {
 		claims.Sub = tok.Subject
+	}
+	if strings.TrimSpace(claims.Sub) == "" {
+		return "", "", errors.New("cloudflare access jwt missing required sub claim")
 	}
 	return strings.ToLower(strings.TrimSpace(claims.Email)), claims.Sub, nil
 }

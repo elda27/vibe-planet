@@ -1,9 +1,16 @@
 package hub
 
 import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/coder/websocket"
 	vpcrypto "github.com/elda27/vibe-planet/internal/crypto"
 )
 
@@ -86,5 +93,308 @@ func TestPoPChallengeAndTicketSingleUse(t *testing.T) {
 	}
 	if _, ok := h.ConsumePoPTicket(ticket); ok {
 		t.Fatal("PoP ticket must be single-use")
+	}
+}
+
+// @owasp OWASP-A06-06, ASVS-V15-05
+func TestPoPChallengeAndTicketConcurrentConsumptionSingleWinner(t *testing.T) {
+	h := NewHub(nil)
+
+	cid, nonce, err := h.IssuePoPChallenge()
+	if err != nil {
+		t.Fatalf("IssuePoPChallenge: %v", err)
+	}
+	const workers = 32
+	var challengeWins atomic.Int32
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			if got, ok := h.ConsumePoPChallenge(cid); ok && got == nonce {
+				challengeWins.Add(1)
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+	if challengeWins.Load() != 1 {
+		t.Fatalf("expected exactly 1 concurrent winner for PoP challenge, got %d", challengeWins.Load())
+	}
+
+	ident := vpcrypto.AgentIdentity{UserID: "user-alice", AgentID: "agent-1", SerialHex: "abc"}
+	ticket, err := h.IssuePoPTicket(ident)
+	if err != nil {
+		t.Fatalf("IssuePoPTicket: %v", err)
+	}
+	var ticketWins atomic.Int32
+	start2 := make(chan struct{})
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start2
+			if got, ok := h.ConsumePoPTicket(ticket); ok && got.AgentID == "agent-1" {
+				ticketWins.Add(1)
+			}
+		}()
+	}
+	close(start2)
+	wg.Wait()
+	if ticketWins.Load() != 1 {
+		t.Fatalf("expected exactly 1 concurrent winner for PoP ticket, got %d", ticketWins.Load())
+	}
+}
+
+// @owasp OWASP-A07-08, ASVS-V07-08, ASVS-V12-05, ASVS-V12-06, OWASP-A06-07, ASVS-V15-06
+func TestHubImmediateRevocationDisconnectsAgentAndBrowserWSAndEnforcesPTYLimit(t *testing.T) {
+	h := NewHub(nil)
+
+	// 1. Live agent WebSocket registered via ServeAgent is immediately closed by KickAgent,
+	//    and active browser PTY streams on that agent are closed simultaneously.
+	agentReady := make(chan struct{})
+	agentDone := make(chan struct{})
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ws, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		close(agentReady)
+		h.ServeAgent(r.Context(), ws, vpcrypto.AgentIdentity{
+			UserID:  "user-alice",
+			AgentID: "agent-1",
+		}, "mtls", "127.0.0.1")
+		close(agentDone)
+	}))
+	defer ts.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http")
+	clientWS, _, err := websocket.Dial(context.Background(), wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial agent ws: %v", err)
+	}
+	defer clientWS.Close(websocket.StatusNormalClosure, "")
+	<-agentReady
+
+	// Wait briefly for ServeAgent to register in h.conns
+	deadline := time.Now().Add(2 * time.Second)
+	for !h.IsOnline("user-alice", "agent-1") && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !h.IsOnline("user-alice", "agent-1") {
+		t.Fatal("expected agent-1 to be online")
+	}
+
+	// Register active browser PTY stream bound to agent-1
+	ptyCtx, ptyCancel := context.WithCancel(context.Background())
+	termCh, unregTerm, err := h.Terminals().RegisterWithMeta("user-alice", "agent-1", "sess-1", "term-1", 2, ptyCancel)
+	if err != nil {
+		t.Fatalf("RegisterWithMeta term-1: %v", err)
+	}
+	defer unregTerm()
+
+	// Enforce per-user concurrent PTY limit (max=2)
+	_, unregTerm2, err := h.Terminals().RegisterWithMeta("user-alice", "agent-2", "sess-2", "term-2", 2, func() {})
+	if err != nil {
+		t.Fatalf("RegisterWithMeta term-2: %v", err)
+	}
+	defer unregTerm2()
+	if _, _, err := h.Terminals().RegisterWithMeta("user-alice", "agent-2", "sess-2", "term-3", 2, func() {}); err == nil {
+		t.Fatal("expected 3rd concurrent PTY for user-alice to be rejected by per-user limit")
+	}
+
+	// KickAgent must immediately disconnect agent WS AND cancel/close browser PTY stream for agent-1
+	h.KickAgent("user-alice", "agent-1")
+
+	select {
+	case <-agentDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected ServeAgent to terminate immediately upon KickAgent")
+	}
+	if h.IsOnline("user-alice", "agent-1") {
+		t.Fatal("expected agent-1 to be offline immediately after KickAgent")
+	}
+	select {
+	case <-ptyCtx.Done():
+	case <-time.After(time.Second):
+		t.Fatal("expected browser PTY context to be cancelled immediately on KickAgent")
+	}
+	select {
+	case msg := <-termCh:
+		if !msg.Closed {
+			t.Fatalf("expected closed terminal message, got %+v", msg)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("expected closed terminal stream notification on KickAgent")
+	}
+
+	// 2. Session revocation / logout / user disable immediately disconnects active EventBroker & TerminalBroker WSs
+	evCtx, evCancel := context.WithCancel(context.Background())
+	_, unsubEv := h.Events().SubscribeSession("user-alice", "sess-2", evCancel)
+	defer unsubEv()
+
+	pty2Ctx, pty2Cancel := context.WithCancel(context.Background())
+	_, unregTerm2b, err := h.Terminals().RegisterWithMeta("user-alice", "agent-2", "sess-2", "term-2b", 4, pty2Cancel)
+	if err != nil {
+		t.Fatalf("RegisterWithMeta term-2b: %v", err)
+	}
+	defer unregTerm2b()
+
+	h.DisconnectUserSession("user-alice", "sess-2", "session revoked")
+
+	select {
+	case <-evCtx.Done():
+	case <-time.After(time.Second):
+		t.Fatal("expected EventBroker WS context to be cancelled immediately on DisconnectUserSession")
+	}
+	select {
+	case <-pty2Ctx.Done():
+	case <-time.After(time.Second):
+		t.Fatal("expected TerminalBroker WS context to be cancelled immediately on DisconnectUserSession")
+	}
+}
+
+func TestTerminalBrokerPersistentDetachReattachIsolationAndRevocation(t *testing.T) {
+	tb := NewTerminalBroker()
+
+	var termReasons []string
+	var mu sync.Mutex
+	recordTerm := func(r string) {
+		mu.Lock()
+		termReasons = append(termReasons, r)
+		mu.Unlock()
+	}
+
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	defer cancel1()
+	ch1, sub1, err := tb.OpenSession(TerminalSessionOptions{
+		UserID:        "user-alice",
+		AgentID:       "agent-1",
+		WorkDir:       "/work",
+		Label:         "box1",
+		AuthSessionID: "sess-a1",
+		TerminalID:    "term-persist-1",
+		Cols:          100,
+		Rows:          30,
+		Persistent:    true,
+		MaxPerUser:    1,
+		IdleTimeout:   5 * time.Second,
+		Cancel:        cancel1,
+		OnTerminate:   recordTerm,
+	})
+	if err != nil {
+		t.Fatalf("OpenSession: %v", err)
+	}
+
+	// Detaching sub1 keeps session alive (still counts toward MaxPerUser=1)
+	if !tb.DetachSub("user-alice", "term-persist-1", sub1) {
+		t.Fatal("expected DetachSub to return true")
+	}
+	listAlice := tb.ListSessions("user-alice")
+	if len(listAlice) != 1 || listAlice[0].Attached || listAlice[0].DetachedAt == nil {
+		t.Fatalf("expected 1 detached session for alice, got %+v", listAlice)
+	}
+	if len(tb.ListSessions("user-bob")) != 0 {
+		t.Fatal("bob must never see alice's terminal sessions")
+	}
+
+	// Concurrent limit still counts detached sessions
+	if _, _, err := tb.OpenSession(TerminalSessionOptions{
+		UserID:     "user-alice",
+		AgentID:    "agent-1",
+		TerminalID: "term-extra",
+		Persistent: true,
+		MaxPerUser: 1,
+	}); err == nil {
+		t.Fatal("expected MaxPerUser to count detached sessions")
+	}
+
+	// Bob cannot attach to or terminate Alice's session
+	if _, _, _, err := tb.AttachSession("user-bob", "agent-1", "", "sess-b1", "term-persist-1", 80, 24, nil); err != ErrTerminalSessionNotFound {
+		t.Fatalf("expected ErrTerminalSessionNotFound for cross-user attach, got %v", err)
+	}
+	if tb.TerminateSession("user-bob", "term-persist-1", "steal") {
+		t.Fatal("bob must not be able to terminate alice's terminal")
+	}
+
+	// Alice reattaches with new sub2 (does not consume an extra slot)
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	defer cancel2()
+	ch2, sub2, summary, err := tb.AttachSession("user-alice", "agent-1", "", "sess-a2", "term-persist-1", 120, 40, cancel2)
+	if err != nil {
+		t.Fatalf("AttachSession sub2: %v", err)
+	}
+	if !summary.Attached || summary.Cols != 120 || summary.Rows != 40 {
+		t.Fatalf("unexpected attached summary: %+v", summary)
+	}
+
+	// Alice attaches sub3 while sub2 is active -> sub2 receives detached(attached_elsewhere) and is cancelled
+	ctx3, cancel3 := context.WithCancel(context.Background())
+	defer cancel3()
+	_, sub3, _, err := tb.AttachSession("user-alice", "agent-1", "", "sess-a3", "term-persist-1", 120, 40, cancel3)
+	if err != nil {
+		t.Fatalf("AttachSession sub3: %v", err)
+	}
+	select {
+	case msg := <-ch2:
+		if msg.Type != "detached" || msg.Reason != "attached_elsewhere" {
+			t.Fatalf("expected detached(attached_elsewhere), got %+v", msg)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("expected sub2 to receive detached notice")
+	}
+	select {
+	case <-ctx2.Done():
+	case <-time.After(time.Second):
+		t.Fatal("expected sub2 context to be cancelled")
+	}
+	// Stale DetachSub from superseded sub2 must NOT detach sub3
+	if tb.DetachSub("user-alice", "term-persist-1", sub2) {
+		t.Fatal("superseded sub2 must not detach active sub3")
+	}
+	_ = ctx1
+	_ = ch1
+	_ = ctx3
+
+	// Detach sub3, then revoke auth session sess-a3 -> detached PTY MUST terminate immediately!
+	if !tb.DetachSub("user-alice", "term-persist-1", sub3) {
+		t.Fatal("expected DetachSub sub3 to succeed")
+	}
+	tb.CloseForSession("user-alice", "sess-a3", "session revoked")
+	if len(tb.ListSessions("user-alice")) != 0 {
+		t.Fatal("expected detached session bound to revoked auth session to be removed")
+	}
+	mu.Lock()
+	gotReasons := append([]string(nil), termReasons...)
+	mu.Unlock()
+	if len(gotReasons) != 1 || gotReasons[0] != "session revoked" {
+		t.Fatalf("expected onTerminate('session revoked') once, got %v", gotReasons)
+	}
+
+	// Detached session also terminates automatically on idle timeout
+	idleFired := make(chan string, 1)
+	_, idleSub, err := tb.OpenSession(TerminalSessionOptions{
+		UserID:      "user-alice",
+		AgentID:     "agent-1",
+		TerminalID:  "term-idle-detached",
+		Persistent:  true,
+		IdleTimeout: 120 * time.Millisecond,
+		OnTerminate: func(reason string) {
+			idleFired <- reason
+		},
+	})
+	if err != nil {
+		t.Fatalf("OpenSession idle: %v", err)
+	}
+	tb.DetachSub("user-alice", "term-idle-detached", idleSub)
+	select {
+	case reason := <-idleFired:
+		if reason != "idle_timeout" {
+			t.Fatalf("expected idle_timeout, got %q", reason)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected detached persistent terminal to terminate on idle timeout")
 	}
 }

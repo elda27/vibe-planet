@@ -1074,6 +1074,48 @@ func TestAgyACPDriverElicitationQuestionFlow(t *testing.T) {
 	}
 }
 
+// @owasp OWASP-A06-05, ASVS-V02-06
+func TestPermissionGateRejectsInvalidIDAndEnforcesDenial(t *testing.T) {
+	// 1. mapCodexDecision must ALWAYS decline when Approved=false, even if OptionID="accept"
+	if got := mapCodexDecision(permissionDecision{Approved: false, Decision: "deny", OptionID: "accept"}); got != "decline" {
+		t.Fatalf("mapCodexDecision(Approved=false, OptionID=accept) = %q, want decline", got)
+	}
+	if got := mapCodexDecision(permissionDecision{Approved: false, OptionID: "acceptForSession"}); got != "decline" {
+		t.Fatalf("mapCodexDecision(Approved=false, OptionID=acceptForSession) = %q, want decline", got)
+	}
+
+	// 2. RespondPermission rejects non-existent session and invalid/forged RequestID
+	runner := NewSessionRunner(func(hub.SessionEventFrame) {})
+	if err := runner.RespondPermission(hub.PermissionRespondParams{SessionID: "no-such-session", RequestID: "req-1", Approved: true}); err == nil {
+		t.Fatal("expected RespondPermission for unknown session to fail")
+	}
+
+	// Register an active waiting permission and verify wrong request ID fails while denial unblocks with Approved=false
+	waitCh := make(chan permissionDecision, 1)
+	ar := &activeRun{
+		permWaits: map[string]chan permissionDecision{"req-valid": waitCh},
+	}
+	runner.mu.Lock()
+	runner.runs["sess-gate"] = ar
+	runner.mu.Unlock()
+
+	if err := runner.RespondPermission(hub.PermissionRespondParams{SessionID: "sess-gate", RequestID: "req-forged", Approved: true}); err == nil {
+		t.Fatal("expected RespondPermission with forged RequestID to fail")
+	}
+	if err := runner.RespondPermission(hub.PermissionRespondParams{SessionID: "sess-gate", RequestID: "req-valid", Approved: false, Decision: "deny"}); err != nil {
+		t.Fatalf("expected valid denial response to succeed, got %v", err)
+	}
+	dec := <-waitCh
+	if dec.Approved {
+		t.Fatal("expected denial decision to have Approved=false")
+	}
+	// Replay of already-consumed RequestID must fail
+	if err := runner.RespondPermission(hub.PermissionRespondParams{SessionID: "sess-gate", RequestID: "req-valid", Approved: true}); err == nil {
+		t.Fatal("expected duplicate/replayed RequestID to fail")
+	}
+}
+
+// @owasp OWASP-A06-05, ASVS-V02-06
 func TestAgyACPDriverElicitationDecline(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()

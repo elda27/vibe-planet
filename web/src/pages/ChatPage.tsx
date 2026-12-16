@@ -53,6 +53,7 @@ import { ChatTimeline, TimelineItem } from '../components/ChatTimeline';
 import { ImportProjectsModal } from '../components/ImportProjectsModal';
 import { LocalPathPicker } from '../components/LocalPathPicker';
 import { ModelSelect, formatEffortLabel } from '../components/ModelSelect';
+import { ProviderQuotaBadge } from '../components/ProviderQuota';
 import { PromptQueuePanel } from '../components/PromptQueuePanel';
 import { ProviderLoginModal } from '../components/ProviderLoginModal';
 import { WorkDirAutocomplete, WorkDirSuggestion } from '../components/WorkDirAutocomplete';
@@ -93,6 +94,8 @@ import {
   mergeSessionEvents,
 } from '../utils/sessionEvents';
 import { ScrollDirection, ScrollDirectionTracker } from '../utils/scrollDirection';
+import { extractInferredWriteTargets } from '../utils/reviewInference';
+import { UnreadConversationMap, isUnifiedConversationUnread } from '../utils/unreadConversations';
 
 export type ChatSelection =
   | { source: 'managed'; id: string }
@@ -131,6 +134,8 @@ interface Props {
   liveEvents: LiveEvent[];
   wsConnected: boolean;
   syncGeneration: number;
+  unreadConversations?: UnreadConversationMap;
+  onMarkAllRead?: () => void;
 }
 
 interface UnifiedItem {
@@ -152,6 +157,7 @@ interface UnifiedItem {
   isUnassignedProject: boolean;
   branch?: string;
   messageCount?: number;
+  unread: boolean;
   updatedAt: string;
 }
 
@@ -191,7 +197,7 @@ function PermissionModeSelect({
 
   return (
     <div
-      className={`col-span-2 justify-self-start inline-flex items-center gap-1 px-2 py-1 rounded-lg border text-xs transition max-w-[180px] ${
+      className={`col-span-2 justify-self-start inline-flex items-center gap-1 px-2 py-1 rounded-lg border text-xs transition min-w-0 max-w-[180px] ${
         elevated
           ? 'bg-amber-500/10 border-amber-500/40 text-amber-200'
           : 'bg-slate-950 border-slate-800 text-slate-300'
@@ -203,7 +209,7 @@ function PermissionModeSelect({
         aria-label="Permission mode"
         value={current?.id || 'default'}
         onChange={(e) => onChange(e.target.value)}
-        className="bg-transparent text-xs focus:outline-none cursor-pointer pr-0.5 truncate min-w-0"
+        className="bg-transparent text-xs focus:outline-none cursor-pointer pr-0.5 truncate min-w-0 w-full"
       >
         {options.map((opt) => (
           <option key={opt.id} value={opt.id} className="bg-slate-900 text-slate-100">
@@ -359,8 +365,10 @@ export function ChatPage({
   liveEvents,
   wsConnected,
   syncGeneration,
+  unreadConversations = {},
+  onMarkAllRead,
 }: Props) {
-  const [statusFilter, setStatusFilter] = useState<'all' | 'active'>('all');
+  const [statusFilter, setStatusFilter] = useState<'all' | 'unread' | 'active'>('all');
   const [historyViewMode, setHistoryViewMode] = useState<HistoryViewMode>(() => readInitialHistoryViewMode());
   const [collapsedProjects, setCollapsedProjects] = useState<Record<string, boolean>>({});
   const [expandedProjects, setExpandedProjects] = useState<Record<string, boolean>>({});
@@ -649,6 +657,11 @@ export function ChatPage({
         isUnassignedProject: resolvedProj.isUnassigned,
         branch: ws?.branch || ls.branch,
         messageCount: ls.message_count,
+        unread: isUnifiedConversationUnread(unreadConversations, {
+          managed: linked,
+          local: ls,
+          status: linked?.status,
+        }),
         updatedAt,
       });
     }
@@ -702,13 +715,17 @@ export function ChatPage({
         isRegisteredProject: resolvedProj.isRegistered,
         isUnassignedProject: resolvedProj.isUnassigned,
         branch: ws?.branch,
+        unread: isUnifiedConversationUnread(unreadConversations, {
+          managed: s,
+          status: s.status || 'idle',
+        }),
         updatedAt: s.updated_at || s.created_at,
       });
     }
 
     items.sort((a, b) => (b.updatedAt || '').localeCompare(a.updatedAt || ''));
     return items;
-  }, [sessions, localSessions, projects, workspaceMap, projectMap, taskMap, agentMap]);
+  }, [sessions, localSessions, projects, workspaceMap, projectMap, taskMap, agentMap, unreadConversations]);
 
   const activeConversationCount = useMemo(
     () =>
@@ -716,10 +733,18 @@ export function ChatPage({
     [allUnifiedItems]
   );
 
+  const unreadConversationCount = useMemo(
+    () => allUnifiedItems.filter((it) => it.unread).length,
+    [allUnifiedItems]
+  );
+
   const unifiedList = useMemo<UnifiedItem[]>(() => {
     const q = search.trim().toLowerCase();
     return allUnifiedItems.filter((item) => {
       if (statusFilter === 'active' && item.status !== 'running' && item.status !== 'waiting_permission') {
+        return false;
+      }
+      if (statusFilter === 'unread' && !item.unread) {
         return false;
       }
       if (!q) return true;
@@ -1330,17 +1355,19 @@ export function ChatPage({
     if (selection?.source === 'managed') {
       loadManagedEvents(selection.id, { silent: true, incremental: true });
       setReviewRefreshSignal((n) => n + 1);
-    } else if (selection?.source === 'local' && localLiveEventsRef.current.length > 0) {
+    } else if (selection?.source === 'local') {
       setReviewRefreshSignal((n) => n + 1);
-      if (localContinueSessionId) {
-        syncLocalLiveTurnEvents(localContinueSessionId, true);
+      if (localLiveEventsRef.current.length > 0) {
+        if (localContinueSessionId) {
+          syncLocalLiveTurnEvents(localContinueSessionId, true);
+        }
+        scheduleLocalTurnHandoff(
+          selection.agentId,
+          selection.id,
+          localUpdatedAtRef.current,
+          localEventsLenRef.current
+        );
       }
-      scheduleLocalTurnHandoff(
-        selection.agentId,
-        selection.id,
-        localUpdatedAtRef.current,
-        localEventsLenRef.current
-      );
     }
   }, [
     selection,
@@ -2470,6 +2497,18 @@ export function ChatPage({
         ? localDetail?.cwd || ''
         : '';
 
+  const activeReviewEvents =
+    selection?.source === 'managed'
+      ? managedEvents
+      : selection?.source === 'local'
+        ? localCombinedEvents
+        : [];
+
+  const inferredWriteTargets = useMemo(
+    () => extractInferredWriteTargets(activeReviewEvents, activeReviewWorkDir),
+    [activeReviewEvents, activeReviewWorkDir]
+  );
+
   const isUnifiedItemSelected = useCallback(
     (item: UnifiedItem) =>
       (selection?.source === 'managed' &&
@@ -2497,6 +2536,7 @@ export function ChatPage({
   ) => {
     const isSelected = isUnifiedItemSelected(item);
     const itemRunning = item.status === 'running' || item.status === 'waiting_permission';
+    const itemUnread = item.unread && !isSelected && !itemRunning;
     const itemQueueKey = buildQueueTargetKey(item.selection);
     const itemQueuedCount =
       (queueCountByTargetKey.get(itemQueueKey) || 0) +
@@ -2514,6 +2554,7 @@ export function ChatPage({
       <button
         key={item.key}
         type="button"
+        data-unread={itemUnread ? 'true' : undefined}
         onClick={() => {
           onSelect(item.selection);
           onSidebarOpenChange(false);
@@ -2521,7 +2562,9 @@ export function ChatPage({
         className={`w-full text-left px-2.5 ${inGroup ? 'py-2 rounded-lg' : 'py-2.5 rounded-xl'} border transition group ${
           isSelected
             ? 'bg-indigo-600/20 border-indigo-500/50 text-white'
-            : 'bg-transparent border-transparent hover:bg-slate-900/80 hover:border-slate-800/80 text-slate-300'
+            : itemUnread
+              ? 'bg-sky-500/[0.06] border-sky-500/25 hover:bg-slate-900/85 hover:border-sky-500/40 text-slate-100'
+              : 'bg-transparent border-transparent hover:bg-slate-900/80 hover:border-slate-800/80 text-slate-300'
         }`}
       >
         <div className="flex items-start justify-between gap-2">
@@ -2529,11 +2572,29 @@ export function ChatPage({
             {item.status && (itemRunning || item.status === 'failed') ? (
               <StatusIcon status={item.status} />
             ) : (
-              <MessageSquare className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+              <MessageSquare
+                className={`w-3.5 h-3.5 shrink-0 ${itemUnread ? 'text-sky-400' : 'text-slate-400'}`}
+              />
             )}
-            <span className="text-xs font-medium truncate leading-snug">{item.title}</span>
+            <span
+              className={`text-xs truncate leading-snug ${
+                itemUnread ? 'font-semibold text-white' : 'font-medium'
+              }`}
+            >
+              {item.title}
+            </span>
           </div>
-          <span className="text-[10px] text-slate-500 shrink-0">{relativeTime(item.updatedAt)}</span>
+          <div className="flex items-center gap-1.5 shrink-0">
+            {itemUnread && (
+              <span
+                data-testid="conversation-unread-dot"
+                className="w-2 h-2 rounded-full bg-sky-400 shadow-[0_0_8px_rgba(56,189,248,0.65)] shrink-0"
+                title={item.status === 'failed' ? '処理終了（未読・失敗）' : '処理完了（未読）'}
+                aria-label="未読"
+              />
+            )}
+            <span className="text-[10px] text-slate-500">{relativeTime(item.updatedAt)}</span>
+          </div>
         </div>
 
         <div className="mt-1.5 flex items-center gap-1.5 whitespace-nowrap">
@@ -2598,14 +2659,26 @@ export function ChatPage({
             <span className="text-xs font-semibold uppercase tracking-wider text-slate-400 px-1">
               会話履歴
             </span>
-            <button
-              type="button"
-              onClick={() => onSidebarOpenChange(false)}
-              className="p-1.5 rounded-lg hover:bg-slate-900 text-slate-400 hover:text-slate-100"
-              title="閉じる"
-            >
-              <X className="w-4 h-4" />
-            </button>
+            <div className="flex items-center gap-1">
+              {unreadConversationCount > 0 && onMarkAllRead && (
+                <button
+                  type="button"
+                  onClick={onMarkAllRead}
+                  className="text-[11px] px-1.5 py-1 rounded-md text-sky-400 hover:text-sky-300 hover:bg-slate-900 transition"
+                  title="未読マークをすべて既読にする"
+                >
+                  すべて既読
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => onSidebarOpenChange(false)}
+                className="p-1.5 rounded-lg hover:bg-slate-900 text-slate-400 hover:text-slate-100"
+                title="閉じる"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
           </div>
 
           <div className="flex items-center gap-2">
@@ -2683,10 +2756,11 @@ export function ChatPage({
           </div>
 
           {/* Unified Status Filter Pills */}
-          <div className="grid grid-cols-2 gap-1 bg-slate-900/60 p-0.5 rounded-lg border border-slate-800/80 text-[11px]">
+          <div className="grid grid-cols-3 gap-1 bg-slate-900/60 p-0.5 rounded-lg border border-slate-800/80 text-[11px]">
             {(
               [
                 ['all', `All (${totalConversations})`],
+                ['unread', `未読 (${unreadConversationCount})`],
                 ['active', `実行中 (${activeConversationCount})`],
               ] as const
             ).map(([id, label]) => (
@@ -2694,13 +2768,16 @@ export function ChatPage({
                 key={id}
                 type="button"
                 onClick={() => setStatusFilter(id)}
-                className={`py-1 px-1.5 rounded-md truncate transition ${
+                className={`inline-flex items-center justify-center gap-1 py-1 px-1.5 rounded-md truncate transition ${
                   statusFilter === id
                     ? 'bg-slate-800 text-slate-100 font-medium'
                     : 'text-slate-400 hover:text-slate-200'
                 }`}
               >
-                {label}
+                {id === 'unread' && unreadConversationCount > 0 && (
+                  <span className="w-1.5 h-1.5 rounded-full bg-sky-400 shrink-0" />
+                )}
+                <span className="truncate">{label}</span>
               </button>
             ))}
           </div>
@@ -2766,6 +2843,14 @@ export function ChatPage({
                                 title={`実行中: ${group.activeCount}件`}
                               />
                             )}
+                            {group.unreadCount > 0 && (
+                              <span
+                                data-testid="project-unread-dot"
+                                className="w-2 h-2 rounded-full bg-sky-400 shadow-[0_0_6px_rgba(56,189,248,0.65)] shrink-0"
+                                title={`未読: ${group.unreadCount}件`}
+                                aria-label={`未読 ${group.unreadCount} 件`}
+                              />
+                            )}
                           </div>
                           {disambiguator && (
                             <div className="text-[10px] font-mono text-slate-500 truncate">
@@ -2811,7 +2896,9 @@ export function ChatPage({
               <div className="text-xs text-slate-400">
                 {statusFilter === 'active'
                   ? '実行中の会話はありません'
-                  : onlineAgents.length === 0
+                  : statusFilter === 'unread'
+                    ? '未読の会話はありません'
+                    : onlineAgents.length === 0
                     ? 'オンラインのエージェントがありません'
                     : localLoading
                       ? '会話履歴を取得中...'
@@ -3036,6 +3123,32 @@ export function ChatPage({
                 status={activeManagedSession?.status}
                 onGoBack={onGoBack}
               >
+                {activeWorkspace ? (
+                  <span
+                    data-testid="conversation-workdir"
+                    className="inline-flex items-center gap-1 px-1.5 py-0.2 rounded bg-slate-900 border border-slate-800 font-mono text-indigo-300 text-[10px] truncate max-w-[160px] sm:max-w-[260px]"
+                    title={activeWorkspace.worktree_path || activeWorkspace.branch}
+                  >
+                    <GitBranch className="w-2.5 h-2.5 shrink-0" />
+                    <span className="truncate">{activeWorkspace.branch}</span>
+                  </span>
+                ) : (
+                  activeManagedSession?.work_dir && (
+                    <span
+                      data-testid="conversation-workdir"
+                      className="inline-flex items-center gap-1 px-1.5 py-0.2 rounded bg-slate-900 border border-slate-800 font-mono text-slate-200 text-[10px] truncate max-w-[160px] sm:max-w-[260px]"
+                      title={activeManagedSession.work_dir}
+                    >
+                      <FolderGit2 className="w-2.5 h-2.5 text-indigo-400 shrink-0" />
+                      <span className="truncate">{shortPath(activeManagedSession.work_dir)}</span>
+                    </span>
+                  )
+                )}
+                {activeManagedAgent && (
+                  <span className="inline-flex items-center gap-1 px-1.5 py-0.2 rounded bg-slate-900 border border-slate-800 text-slate-300 text-[10px]">
+                    <Cpu className="w-2.5 h-2.5 text-emerald-400" /> {activeManagedAgent.name}
+                  </span>
+                )}
                 {activeManagedSession && (
                   <span
                     className={`px-1.5 py-0.2 rounded border font-mono text-[10px] ${
@@ -3054,25 +3167,6 @@ export function ChatPage({
                           .join(' · ')})`
                       : ''}
                   </span>
-                )}
-                {activeManagedAgent && (
-                  <span className="inline-flex items-center gap-1 px-1.5 py-0.2 rounded bg-slate-900 border border-slate-800 text-slate-300 text-[10px]">
-                    <Cpu className="w-2.5 h-2.5 text-emerald-400" /> {activeManagedAgent.name}
-                  </span>
-                )}
-                {activeWorkspace ? (
-                  <span className="inline-flex items-center gap-1 font-mono text-indigo-300 truncate max-w-[140px] sm:max-w-[240px]">
-                    <GitBranch className="w-3 h-3 shrink-0" /> {activeWorkspace.branch}
-                  </span>
-                ) : (
-                  activeManagedSession?.work_dir && (
-                    <span
-                      className="inline-flex items-center gap-1 font-mono text-slate-400 truncate max-w-[140px] sm:max-w-[240px]"
-                      title={activeManagedSession.work_dir}
-                    >
-                      <FolderGit2 className="w-3 h-3 shrink-0" /> {shortPath(activeManagedSession.work_dir)}
-                    </span>
-                  )
                 )}
                 {activeLinkedTask && (
                   <button
@@ -3160,6 +3254,21 @@ export function ChatPage({
                 status={activeLocalContinueSession?.status}
                 onGoBack={onGoBack}
               >
+                {localDetail?.cwd && (
+                  <span
+                    data-testid="conversation-workdir"
+                    className="inline-flex items-center gap-1 px-1.5 py-0.2 rounded bg-slate-900 border border-slate-800 font-mono text-slate-200 text-[10px] truncate max-w-[160px] sm:max-w-[260px]"
+                    title={localDetail.cwd}
+                  >
+                    <FolderGit2 className="w-2.5 h-2.5 text-indigo-400 shrink-0" />
+                    <span className="truncate">{shortPath(localDetail.cwd)}</span>
+                  </span>
+                )}
+                {localDetail?.branch && (
+                  <span className="inline-flex items-center gap-1 font-mono text-indigo-300">
+                    <GitBranch className="w-3 h-3 shrink-0" /> {localDetail.branch}
+                  </span>
+                )}
                 <span className="px-1.5 py-0.2 rounded bg-slate-800 text-slate-200 border border-slate-700 text-[10px]">
                   {localDetail?.agent_name || agentMap.get(selection.agentId)?.name || selection.agentId}
                 </span>
@@ -3185,19 +3294,6 @@ export function ChatPage({
                           .filter(Boolean)
                           .join(' · ')})`
                       : ''}
-                  </span>
-                )}
-                {localDetail?.cwd && (
-                  <span
-                    className="inline-flex items-center gap-1 font-mono text-slate-400 truncate max-w-[140px] sm:max-w-[240px]"
-                    title={localDetail.cwd}
-                  >
-                    <FolderGit2 className="w-3 h-3 shrink-0" /> {shortPath(localDetail.cwd)}
-                  </span>
-                )}
-                {localDetail?.branch && (
-                  <span className="inline-flex items-center gap-1 font-mono text-indigo-300">
-                    <GitBranch className="w-3 h-3 shrink-0" /> {localDetail.branch}
                   </span>
                 )}
               </ConversationHeading>
@@ -3252,14 +3348,18 @@ export function ChatPage({
         )}
 
         {/* CHAT CODE REVIEW PANEL (Apply / Revert / Highlighted Diff) */}
-        {showAlwaysComposer && activeReviewAgentId && activeReviewWorkDir && (
-          <ChatReviewPanel
-            agentId={activeReviewAgentId}
-            workDir={activeReviewWorkDir}
-            refreshSignal={reviewRefreshSignal}
-            onOpenReviewSettings={onOpenReviewSettings}
-          />
-        )}
+        {showAlwaysComposer &&
+          activeReviewAgentId &&
+          (activeReviewWorkDir || inferredWriteTargets.candidateDirs.length > 0) && (
+            <ChatReviewPanel
+              agentId={activeReviewAgentId}
+              workDir={activeReviewWorkDir}
+              inferredWriteFiles={inferredWriteTargets.files}
+              inferredWriteDirs={inferredWriteTargets.candidateDirs}
+              refreshSignal={reviewRefreshSignal}
+              onOpenReviewSettings={onOpenReviewSettings}
+            />
+          )}
 
         {/* ALWAYS-VISIBLE BOTTOM CHAT COMPOSER (with file picker, clipboard image paste & drag-drop) */}
         {showAlwaysComposer && (
@@ -3464,11 +3564,18 @@ export function ChatPage({
                         setReasoningEffort(nextEffort);
                       }}
                     />
-                    <PermissionModeSelect
-                      provider={activeProvider}
-                      value={permissionMode}
-                      onChange={setPermissionMode}
-                    />
+                    <div className="col-span-2 flex flex-nowrap items-center gap-1.5 min-w-0 sm:contents">
+                      <PermissionModeSelect
+                        provider={activeProvider}
+                        value={permissionMode}
+                        onChange={setPermissionMode}
+                      />
+                      <ProviderQuotaBadge
+                        provider={activeProvider}
+                        agentId={activeModelAgentId}
+                        model={model}
+                      />
+                    </div>
                   </div>
 
                   <button

@@ -34,12 +34,15 @@ import {
   applyTerminalModifiers,
 } from '../utils/terminalKeys';
 
-export type TerminalStatus = 'connecting' | 'connected' | 'closed' | 'error';
+export type TerminalStatus = 'connecting' | 'connected' | 'reconnecting' | 'detached' | 'closed' | 'error';
 
 interface Props {
   workspaceId?: string;
   agentId?: string;
   workDir?: string;
+  terminalId?: string;
+  persist?: boolean;
+  syncGeneration?: number;
   title?: string;
   subtitle?: string;
   active?: boolean;
@@ -47,7 +50,19 @@ interface Props {
   softKeyboardOpen?: boolean;
   headerExtra?: ReactNode;
   onStatusChange?: (status: TerminalStatus) => void;
+  onTerminalIdChange?: (terminalId: string) => void;
   className?: string;
+}
+
+const RECONNECT_DELAYS_MS = [1000, 2000, 3000, 5000, 8000, 10000];
+
+function decodeBase64ToBytes(b64: string): Uint8Array {
+  const bin = atob(b64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) {
+    bytes[i] = bin.charCodeAt(i);
+  }
+  return bytes;
 }
 
 type DrawerTab = 'combos' | 'symbols' | 'nav' | 'input';
@@ -94,6 +109,9 @@ export function TerminalPane({
   workspaceId,
   agentId,
   workDir,
+  terminalId,
+  persist = true,
+  syncGeneration = 0,
   title,
   subtitle,
   active = true,
@@ -101,6 +119,7 @@ export function TerminalPane({
   softKeyboardOpen = false,
   headerExtra,
   onStatusChange,
+  onTerminalIdChange,
   className = '',
 }: Props) {
   const hostRef = useRef<HTMLDivElement | null>(null);
@@ -109,10 +128,26 @@ export function TerminalPane({
   const wsRef = useRef<WebSocket | null>(null);
   const onStatusChangeRef = useRef(onStatusChange);
   onStatusChangeRef.current = onStatusChange;
+  const onTerminalIdChangeRef = useRef(onTerminalIdChange);
+  onTerminalIdChangeRef.current = onTerminalIdChange;
+  const titleRef = useRef(title);
+  titleRef.current = title;
+
+  const terminalIdRef = useRef<string>(terminalId || '');
+  const lastSeqRef = useRef<number>(0);
+  const processExitedRef = useRef<boolean>(false);
+  const takenOverRef = useRef<boolean>(false);
+  const nonRetryableRef = useRef<boolean>(false);
+  const reconnectAttemptRef = useRef<number>(0);
+  const reconnectTimerRef = useRef<number | null>(null);
+  const hasConnectedOnceRef = useRef<boolean>(false);
+  const connectFnRef = useRef<((opts?: { fresh?: boolean; manual?: boolean }) => void) | null>(null);
 
   const [status, setStatus] = useState<TerminalStatus>('connecting');
+  const statusRef = useRef<TerminalStatus>(status);
+  statusRef.current = status;
   const [errMsg, setErrMsg] = useState('');
-  const [epoch, setEpoch] = useState(0);
+  const [reconnectAttempt, setReconnectAttempt] = useState(0);
   const [dims, setDims] = useState<{ cols: number; rows: number }>({ cols: 0, rows: 0 });
   const [fontSize, setFontSize] = useState<number>(readInitialFontSize);
   const [showKeybar, setShowKeybar] = useState<boolean>(readInitialKeybarVisible);
@@ -139,6 +174,7 @@ export function TerminalPane({
   }, []);
 
   const updateStatus = useCallback((next: TerminalStatus) => {
+    statusRef.current = next;
     setStatus(next);
     onStatusChangeRef.current?.(next);
   }, []);
@@ -212,10 +248,19 @@ export function TerminalPane({
 
   // Build WebSocket endpoint URL for either workspace or direct agent shell
   const buildWsUrl = useCallback(
-    (cols: number, rows: number) => {
+    (cols: number, rows: number, targetTermId?: string, afterSeq?: number) => {
       const qs = new URLSearchParams();
       if (cols >= 20) qs.set('cols', String(cols));
       if (rows >= 5) qs.set('rows', String(rows));
+      if (persist) qs.set('persist', '1');
+      if (targetTermId) {
+        qs.set('terminal_id', targetTermId);
+        if (afterSeq && afterSeq > 0) {
+          qs.set('after_seq', String(afterSeq));
+        }
+      } else if (titleRef.current) {
+        qs.set('label', titleRef.current);
+      }
       if (workspaceId) {
         return `${wsBaseURL()}/api/v1/workspaces/${encodeURIComponent(workspaceId)}/terminal/ws?${qs.toString()}`;
       }
@@ -227,12 +272,29 @@ export function TerminalPane({
       }
       return '';
     },
-    [workspaceId, agentId, workDir]
+    [workspaceId, agentId, workDir, persist]
   );
 
   useEffect(() => {
     const el = hostRef.current;
     if (!el || (!workspaceId && !agentId)) return;
+
+    let disposed = false;
+    terminalIdRef.current = terminalId || '';
+    lastSeqRef.current = 0;
+    processExitedRef.current = false;
+    takenOverRef.current = false;
+    nonRetryableRef.current = false;
+    reconnectAttemptRef.current = 0;
+    hasConnectedOnceRef.current = false;
+    setReconnectAttempt(0);
+
+    const clearReconnectTimer = () => {
+      if (reconnectTimerRef.current !== null) {
+        window.clearTimeout(reconnectTimerRef.current);
+        reconnectTimerRef.current = null;
+      }
+    };
 
     const term = new Terminal({
       cursorBlink: true,
@@ -269,27 +331,6 @@ export function TerminalPane({
     termRef.current = term;
     fitRef.current = fit;
 
-    let initialCols = 80;
-    let initialRows = 24;
-    try {
-      fit.fit();
-      if (term.cols > 0 && term.rows > 0) {
-        initialCols = term.cols;
-        initialRows = term.rows;
-        setDims({ cols: term.cols, rows: term.rows });
-      }
-    } catch {
-      // ignore initial layout race
-    }
-
-    const wsUrl = buildWsUrl(initialCols, initialRows);
-    if (!wsUrl) return;
-
-    updateStatus('connecting');
-    setErrMsg('');
-    const ws = new WebSocket(wsUrl);
-    wsRef.current = ws;
-
     const sendResize = () => {
       try {
         fit.fit();
@@ -297,64 +338,245 @@ export function TerminalPane({
           setDims((prev) =>
             prev.cols === term.cols && prev.rows === term.rows ? prev : { cols: term.cols, rows: term.rows }
           );
-          if (ws.readyState === WebSocket.OPEN) {
-            ws.send(JSON.stringify({ type: 'resize', cols: term.cols, rows: term.rows }));
+          const curWs = wsRef.current;
+          if (curWs && curWs.readyState === WebSocket.OPEN) {
+            curWs.send(JSON.stringify({ type: 'resize', cols: term.cols, rows: term.rows }));
           }
         }
       } catch {
-        // ignore
+        // ignore layout race
       }
     };
 
     const initialFitTimer = window.setTimeout(sendResize, 60);
 
-    ws.onopen = () => {
-      updateStatus('connected');
-      sendResize();
+    const scheduleAutoReconnect = () => {
+      if (disposed || !persist) return;
+      if (processExitedRef.current || takenOverRef.current || nonRetryableRef.current) return;
+      if (!terminalIdRef.current) return;
+      if (reconnectTimerRef.current !== null) return;
+
+      const attempt = reconnectAttemptRef.current;
+      const delay = RECONNECT_DELAYS_MS[Math.min(attempt, RECONNECT_DELAYS_MS.length - 1)];
+      reconnectAttemptRef.current = attempt + 1;
+      setReconnectAttempt(attempt + 1);
+      updateStatus('reconnecting');
+
+      reconnectTimerRef.current = window.setTimeout(() => {
+        reconnectTimerRef.current = null;
+        if (!disposed) {
+          connectSocket({ manual: false });
+        }
+      }, delay);
     };
 
-    ws.onmessage = (ev) => {
+    const connectSocket = (opts?: { fresh?: boolean; manual?: boolean }) => {
+      if (disposed) return;
+      clearReconnectTimer();
+
+      if (opts?.fresh) {
+        terminalIdRef.current = '';
+        lastSeqRef.current = 0;
+        processExitedRef.current = false;
+        takenOverRef.current = false;
+        nonRetryableRef.current = false;
+        reconnectAttemptRef.current = 0;
+        hasConnectedOnceRef.current = false;
+        setReconnectAttempt(0);
+        onTerminalIdChangeRef.current?.('');
+        term.reset();
+      } else if (opts?.manual) {
+        takenOverRef.current = false;
+        nonRetryableRef.current = false;
+        reconnectAttemptRef.current = 0;
+        setReconnectAttempt(0);
+      }
+
+      const prevWs = wsRef.current;
+      if (prevWs) {
+        wsRef.current = null;
+        try {
+          prevWs.close();
+        } catch {
+          // ignore
+        }
+      }
+
+      let initialCols = 80;
+      let initialRows = 24;
       try {
-        const msg = JSON.parse(ev.data);
-        if (msg.error) {
-          updateStatus('error');
-          setErrMsg(msg.error);
-          term.writeln(`\r\n\x1b[31m[terminal error] ${msg.error}\x1b[0m`);
-          return;
-        }
-        if (msg.data_b64) {
-          const bin = atob(msg.data_b64);
-          const bytes = new Uint8Array(bin.length);
-          for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-          term.write(bytes);
-        }
-        if (msg.closed) {
-          updateStatus('closed');
-          term.writeln(`\r\n\x1b[33m[process exited with code ${msg.exit_code ?? 0}]\x1b[0m`);
+        fit.fit();
+        if (term.cols > 0 && term.rows > 0) {
+          initialCols = term.cols;
+          initialRows = term.rows;
+          setDims({ cols: term.cols, rows: term.rows });
         }
       } catch {
-        // ignore
+        // ignore initial layout race
       }
+
+      const attachingId = terminalIdRef.current || undefined;
+      const wsUrl = buildWsUrl(initialCols, initialRows, attachingId, lastSeqRef.current);
+      if (!wsUrl) return;
+
+      updateStatus(attachingId && hasConnectedOnceRef.current ? 'reconnecting' : 'connecting');
+      setErrMsg('');
+
+      const ws = new WebSocket(wsUrl);
+      wsRef.current = ws;
+
+      ws.onopen = () => {
+        if (disposed || wsRef.current !== ws) return;
+        reconnectAttemptRef.current = 0;
+        setReconnectAttempt(0);
+        if (!persist) {
+          hasConnectedOnceRef.current = true;
+          updateStatus('connected');
+          sendResize();
+        }
+      };
+
+      ws.onmessage = (ev) => {
+        if (disposed || wsRef.current !== ws) return;
+        try {
+          const msg = JSON.parse(ev.data);
+          if (msg.type === 'ready') {
+            const wasReconnect = hasConnectedOnceRef.current;
+            hasConnectedOnceRef.current = true;
+            reconnectAttemptRef.current = 0;
+            setReconnectAttempt(0);
+            processExitedRef.current = false;
+            takenOverRef.current = false;
+            nonRetryableRef.current = false;
+
+            if (msg.terminal_id && msg.terminal_id !== terminalIdRef.current) {
+              terminalIdRef.current = msg.terminal_id;
+              onTerminalIdChangeRef.current?.(msg.terminal_id);
+            }
+            if (msg.reattached) {
+              if (msg.truncated && lastSeqRef.current > 0) {
+                term.reset();
+              }
+              if (msg.replay_b64) {
+                term.write(decodeBase64ToBytes(msg.replay_b64));
+              }
+              if (typeof msg.seq === 'number' && msg.seq > lastSeqRef.current) {
+                lastSeqRef.current = msg.seq;
+              }
+              if (wasReconnect) {
+                showToast('シェルに再接続しました');
+              }
+            } else if (typeof msg.seq === 'number' && msg.seq > lastSeqRef.current) {
+              lastSeqRef.current = msg.seq;
+            }
+            updateStatus('connected');
+            sendResize();
+            return;
+          }
+
+          if (msg.type === 'detached') {
+            takenOverRef.current = true;
+            clearReconnectTimer();
+            updateStatus('detached');
+            setErrMsg(
+              msg.reason === 'attached_elsewhere'
+                ? '別のタブまたはデバイスがこの端末に接続しました'
+                : '端末接続が一時切断されました'
+            );
+            return;
+          }
+
+          if (msg.error) {
+            if (msg.code === 'session_not_found' || msg.code === 'target_mismatch') {
+              nonRetryableRef.current = true;
+              terminalIdRef.current = '';
+              lastSeqRef.current = 0;
+              onTerminalIdChangeRef.current?.('');
+              updateStatus('closed');
+              setErrMsg('前回のシェルセッションは終了しています');
+              term.writeln('\r\n\x1b[33m[previous terminal session has ended]\x1b[0m');
+              return;
+            }
+            nonRetryableRef.current = true;
+            updateStatus('error');
+            setErrMsg(msg.error);
+            term.writeln(`\r\n\x1b[31m[terminal error] ${msg.error}\x1b[0m`);
+            return;
+          }
+
+          if (msg.data_b64) {
+            if (typeof msg.seq === 'number' && msg.seq > 0) {
+              if (msg.seq <= lastSeqRef.current) {
+                return;
+              }
+              lastSeqRef.current = msg.seq;
+            }
+            term.write(decodeBase64ToBytes(msg.data_b64));
+          }
+
+          if (msg.closed) {
+            processExitedRef.current = true;
+            clearReconnectTimer();
+            terminalIdRef.current = '';
+            lastSeqRef.current = 0;
+            onTerminalIdChangeRef.current?.('');
+            updateStatus('closed');
+            if (msg.reason === 'idle_timeout') {
+              setErrMsg('無操作タイムアウトにより終了しました');
+              term.writeln('\r\n\x1b[33m[session closed due to idle timeout]\x1b[0m');
+            } else if (msg.reason === 'user_closed') {
+              term.writeln('\r\n\x1b[33m[session closed]\x1b[0m');
+            } else {
+              term.writeln(`\r\n\x1b[33m[process exited with code ${msg.exit_code ?? 0}]\x1b[0m`);
+            }
+          }
+        } catch {
+          // ignore malformed frame
+        }
+      };
+
+      ws.onerror = () => {
+        if (disposed || wsRef.current !== ws) return;
+        if (persist && terminalIdRef.current && !processExitedRef.current && !takenOverRef.current && !nonRetryableRef.current) {
+          setErrMsg('接続が中断されました。再接続を試みています...');
+          return;
+        }
+        updateStatus('error');
+        setErrMsg('WebSocket connection error');
+      };
+
+      ws.onclose = () => {
+        if (disposed || wsRef.current !== ws) return;
+        wsRef.current = null;
+        if (processExitedRef.current || takenOverRef.current || nonRetryableRef.current) {
+          return;
+        }
+        if (persist && terminalIdRef.current) {
+          scheduleAutoReconnect();
+          return;
+        }
+        setStatus((prev) => {
+          const next = prev === 'error' ? prev : 'closed';
+          statusRef.current = next;
+          onStatusChangeRef.current?.(next);
+          return next;
+        });
+      };
     };
 
-    ws.onerror = () => {
-      updateStatus('error');
-      setErrMsg('WebSocket connection error');
-    };
-
-    ws.onclose = () => {
-      setStatus((prev) => {
-        const next = prev === 'error' ? prev : 'closed';
-        onStatusChangeRef.current?.(next);
-        return next;
-      });
-    };
+    connectFnRef.current = connectSocket;
+    const initialConnectTimer = window.setTimeout(() => {
+      if (!disposed) {
+        connectSocket({ manual: false });
+      }
+    }, 0);
 
     const dataSub = term.onData((data) => {
-      if (ws.readyState !== WebSocket.OPEN) return;
+      const curWs = wsRef.current;
+      if (!curWs || curWs.readyState !== WebSocket.OPEN) return;
       const mods = modifiersRef.current;
       const { sequence, consumed } = applyTerminalModifiers(data, mods.ctrl !== 'off', mods.alt !== 'off');
-      ws.send(JSON.stringify({ type: 'input', data: sequence }));
+      curWs.send(JSON.stringify({ type: 'input', data: sequence }));
       if (consumed) {
         const next: ActiveModifiers = {
           ctrl: mods.ctrl === 'once' ? 'off' : mods.ctrl,
@@ -384,27 +606,76 @@ export function TerminalPane({
     };
     window.visualViewport?.addEventListener('resize', onViewportResize);
 
+    const tryImmediateResume = () => {
+      if (disposed || !persist) return;
+      if (processExitedRef.current || takenOverRef.current || nonRetryableRef.current) return;
+      if (!terminalIdRef.current) return;
+      const curWs = wsRef.current;
+      if (!curWs || curWs.readyState === WebSocket.CLOSED || curWs.readyState === WebSocket.CLOSING) {
+        connectSocket({ manual: true });
+      }
+    };
+
+    const onOnline = () => tryImmediateResume();
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        tryImmediateResume();
+      }
+    };
+    window.addEventListener('online', onOnline);
+    document.addEventListener('visibilitychange', onVisibilityChange);
+
     return () => {
+      disposed = true;
+      connectFnRef.current = null;
+      clearReconnectTimer();
+      window.clearTimeout(initialConnectTimer);
       window.clearTimeout(initialFitTimer);
+      window.removeEventListener('online', onOnline);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
       window.visualViewport?.removeEventListener('resize', onViewportResize);
       helperTextarea?.removeEventListener('focus', onTermFocus);
       helperTextarea?.removeEventListener('blur', onTermBlur);
       ro.disconnect();
       dataSub.dispose();
       setTermFocused(false);
+      const activeWs = wsRef.current;
       wsRef.current = null;
       termRef.current = null;
       fitRef.current = null;
-      try {
-        ws.close();
-      } catch {
-        // ignore
+      if (activeWs) {
+        try {
+          activeWs.close();
+        } catch {
+          // ignore
+        }
       }
       term.dispose();
     };
-    // fontSize is handled dynamically in a separate effect so changing font size doesn't drop the shell
+    // fontSize is handled dynamically in a separate effect so changing font size doesn't drop the shell.
+    // terminalId is only consumed as the initial session to attach to; runtime updates come from ready frames.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [workspaceId, agentId, workDir, epoch, buildWsUrl, updateStatus]);
+  }, [workspaceId, agentId, workDir, persist, buildWsUrl, updateStatus, showToast]);
+
+  // Kick immediate reconnect when global WS / network recovers
+  useEffect(() => {
+    if (!syncGeneration || !persist) return;
+    if (processExitedRef.current || takenOverRef.current || nonRetryableRef.current) return;
+    if (!terminalIdRef.current) return;
+    const curWs = wsRef.current;
+    if (!curWs || curWs.readyState === WebSocket.CLOSED || curWs.readyState === WebSocket.CLOSING) {
+      connectFnRef.current?.({ manual: true });
+    }
+  }, [syncGeneration, persist]);
+
+  const handleManualReconnect = useCallback(() => {
+    vibrateTap();
+    if (terminalIdRef.current && !processExitedRef.current) {
+      connectFnRef.current?.({ manual: true });
+    } else {
+      connectFnRef.current?.({ fresh: true, manual: true });
+    }
+  }, []);
 
   // Apply font size live without reconnecting
   useEffect(() => {
@@ -636,9 +907,11 @@ export function TerminalPane({
               className={`w-2 h-2 rounded-full shrink-0 ${
                 status === 'connected'
                   ? 'bg-emerald-400'
-                  : status === 'connecting'
+                  : status === 'connecting' || status === 'reconnecting'
                     ? 'bg-amber-400 animate-pulse'
-                    : 'bg-rose-400'
+                    : status === 'detached'
+                      ? 'bg-sky-400'
+                      : 'bg-rose-400'
               }`}
             />
             <div className="min-w-0 flex items-center gap-1.5">
@@ -733,12 +1006,22 @@ export function TerminalPane({
               type="button"
               tabIndex={-1}
               onMouseDown={(e) => e.preventDefault()}
-              onClick={() => setEpoch((e) => e + 1)}
-              className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-slate-800 hover:bg-slate-700 text-slate-200 text-[11px]"
-              title="シェルを再接続"
+              onClick={handleManualReconnect}
+              className={`inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] transition ${
+                status === 'reconnecting' || status === 'detached' || status === 'closed' || status === 'error'
+                  ? 'bg-indigo-600 hover:bg-indigo-500 text-white font-medium'
+                  : 'bg-slate-800 hover:bg-slate-700 text-slate-200'
+              }`}
+              title={
+                status === 'closed' || status === 'error'
+                  ? '新しいシェルを開始'
+                  : '実行中のシェルに再接続'
+              }
             >
-              <RotateCw className="w-3 h-3" />
-              <span className="hidden sm:inline">Reconnect</span>
+              <RotateCw className={`w-3 h-3 ${status === 'reconnecting' ? 'animate-spin' : ''}`} />
+              <span className="hidden sm:inline">
+                {status === 'closed' || status === 'error' ? 'New Shell' : 'Reconnect'}
+              </span>
             </button>
           </div>
         </div>
@@ -747,6 +1030,38 @@ export function TerminalPane({
       {/* Main xterm.js viewport */}
       <div className="relative flex-1 min-h-0 overflow-hidden bg-[#090d16]">
         <div ref={hostRef} className="w-full h-full" />
+
+        {/* Reconnect / Detached / Closed overlay banner */}
+        {(status === 'reconnecting' || status === 'detached' || status === 'closed') && (
+          <div
+            data-testid="terminal-reconnect-banner"
+            className={`absolute top-2 left-1/2 -translate-x-1/2 z-20 flex items-center gap-2.5 px-3 py-1.5 rounded-xl border shadow-xl backdrop-blur-md text-xs max-w-[92%] ${
+              status === 'reconnecting'
+                ? 'bg-amber-950/90 border-amber-500/50 text-amber-100'
+                : status === 'detached'
+                  ? 'bg-sky-950/90 border-sky-500/50 text-sky-100'
+                  : 'bg-slate-900/95 border-slate-700 text-slate-200'
+            }`}
+          >
+            <span className="truncate">
+              {status === 'reconnecting'
+                ? `接続が切れました — 自動再接続中${reconnectAttempt > 0 ? ` (${reconnectAttempt})` : ''}...`
+                : status === 'detached'
+                  ? '別のタブまたはデバイスでこの端末に接続中です'
+                  : errMsg || 'シェルセッションが終了しました'}
+            </span>
+            <button
+              type="button"
+              tabIndex={-1}
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={handleManualReconnect}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-[11px] font-medium shrink-0 transition"
+            >
+              <RotateCw className={`w-3 h-3 ${status === 'reconnecting' ? 'animate-spin' : ''}`} />
+              {status === 'closed' ? '新しいシェルを開く' : status === 'detached' ? 'ここで再接続' : '今すぐ再接続'}
+            </button>
+          </div>
+        )}
 
         {/* Subtle status / feedback toast */}
         {(toast || modifierBanner) && (

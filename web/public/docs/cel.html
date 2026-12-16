@@ -1,0 +1,425 @@
+<!doctype html>
+<html lang="ja">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Kanban CEL 式リファレンス — Vibe Planet</title>
+    <style>
+      :root {
+        color-scheme: dark;
+        --bg: #020617;
+        --surface: #0f172a;
+        --surface-2: #1e293b;
+        --border: #1e293b;
+        --text: #e2e8f0;
+        --muted: #94a3b8;
+        --accent: #818cf8;
+        --accent-soft: rgba(99, 102, 241, 0.16);
+        --code-bg: #090e1c;
+        --emerald: #34d399;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        background: var(--bg);
+        color: var(--text);
+        font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Hiragino Sans', 'Noto Sans JP', sans-serif;
+        line-height: 1.65;
+      }
+      .container {
+        max-width: 920px;
+        margin: 0 auto;
+        padding: 32px 20px 64px;
+      }
+      header {
+        border-bottom: 1px solid var(--border);
+        padding-bottom: 20px;
+        margin-bottom: 28px;
+      }
+      .badge {
+        display: inline-block;
+        padding: 2px 10px;
+        border-radius: 999px;
+        background: var(--accent-soft);
+        color: var(--accent);
+        font-size: 12px;
+        font-weight: 600;
+        margin-bottom: 8px;
+      }
+      h1 {
+        margin: 0 0 8px;
+        font-size: 26px;
+        color: #f8fafc;
+      }
+      h2 {
+        margin: 32px 0 12px;
+        font-size: 18px;
+        color: #f1f5f9;
+        border-left: 3px solid var(--accent);
+        padding-left: 10px;
+      }
+      h3 {
+        margin: 20px 0 8px;
+        font-size: 14px;
+        color: #cbd5e1;
+      }
+      p {
+        margin: 0 0 12px;
+        color: var(--muted);
+        font-size: 14px;
+      }
+      .card {
+        background: var(--surface);
+        border: 1px solid var(--border);
+        border-radius: 12px;
+        padding: 16px 18px;
+        margin-bottom: 16px;
+      }
+      table {
+        width: 100%;
+        border-collapse: collapse;
+        font-size: 13px;
+        margin-bottom: 8px;
+      }
+      th,
+      td {
+        text-align: left;
+        padding: 9px 10px;
+        border-bottom: 1px solid var(--border);
+        vertical-align: top;
+      }
+      th {
+        color: #94a3b8;
+        font-weight: 600;
+        font-size: 12px;
+      }
+      tr:last-child td {
+        border-bottom: none;
+      }
+      code {
+        font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+        font-size: 12.5px;
+        background: var(--code-bg);
+        border: 1px solid rgba(148, 163, 184, 0.16);
+        padding: 1px 6px;
+        border-radius: 5px;
+        color: #c7d2fe;
+      }
+      pre {
+        margin: 8px 0 14px;
+        padding: 12px 14px;
+        background: var(--code-bg);
+        border: 1px solid var(--border);
+        border-radius: 10px;
+        overflow-x: auto;
+      }
+      pre code {
+        border: none;
+        padding: 0;
+        background: transparent;
+        color: #e2e8f0;
+      }
+      .type {
+        color: var(--emerald);
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 12px;
+      }
+      .grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+        gap: 12px;
+      }
+      .recipe {
+        background: var(--surface);
+        border: 1px solid var(--border);
+        border-radius: 10px;
+        padding: 12px 14px;
+      }
+      .recipe-title {
+        font-size: 13px;
+        font-weight: 600;
+        color: #f8fafc;
+        margin-bottom: 6px;
+      }
+      .note {
+        font-size: 12.5px;
+        color: #94a3b8;
+        background: rgba(99, 102, 241, 0.08);
+        border: 1px solid rgba(99, 102, 241, 0.25);
+        border-radius: 10px;
+        padding: 12px 14px;
+        margin-top: 12px;
+      }
+      a {
+        color: var(--accent);
+      }
+    </style>
+  </head>
+  <body>
+    <div class="container">
+      <header>
+        <span class="badge">Vibe Planet Kanban</span>
+        <h1>CEL 式リファレンス</h1>
+        <p>
+          Kanban Workspace の<strong>各カラム条件 (Column CEL)</strong>、<strong>ボード共通フィルタ (Filter CEL)</strong>、
+          および<strong>プロジェクト範囲指定 (Project CEL)</strong>で利用可能なフィールド・演算子・関数の一覧です。
+          式はすべて真偽値 (<code>true</code> / <code>false</code>) を返す必要があります（最大 2048 文字）。
+        </p>
+      </header>
+
+      <h2>1. デフォルトカラムの CEL 式</h2>
+      <div class="card">
+        <p>新規 Kanban Workspace 作成時、各デフォルトカラムには対応する <code>status</code> 条件が最初から設定されます。自由に編集・削除・追加できます。</p>
+        <table>
+          <thead>
+            <tr>
+              <th>カラム</th>
+              <th>デフォルト CEL</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr><td>Backlog</td><td><code>status == "backlog"</code></td></tr>
+            <tr><td>Todo</td><td><code>status == "todo"</code></td></tr>
+            <tr><td>In Progress</td><td><code>status == "in_progress"</code></td></tr>
+            <tr><td>In Review</td><td><code>status == "in_review"</code></td></tr>
+            <tr><td>Done</td><td><code>status == "done"</code></td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h2>2. カラム / タスク CEL で利用可能なフィールド</h2>
+      <div class="card">
+        <table>
+          <thead>
+            <tr>
+              <th>フィールド名（別名）</th>
+              <th>型</th>
+              <th>説明・取りうる値</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>status</code></td>
+              <td><span class="type">string</span></td>
+              <td>タスク状態: <code>"backlog"</code>, <code>"todo"</code>, <code>"in_progress"</code>, <code>"in_review"</code>, <code>"done"</code>, <code>"cancelled"</code></td>
+            </tr>
+            <tr>
+              <td><code>labels</code> / <code>tags</code></td>
+              <td><span class="type">list&lt;string&gt;</span></td>
+              <td>タスク / GitHub Issue のラベル一覧（<code>in</code> は大文字・小文字を区別しません）</td>
+            </tr>
+            <tr>
+              <td><code>priority</code></td>
+              <td><span class="type">string</span></td>
+              <td>優先度: <code>"low"</code>, <code>"medium"</code>, <code>"high"</code>, <code>"urgent"</code></td>
+            </tr>
+            <tr>
+              <td><code>title</code></td>
+              <td><span class="type">string</span></td>
+              <td>タスク / Issue のタイトル</td>
+            </tr>
+            <tr>
+              <td><code>description</code> / <code>body</code></td>
+              <td><span class="type">string</span></td>
+              <td>説明文 / GitHub Issue 本文</td>
+            </tr>
+            <tr>
+              <td><code>state</code></td>
+              <td><span class="type">string</span></td>
+              <td>GitHub Issue の状態: <code>"open"</code>, <code>"closed"</code>（ローカルタスクは <code>""</code>）</td>
+            </tr>
+            <tr>
+              <td><code>repo</code> / <code>github_repo</code></td>
+              <td><span class="type">string</span></td>
+              <td>紐づく GitHub リポジトリ（例: <code>"owner/repo"</code>）</td>
+            </tr>
+            <tr>
+              <td><code>issue_number</code> / <code>number</code></td>
+              <td><span class="type">int</span></td>
+              <td>GitHub Issue 番号（未連携時は <code>0</code>）</td>
+            </tr>
+            <tr>
+              <td><code>is_github</code></td>
+              <td><span class="type">bool</span></td>
+              <td>GitHub Issue 連携タスクなら <code>true</code></td>
+            </tr>
+            <tr>
+              <td><code>parent_issue</code> / <code>parent_issue_number</code></td>
+              <td><span class="type">int</span></td>
+              <td>親 GitHub Issue 番号（なしは <code>0</code>）</td>
+            </tr>
+            <tr>
+              <td><code>parent_title</code> / <code>parent_issue_title</code></td>
+              <td><span class="type">string</span></td>
+              <td>親 Issue のタイトル</td>
+            </tr>
+            <tr>
+              <td><code>has_parent</code></td>
+              <td><span class="type">bool</span></td>
+              <td>親タスクまたは親 Issue が設定されていれば <code>true</code></td>
+            </tr>
+            <tr>
+              <td><code>provider</code></td>
+              <td><span class="type">string</span></td>
+              <td>実行プロバイダ: <code>"shell"</code>, <code>"claude"</code>, <code>"codex"</code>, <code>"opencode"</code>, <code>"agy"</code>, <code>"copilot"</code></td>
+            </tr>
+            <tr>
+              <td><code>project_id</code>, <code>project_name</code>, <code>project_repo_path</code>, <code>project_repo_url</code></td>
+              <td><span class="type">string</span></td>
+              <td>所属プロジェクトの属性</td>
+            </tr>
+            <tr>
+              <td><code>project.id</code>, <code>project.name</code>, <code>project.repo</code>, <code>project.repo_path</code>, <code>project.repo_url</code></td>
+              <td><span class="type">object</span></td>
+              <td>所属プロジェクトのネストアクセス（<code>project.repo</code> は <code>owner/repo</code> 形式）</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h2>3. 演算子・関数・メソッド</h2>
+      <div class="card">
+        <table>
+          <thead>
+            <tr>
+              <th>構文</th>
+              <th>説明</th>
+              <th>使用例</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>&amp;&amp;</code>, <code>||</code>, <code>!</code>, <code>(...)</code></td>
+              <td>論理 AND / OR / NOT / グループ化</td>
+              <td><code>status == "todo" &amp;&amp; !("wontfix" in labels)</code></td>
+            </tr>
+            <tr>
+              <td><code>==</code>, <code>!=</code>, <code>&lt;</code>, <code>&lt;=</code>, <code>&gt;</code>, <code>&gt;=</code></td>
+              <td>等価・大小比較</td>
+              <td><code>issue_number &gt; 100</code></td>
+            </tr>
+            <tr>
+              <td><code>x in list</code> / <code>sub in str</code></td>
+              <td>リスト包含（文字列は大文字小文字無視）または部分文字列判定</td>
+              <td><code>"bug" in labels</code> / <code>priority in ["high", "urgent"]</code></td>
+            </tr>
+            <tr>
+              <td><code>size(v)</code></td>
+              <td>リスト要素数または文字列長</td>
+              <td><code>size(labels) == 0</code></td>
+            </tr>
+            <tr>
+              <td><code>has(field)</code></td>
+              <td>フィールドが空でない / 0 でないかを判定</td>
+              <td><code>has(parent_issue)</code> / <code>has(project.repo_url)</code></td>
+            </tr>
+            <tr>
+              <td><code>s.contains("sub")</code></td>
+              <td>大文字・小文字を区別しない部分文字列一致</td>
+              <td><code>title.contains("auth")</code></td>
+            </tr>
+            <tr>
+              <td><code>s.startsWith("pre")</code> / <code>s.endsWith("suf")</code></td>
+              <td>前方一致 / 後方一致</td>
+              <td><code>project.name.startsWith("acme-")</code></td>
+            </tr>
+            <tr>
+              <td><code>s.matches("regex")</code></td>
+              <td>正規表現マッチ</td>
+              <td><code>title.matches("(?i)^fix:")</code></td>
+            </tr>
+            <tr>
+              <td><code>s.toLowerCase()</code></td>
+              <td>小文字へ変換</td>
+              <td><code>title.toLowerCase().startsWith("wip")</code></td>
+            </tr>
+            <tr>
+              <td><code>list.exists(x, expr)</code></td>
+              <td>いずれかの要素が条件を満たすか</td>
+              <td><code>labels.exists(l, l.startsWith("area:"))</code></td>
+            </tr>
+            <tr>
+              <td><code>list.all(x, expr)</code></td>
+              <td>すべての要素が条件を満たすか</td>
+              <td><code>labels.all(l, l != "blocked")</code></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h2>4. 実践レシピ（カラム設定例）</h2>
+      <div class="grid">
+        <div class="recipe">
+          <div class="recipe-title">緊急バグ専用カラム</div>
+          <pre><code>priority == "urgent" &amp;&amp; "bug" in labels &amp;&amp; status != "done"</code></pre>
+        </div>
+        <div class="recipe">
+          <div class="recipe-title">レビュー待ち（ステータス or ラベル）</div>
+          <pre><code>status == "in_review" || "needs-review" in labels</code></pre>
+        </div>
+        <div class="recipe">
+          <div class="recipe-title">Frontend の未着手タスク</div>
+          <pre><code>status == "todo" &amp;&amp; "area:frontend" in labels &amp;&amp; !("wontfix" in labels)</code></pre>
+        </div>
+        <div class="recipe">
+          <div class="recipe-title">特定リポジトリの Open Issue</div>
+          <pre><code>repo == "acme/web" &amp;&amp; state == "open"</code></pre>
+        </div>
+        <div class="recipe">
+          <div class="recipe-title">ラベル未設定のトリアージ待ち</div>
+          <pre><code>status == "backlog" &amp;&amp; size(labels) == 0</code></pre>
+        </div>
+        <div class="recipe">
+          <div class="recipe-title">親 Issue #42 の子タスク（完了以外）</div>
+          <pre><code>parent_issue == 42 &amp;&amp; status != "done"</code></pre>
+        </div>
+      </div>
+
+      <h2>5. Project CEL フィールド（高度なプロジェクト動的指定）</h2>
+      <div class="card">
+        <p>通常の複数選択チェックボックスに加え、必要に応じて Project CEL でプロジェクトを動的包含できます。</p>
+        <table>
+          <thead>
+            <tr>
+              <th>フィールド</th>
+              <th>型</th>
+              <th>説明</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>id</code>, <code>name</code>, <code>description</code></td>
+              <td><span class="type">string</span></td>
+              <td>プロジェクト ID・名前・説明</td>
+            </tr>
+            <tr>
+              <td><code>repo</code> / <code>github_repo</code></td>
+              <td><span class="type">string</span></td>
+              <td>デフォルト remote から抽出された <code>owner/repo</code></td>
+            </tr>
+            <tr>
+              <td><code>repo_url</code>, <code>repo_path</code>, <code>default_branch</code></td>
+              <td><span class="type">string</span></td>
+              <td>リモート URL・ローカルパス・デフォルトブランチ</td>
+            </tr>
+            <tr>
+              <td><code>default_provider</code>, <code>agent_name</code>, <code>import_source</code></td>
+              <td><span class="type">string</span></td>
+              <td>デフォルトプロバイダ・接続エージェント名・インポート元</td>
+            </tr>
+            <tr>
+              <td><code>has_repo_url</code>, <code>has_agent</code></td>
+              <td><span class="type">bool</span></td>
+              <td>リモート URL / エージェント設定の有無</td>
+            </tr>
+          </tbody>
+        </table>
+        <div class="note">
+          例: <code>name.startsWith("acme-") || repo.startsWith("acme/")</code>（<code>project.name</code> のように <code>project.*</code> プレフィックスでも参照できます）
+        </div>
+      </div>
+    </div>
+  </body>
+</html>

@@ -871,12 +871,16 @@ func extractClaudeContentEvents(recType string, raw json.RawMessage, ts string) 
 				})
 			case "tool_use":
 				cmd := truncateString(string(bytes.TrimSpace(b.Input)), 1500)
+				pl := map[string]any{
+					"tool":    b.Name,
+					"command": cmd,
+				}
+				if paths := extractToolInputPaths(b.Input); len(paths) > 0 {
+					pl["paths"] = paths
+				}
 				out = append(out, hub.LocalHistoryEvent{
-					Kind: "tool_call",
-					Payload: map[string]any{
-						"tool":    b.Name,
-						"command": cmd,
-					},
+					Kind:      "tool_call",
+					Payload:   pl,
 					CreatedAt: ts,
 				})
 			case "tool_result":
@@ -1101,12 +1105,16 @@ func parseCodexHistoryFile(
 						if arg == "" {
 							arg = item.Input
 						}
+						pl := map[string]any{
+							"tool":    item.Name,
+							"command": truncateString(arg, 1500),
+						}
+						if paths := extractToolInputPaths(json.RawMessage(arg)); len(paths) > 0 {
+							pl["paths"] = paths
+						}
 						responseEvents = append(responseEvents, hub.LocalHistoryEvent{
-							Kind: "tool_call",
-							Payload: map[string]any{
-								"tool":    item.Name,
-								"command": truncateString(arg, 1500),
-							},
+							Kind:      "tool_call",
+							Payload:   pl,
 							CreatedAt: ts,
 						})
 					}
@@ -1929,12 +1937,16 @@ func parseAntigravityHistoryFile(home string, c discoveredHistoryFile, summaryOn
 				if collectEvents && len(rec.ToolCalls) > 0 {
 					for _, tc := range rec.ToolCalls {
 						argsJSON, _ := json.Marshal(tc.Args)
+						pl := map[string]any{
+							"tool":    tc.Name,
+							"command": truncateString(string(argsJSON), 1500),
+						}
+						if paths := extractToolInputPathsFromMap(tc.Args); len(paths) > 0 {
+							pl["paths"] = paths
+						}
 						events = append(events, hub.LocalHistoryEvent{
-							Kind: "tool_call",
-							Payload: map[string]any{
-								"tool":    tc.Name,
-								"command": truncateString(string(argsJSON), 1500),
-							},
+							Kind:      "tool_call",
+							Payload:   pl,
 							CreatedAt: ts,
 						})
 					}

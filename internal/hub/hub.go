@@ -172,7 +172,8 @@ func (h *Hub) IsOnline(userID, agentID string) bool {
 	return ok
 }
 
-// KickAgent forcefully terminates an active agent connection (e.g. immediately upon cert revocation).
+// KickAgent forcefully terminates an active agent connection (e.g. immediately upon cert revocation)
+// and closes any active browser PTY streams attached to that agent.
 func (h *Hub) KickAgent(userID, agentID string) {
 	k := agentKey{userID: userID, agentID: agentID}
 	h.mu.Lock()
@@ -183,8 +184,21 @@ func (h *Hub) KickAgent(userID, agentID string) {
 	h.mu.Unlock()
 	if ok {
 		ac.cancelFunc()
-		_ = ac.ws.Close(websocket.StatusPolicyViolation, "certificate revoked")
+		_ = ac.ws.CloseNow()
 	}
+	h.terminals.CloseForAgent(userID, agentID, "agent certificate revoked")
+}
+
+// DisconnectUserSession immediately cancels active browser WebSocket event & PTY connections
+// for a revoked/logged-out/idle-expired session (or all sessions for userID when sessionID == "").
+func (h *Hub) DisconnectUserSession(userID, sessionID, reason string) {
+	h.events.DisconnectSession(userID, sessionID)
+	h.terminals.CloseForSession(userID, sessionID, reason)
+}
+
+// DisconnectUser immediately terminates all active browser WebSocket & PTY streams for userID.
+func (h *Hub) DisconnectUser(userID, reason string) {
+	h.DisconnectUserSession(userID, "", reason)
 }
 
 // ServeAgent registers a verified agent WebSocket and processes incoming frames until disconnect.
@@ -209,7 +223,9 @@ func (h *Hub) ServeAgent(ctx context.Context, ws *websocket.Conn, ident vpcrypto
 	h.conns[key] = ac
 	h.mu.Unlock()
 
-	_ = h.store.UpdateAgentOnlineState(context.Background(), ident.UserID, ident.AgentID, "online", mode, "", "", "", "", "", remoteIP, nil, nil)
+	if h.store != nil {
+		_ = h.store.UpdateAgentOnlineState(context.Background(), ident.UserID, ident.AgentID, "online", mode, "", "", "", "", "", remoteIP, nil, nil)
+	}
 	h.events.Publish(ident.UserID, "agent.status", map[string]any{
 		"agent_id": ident.AgentID,
 		"status":   "online",
@@ -222,13 +238,16 @@ func (h *Hub) ServeAgent(ctx context.Context, ws *websocket.Conn, ident vpcrypto
 		h.mu.Lock()
 		if cur, ok := h.conns[key]; ok && cur == ac {
 			delete(h.conns, key)
-			_ = h.store.UpdateAgentOnlineState(context.Background(), ident.UserID, ident.AgentID, "offline", "", "", "", "", "", "", "", nil, nil)
+			if h.store != nil {
+				_ = h.store.UpdateAgentOnlineState(context.Background(), ident.UserID, ident.AgentID, "offline", "", "", "", "", "", "", "", nil, nil)
+			}
 			h.events.Publish(ident.UserID, "agent.status", map[string]any{
 				"agent_id": ident.AgentID,
 				"status":   "offline",
 			})
 		}
 		h.mu.Unlock()
+		h.terminals.CloseForAgent(ident.UserID, ident.AgentID, "agent disconnected")
 		// Fail all in-flight RPCs
 		ac.pendingMu.Lock()
 		for id, ch := range ac.pending {
@@ -283,13 +302,16 @@ func (h *Hub) ServeAgent(ctx context.Context, ws *websocket.Conn, ident vpcrypto
 		case FrameTerminalOutput:
 			var out TerminalOutputFrame
 			if err := json.Unmarshal(env.Payload, &out); err == nil {
-				h.terminals.Deliver(ident.UserID, out.TerminalID, TerminalStreamMsg{DataB64: out.DataB64})
+				h.terminals.Deliver(ident.UserID, out.TerminalID, TerminalStreamMsg{
+					DataB64: out.DataB64,
+					Seq:     out.Seq,
+				})
 			}
 
 		case FrameTerminalExit:
 			var ex TerminalExitFrame
 			if err := json.Unmarshal(env.Payload, &ex); err == nil {
-				h.terminals.Deliver(ident.UserID, ex.TerminalID, TerminalStreamMsg{Closed: true, ExitCode: ex.ExitCode, Error: ex.Error})
+				h.terminals.HandleExit(ident.UserID, ex.TerminalID, ex.ExitCode, ex.Error)
 			}
 		}
 	}

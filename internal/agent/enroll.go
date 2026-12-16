@@ -277,14 +277,25 @@ func buildEnrollHTTPClient(ctx context.Context, baseURL, expectedCAPin string, i
 		return sysClient, nil
 	}
 
-	// Check if endpoint is already trusted by system CAs OR uses our pinned internal Root CA
+	// Check if endpoint is already trusted by system CAs OR uses our pinned internal Root CA.
+	// ALWAYS verify the server's Root CA SHA-256 fingerprint before returning any client so
+	// Enroll never sends the CSR or one-time token to an untrusted/MITM endpoint.
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/api/v1/pki/ca.crt", nil)
 	if err != nil {
 		return nil, err
 	}
 	if resp, err := sysClient.Do(req); err == nil {
+		caPEM, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 		resp.Body.Close()
 		if resp.StatusCode == http.StatusOK {
+			caCert, perr := vpcrypto.ParseCertPEM(caPEM)
+			if perr != nil {
+				return nil, fmt.Errorf("parse server CA cert: %w", perr)
+			}
+			gotPin := vpcrypto.CertFingerprintSHA256(caCert)
+			if gotPin != expectedCAPin {
+				return nil, fmt.Errorf("server Root CA SHA-256 mismatch (possible MITM): got %s want %s", gotPin, expectedCAPin)
+			}
 			return sysClient, nil
 		}
 	}
@@ -433,6 +444,9 @@ func buildAgentHTTPClient(targetURL string, caPEM []byte, timeout time.Duration,
 // SaveCredentials atomically writes CA cert, client cert, private key (0600), and agent.json.
 func SaveCredentials(stateDir string, st State, caPEM, certPEM, keyPEM []byte) error {
 	if err := os.MkdirAll(stateDir, 0o700); err != nil {
+		return err
+	}
+	if err := os.Chmod(stateDir, 0o700); err != nil {
 		return err
 	}
 	if err := writeAtomic(filepath.Join(stateDir, "ca.crt"), caPEM, 0o600); err != nil {
@@ -584,6 +598,10 @@ func DefaultStateDir() string {
 func writeAtomic(path string, data []byte, perm os.FileMode) error {
 	tmp := path + ".tmp"
 	if err := os.WriteFile(tmp, data, perm); err != nil {
+		return err
+	}
+	if err := os.Chmod(tmp, perm); err != nil {
+		_ = os.Remove(tmp)
 		return err
 	}
 	return os.Rename(tmp, path)

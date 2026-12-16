@@ -5,11 +5,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // GitHubLabel models a label returned by GitHub REST API.
@@ -41,30 +43,137 @@ var (
 	reExplicitParent = regexp.MustCompile(`(?im)(?:^|\s)(?:parent|tracked\s+by|part\s+of|epic|親\s*issue)\s*[:：]?\s*#(\d+)\b`)
 	reTaskListChild  = regexp.MustCompile(`(?m)^\s*[-*]\s*\[[ xX]\]\s*#(\d+)\b`)
 	reIssueURLNum    = regexp.MustCompile(`/issues/(\d+)$`)
+	reGitHubOwner    = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$`)
+	reGitHubRepo     = regexp.MustCompile(`^[A-Za-z0-9._-]{1,100}$`)
 )
+
+func isBlockedExternalIP(ip net.IP) bool {
+	if ip == nil {
+		return true
+	}
+	if v4 := ip.To4(); v4 != nil {
+		ip = v4
+		// CGNAT 100.64.0.0/10 (includes Alibaba metadata 100.100.100.200)
+		if ip[0] == 100 && ip[1] >= 64 && ip[1] <= 127 {
+			return true
+		}
+	}
+	if ip.IsUnspecified() || ip.IsLoopback() || ip.IsPrivate() ||
+		ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() ||
+		ip.IsMulticast() || ip.IsInterfaceLocalMulticast() {
+		return true
+	}
+	// AWS IPv6 IMDS fd00:ec2::254 (already covered by IsPrivate, kept explicit)
+	if ip.Equal(net.ParseIP("fd00:ec2::254")) {
+		return true
+	}
+	return false
+}
+
+func validateExternalHTTPSURL(raw string) error {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return fmt.Errorf("invalid external URL: %w", err)
+	}
+	if u.Scheme != "https" {
+		return fmt.Errorf("blocked non-HTTPS external URL scheme %q", u.Scheme)
+	}
+	if u.User != nil {
+		return fmt.Errorf("blocked external URL with embedded credentials")
+	}
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	if host == "" || host == "localhost" || strings.HasSuffix(host, ".localhost") || strings.HasSuffix(host, ".internal") {
+		return fmt.Errorf("blocked internal host %q", host)
+	}
+	if ip := net.ParseIP(host); ip != nil && isBlockedExternalIP(ip) {
+		return fmt.Errorf("blocked non-public IP %s", host)
+	}
+	return nil
+}
+
+// NewSafeGitHubHTTPClient returns an HTTP client hardened against SSRF with
+// DialContext IP validation, redirect target checking, and strict timeouts.
+func NewSafeGitHubHTTPClient() *http.Client {
+	dialer := &net.Dialer{Timeout: 8 * time.Second, KeepAlive: 30 * time.Second}
+	tr := &http.Transport{
+		Proxy:               http.ProxyFromEnvironment,
+		TLSHandshakeTimeout: 8 * time.Second,
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			host, port, err := net.SplitHostPort(addr)
+			if err != nil {
+				return nil, err
+			}
+			ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+			if err != nil {
+				return nil, err
+			}
+			var allowed []net.IP
+			for _, ipAddr := range ips {
+				if isBlockedExternalIP(ipAddr.IP) {
+					return nil, fmt.Errorf("blocked connection to non-public/internal address %s", ipAddr.IP.String())
+				}
+				allowed = append(allowed, ipAddr.IP)
+			}
+			if len(allowed) == 0 {
+				return nil, fmt.Errorf("no routable IP found for %s", host)
+			}
+			return dialer.DialContext(ctx, network, net.JoinHostPort(allowed[0].String(), port))
+		},
+	}
+	return &http.Client{
+		Timeout:   20 * time.Second,
+		Transport: tr,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 3 {
+				return fmt.Errorf("too many redirects")
+			}
+			return validateExternalHTTPSURL(req.URL.String())
+		},
+	}
+}
 
 // ParseGitHubRepo normalizes a repo input like "owner/repo" or "https://github.com/owner/repo.git".
 func ParseGitHubRepo(raw string) (string, error) {
 	s := strings.TrimSpace(raw)
-	s = strings.TrimSuffix(s, ".git")
-	s = strings.TrimSuffix(s, "/")
 	if s == "" {
 		return "", fmt.Errorf("github_repo is required (e.g. owner/repo)")
 	}
-	if strings.HasPrefix(s, "git@github.com:") {
+	if strings.ContainsAny(s, "\r\n\t ") {
+		return "", fmt.Errorf("github_repo contains invalid whitespace")
+	}
+	if strings.HasPrefix(s, "git@") {
+		if !strings.HasPrefix(s, "git@github.com:") {
+			return "", fmt.Errorf("github_repo must reference github.com")
+		}
 		s = strings.TrimPrefix(s, "git@github.com:")
-	} else if strings.HasPrefix(s, "http://") || strings.HasPrefix(s, "https://") {
+	} else if strings.Contains(s, "://") {
 		u, err := url.Parse(s)
 		if err != nil {
 			return "", fmt.Errorf("invalid github repo url: %w", err)
 		}
+		if u.Scheme != "https" {
+			return "", fmt.Errorf("github_repo URL must use https")
+		}
+		if u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+			return "", fmt.Errorf("github_repo URL must not include credentials, query, or fragment")
+		}
+		host := strings.ToLower(u.Hostname())
+		if host != "github.com" && host != "www.github.com" {
+			return "", fmt.Errorf("github_repo URL host must be github.com")
+		}
 		s = strings.Trim(u.Path, "/")
 	}
+	s = strings.TrimSuffix(s, "/")
+	s = strings.TrimSuffix(s, ".git")
 	parts := strings.Split(s, "/")
-	if len(parts) != 2 || strings.TrimSpace(parts[0]) == "" || strings.TrimSpace(parts[1]) == "" {
+	if len(parts) != 2 {
 		return "", fmt.Errorf("github_repo must be in owner/repo format")
 	}
-	return parts[0] + "/" + parts[1], nil
+	owner, repo := parts[0], parts[1]
+	if !reGitHubOwner.MatchString(owner) || !reGitHubRepo.MatchString(repo) || repo == "." || repo == ".." || strings.Contains(repo, "..") {
+		return "", fmt.Errorf("github_repo contains invalid owner or repository name")
+	}
+	return owner + "/" + repo, nil
 }
 
 // FetchGitHubIssues retrieves issues (excluding pull requests) from GitHub REST API.
@@ -73,11 +182,14 @@ func FetchGitHubIssues(ctx context.Context, client *http.Client, apiBaseURL, rep
 	if err != nil {
 		return nil, err
 	}
-	if client == nil {
-		client = http.DefaultClient
-	}
 	if strings.TrimSpace(apiBaseURL) == "" {
 		apiBaseURL = "https://api.github.com"
+	}
+	if client == nil {
+		if err := validateExternalHTTPSURL(apiBaseURL); err != nil {
+			return nil, err
+		}
+		client = NewSafeGitHubHTTPClient()
 	}
 	if state == "" {
 		state = "all"

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"regexp"
 	"strings"
 	"time"
 
@@ -14,14 +15,175 @@ import (
 	"github.com/elda27/vibe-planet/internal/store"
 )
 
+var reKanbanColumnID = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,64}$`)
+
 func (s *Server) handleListTasks(w http.ResponseWriter, r *http.Request) {
 	p, _ := auth.PrincipalFrom(r.Context())
-	tasks, err := s.store.ListTasks(r.Context(), p.User.ID, r.URL.Query().Get("project_id"), r.URL.Query().Get("status"))
+	q := r.URL.Query()
+	status := strings.TrimSpace(q.Get("status"))
+	projectID := strings.TrimSpace(q.Get("project_id"))
+	kwID := firstNonEmpty(q.Get("kanban_workspace_id"), q.Get("workspace_id"))
+
+	if kwID != "" {
+		kw, err := s.resources.GetKanbanWorkspace(r.Context(), p.User.ID, kwID)
+		if err != nil {
+			handleStoreErr(w, err)
+			return
+		}
+		projects, err := s.resources.ListProjects(r.Context(), p.User.ID)
+		if err != nil {
+			handleStoreErr(w, err)
+			return
+		}
+		agents, _ := s.resources.ListAgents(r.Context(), p.User.ID)
+		matchedProjects := resolveWorkspaceProjects(kw, projects, agents)
+		matchedIDs := make([]string, 0, len(matchedProjects))
+		projectByID := make(map[string]store.Project, len(matchedProjects))
+		for _, proj := range matchedProjects {
+			matchedIDs = append(matchedIDs, proj.ID)
+			projectByID[proj.ID] = proj
+		}
+
+		allTasks, err := s.resources.ListTasks(r.Context(), p.User.ID, projectID, status)
+		if err != nil {
+			handleStoreErr(w, err)
+			return
+		}
+		filtered := make([]store.Task, 0, len(allTasks))
+		for _, tk := range allTasks {
+			proj, ok := projectByID[tk.ProjectID]
+			if !ok {
+				continue
+			}
+			if strings.TrimSpace(kw.FilterCEL) != "" {
+				matched, evalErr := kanban.EvalCEL(kw.FilterCEL, buildTaskIssueContext(tk, proj))
+				if evalErr != nil || !matched {
+					continue
+				}
+			}
+			filtered = append(filtered, tk)
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"tasks":               filtered,
+			"matched_project_ids": matchedIDs,
+		})
+		return
+	}
+
+	tasks, err := s.resources.ListTasks(r.Context(), p.User.ID, projectID, status)
 	if err != nil {
 		handleStoreErr(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"tasks": tasks})
+}
+
+func buildTaskIssueContext(t store.Task, proj store.Project) kanban.IssueContext {
+	return kanban.IssueContext{
+		Title:             t.Title,
+		Description:       t.Description,
+		Status:            t.Status,
+		Priority:          t.Priority,
+		Labels:            t.Labels,
+		Provider:          t.TargetProvider,
+		GitHubRepo:        t.GitHubRepo,
+		GitHubIssueNumber: t.GitHubIssueNumber,
+		GitHubIssueState:  t.GitHubIssueState,
+		ParentTaskID:      t.ParentTaskID,
+		ParentIssueNumber: t.ParentIssueNumber,
+		ParentIssueTitle:  t.ParentIssueTitle,
+		ProjectID:         proj.ID,
+		ProjectName:       proj.Name,
+		ProjectRepoPath:   proj.RepoPath,
+		ProjectRepoURL:    proj.RepoURL,
+	}
+}
+
+func normalizeProjectIDs(ids []string) []string {
+	if len(ids) == 0 {
+		return []string{}
+	}
+	seen := make(map[string]bool, len(ids))
+	out := make([]string, 0, len(ids))
+	for _, raw := range ids {
+		id := strings.TrimSpace(raw)
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		out = append(out, id)
+	}
+	return out
+}
+
+func resolveWorkspaceProjects(kw store.KanbanWorkspace, projects []store.Project, agents []store.Agent) []store.Project {
+	agentNames := make(map[string]string, len(agents))
+	for _, a := range agents {
+		agentNames[a.ID] = a.Name
+	}
+	projectIDs := normalizeProjectIDs(kw.ProjectIDs)
+	projectIDSet := make(map[string]bool, len(projectIDs))
+	for _, pid := range projectIDs {
+		projectIDSet[pid] = true
+	}
+	projectCEL := strings.TrimSpace(kw.ProjectCEL)
+	legacyProjectID := strings.TrimSpace(kw.ProjectID)
+
+	out := make([]store.Project, 0, len(projects))
+	for _, proj := range projects {
+		if len(projectIDSet) > 0 && !projectIDSet[proj.ID] {
+			continue
+		}
+		if projectCEL != "" {
+			matched, err := kanban.EvalProjectCEL(projectCEL, kanban.ProjectContext{
+				ID:              proj.ID,
+				Name:            proj.Name,
+				Description:     proj.Description,
+				RepoPath:        proj.RepoPath,
+				RepoURL:         proj.RepoURL,
+				DefaultBranch:   proj.DefaultBranch,
+				DefaultProvider: proj.DefaultProvider,
+				AgentID:         proj.AgentID,
+				AgentName:       agentNames[proj.AgentID],
+				ImportSource:    proj.ImportSource,
+			})
+			if err == nil && matched {
+				out = append(out, proj)
+			}
+			continue
+		}
+		if len(projectIDSet) > 0 {
+			out = append(out, proj)
+			continue
+		}
+		if legacyProjectID != "" {
+			if proj.ID == legacyProjectID {
+				out = append(out, proj)
+			}
+			continue
+		}
+		out = append(out, proj)
+	}
+	return out
+}
+
+func (s *Server) populateKanbanWorkspaceMatches(ctx context.Context, userID string, workspaces []store.KanbanWorkspace) {
+	if len(workspaces) == 0 || s.resources == nil {
+		return
+	}
+	projects, err := s.resources.ListProjects(ctx, userID)
+	if err != nil {
+		return
+	}
+	agents, _ := s.resources.ListAgents(ctx, userID)
+	for i := range workspaces {
+		matched := resolveWorkspaceProjects(workspaces[i], projects, agents)
+		ids := make([]string, 0, len(matched))
+		for _, proj := range matched {
+			ids = append(ids, proj.ID)
+		}
+		workspaces[i].MatchedProjectIDs = ids
+	}
 }
 
 func (s *Server) validateTaskReferences(ctx context.Context, userID string, req *store.Task, existing *store.Task) string {
@@ -485,15 +647,15 @@ func firstNonEmpty(vals ...string) string {
 
 // Kanban Workspaces (Saved board views with CEL filters, column customization, and parent issue grouping)
 
-func sanitizeKanbanColumns(cols []store.KanbanColumnConfig) []store.KanbanColumnConfig {
+func sanitizeKanbanColumns(cols []store.KanbanColumnConfig) ([]store.KanbanColumnConfig, error) {
 	if len(cols) == 0 {
-		return []store.KanbanColumnConfig{}
+		return []store.KanbanColumnConfig{}, nil
 	}
 	seen := make(map[string]bool)
 	out := make([]store.KanbanColumnConfig, 0, len(cols))
 	for _, c := range cols {
 		id := strings.TrimSpace(c.ID)
-		if !store.ValidTaskStatuses[id] || seen[id] {
+		if !reKanbanColumnID.MatchString(id) || seen[id] {
 			continue
 		}
 		seen[id] = true
@@ -501,13 +663,18 @@ func sanitizeKanbanColumns(cols []store.KanbanColumnConfig) []store.KanbanColumn
 		if label == "" {
 			label = id
 		}
+		celExpr := strings.TrimSpace(c.CEL)
+		if err := kanban.ValidateCEL(celExpr); err != nil {
+			return nil, fmt.Errorf("invalid column CEL for %q: %w", label, err)
+		}
 		out = append(out, store.KanbanColumnConfig{
 			ID:     id,
 			Label:  label,
+			CEL:    celExpr,
 			Hidden: c.Hidden,
 		})
 	}
-	return out
+	return out, nil
 }
 
 func (s *Server) handleListKanbanWorkspaces(w http.ResponseWriter, r *http.Request) {
@@ -517,6 +684,7 @@ func (s *Server) handleListKanbanWorkspaces(w http.ResponseWriter, r *http.Reque
 		handleStoreErr(w, err)
 		return
 	}
+	s.populateKanbanWorkspaceMatches(r.Context(), p.User.ID, items)
 	writeJSON(w, http.StatusOK, map[string]any{"workspaces": items})
 }
 
@@ -529,6 +697,8 @@ func (s *Server) handleCreateKanbanWorkspace(w http.ResponseWriter, r *http.Requ
 	req.Name = strings.TrimSpace(req.Name)
 	req.Description = strings.TrimSpace(req.Description)
 	req.ProjectID = strings.TrimSpace(req.ProjectID)
+	req.ProjectIDs = normalizeProjectIDs(req.ProjectIDs)
+	req.ProjectCEL = strings.TrimSpace(req.ProjectCEL)
 	req.GitHubRepo = strings.TrimSpace(req.GitHubRepo)
 	req.FilterCEL = strings.TrimSpace(req.FilterCEL)
 	if req.Name == "" {
@@ -540,6 +710,16 @@ func (s *Server) handleCreateKanbanWorkspace(w http.ResponseWriter, r *http.Requ
 			writeError(w, http.StatusBadRequest, "project not found")
 			return
 		}
+	}
+	for _, pid := range req.ProjectIDs {
+		if _, err := s.resources.GetProject(r.Context(), p.User.ID, pid); err != nil {
+			writeError(w, http.StatusBadRequest, "project not found")
+			return
+		}
+	}
+	if err := kanban.ValidateProjectCEL(req.ProjectCEL); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid project CEL filter: "+err.Error())
+		return
 	}
 	if req.GitHubRepo != "" {
 		norm, err := kanban.ParseGitHubRepo(req.GitHubRepo)
@@ -553,13 +733,21 @@ func (s *Server) handleCreateKanbanWorkspace(w http.ResponseWriter, r *http.Requ
 		writeError(w, http.StatusBadRequest, "invalid CEL filter: "+err.Error())
 		return
 	}
-	req.Columns = sanitizeKanbanColumns(req.Columns)
+	sanitizedCols, colErr := sanitizeKanbanColumns(req.Columns)
+	if colErr != nil {
+		writeError(w, http.StatusBadRequest, colErr.Error())
+		return
+	}
+	req.Columns = sanitizedCols
 
 	created, err := s.resources.CreateKanbanWorkspace(r.Context(), p.User.ID, req)
 	if err != nil {
 		handleStoreErr(w, err)
 		return
 	}
+	one := []store.KanbanWorkspace{created}
+	s.populateKanbanWorkspaceMatches(r.Context(), p.User.ID, one)
+	created = one[0]
 	s.hub.Events().Publish(p.User.ID, "kanban_workspace.created", created)
 	writeJSON(w, http.StatusCreated, created)
 }
@@ -573,6 +761,8 @@ func (s *Server) handleUpdateKanbanWorkspace(w http.ResponseWriter, r *http.Requ
 	}
 	var patch struct {
 		ProjectID     *string                     `json:"project_id"`
+		ProjectIDs    *[]string                   `json:"project_ids"`
+		ProjectCEL    *string                     `json:"project_cel"`
 		Name          *string                     `json:"name"`
 		Description   *string                     `json:"description"`
 		GitHubRepo    *string                     `json:"github_repo"`
@@ -587,6 +777,12 @@ func (s *Server) handleUpdateKanbanWorkspace(w http.ResponseWriter, r *http.Requ
 	next := existing
 	if patch.ProjectID != nil {
 		next.ProjectID = strings.TrimSpace(*patch.ProjectID)
+	}
+	if patch.ProjectIDs != nil {
+		next.ProjectIDs = normalizeProjectIDs(*patch.ProjectIDs)
+	}
+	if patch.ProjectCEL != nil {
+		next.ProjectCEL = strings.TrimSpace(*patch.ProjectCEL)
 	}
 	if patch.Name != nil {
 		if name := strings.TrimSpace(*patch.Name); name != "" {
@@ -606,7 +802,12 @@ func (s *Server) handleUpdateKanbanWorkspace(w http.ResponseWriter, r *http.Requ
 		next.GroupByParent = *patch.GroupByParent
 	}
 	if patch.Columns != nil {
-		next.Columns = sanitizeKanbanColumns(*patch.Columns)
+		sanitizedCols, colErr := sanitizeKanbanColumns(*patch.Columns)
+		if colErr != nil {
+			writeError(w, http.StatusBadRequest, colErr.Error())
+			return
+		}
+		next.Columns = sanitizedCols
 	}
 	if patch.Position != nil {
 		next.Position = *patch.Position
@@ -617,6 +818,16 @@ func (s *Server) handleUpdateKanbanWorkspace(w http.ResponseWriter, r *http.Requ
 			writeError(w, http.StatusBadRequest, "project not found")
 			return
 		}
+	}
+	for _, pid := range next.ProjectIDs {
+		if _, err := s.resources.GetProject(r.Context(), p.User.ID, pid); err != nil {
+			writeError(w, http.StatusBadRequest, "project not found")
+			return
+		}
+	}
+	if err := kanban.ValidateProjectCEL(next.ProjectCEL); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid project CEL filter: "+err.Error())
+		return
 	}
 	if next.GitHubRepo != "" {
 		norm, err := kanban.ParseGitHubRepo(next.GitHubRepo)
@@ -636,6 +847,9 @@ func (s *Server) handleUpdateKanbanWorkspace(w http.ResponseWriter, r *http.Requ
 		handleStoreErr(w, err)
 		return
 	}
+	one := []store.KanbanWorkspace{updated}
+	s.populateKanbanWorkspaceMatches(r.Context(), p.User.ID, one)
+	updated = one[0]
 	s.hub.Events().Publish(p.User.ID, "kanban_workspace.updated", updated)
 	writeJSON(w, http.StatusOK, updated)
 }
@@ -656,6 +870,21 @@ func (s *Server) handleDeleteKanbanWorkspace(w http.ResponseWriter, r *http.Requ
 func (s *Server) handleGenerateKanbanCEL(w http.ResponseWriter, r *http.Request) {
 	var req kanban.CELGenerateRequest
 	if !readJSON(w, r, &req) {
+		return
+	}
+	if strings.EqualFold(strings.TrimSpace(req.Target), "project") {
+		res := kanban.GenerateProjectCEL(kanban.ProjectCELGenerateRequest{
+			Prompt:            req.Prompt,
+			AvailableProjects: req.AvailableProjects,
+			IncludeProjects:   req.IncludeProjects,
+			ExcludeProjects:   req.ExcludeProjects,
+			NamePrefixes:      req.NamePrefixes,
+			PathPrefixes:      req.PathPrefixes,
+			RepoPrefixes:      req.RepoPrefixes,
+			Providers:         req.Providers,
+			MatchMode:         req.MatchMode,
+		})
+		writeJSON(w, http.StatusOK, res)
 		return
 	}
 	res := kanban.GenerateCEL(req)
@@ -830,4 +1059,82 @@ func (s *Server) handleSyncGitHubIssues(w http.ResponseWriter, r *http.Request) 
 		"total":       len(synced),
 		"tasks":       synced,
 	})
+}
+
+type resolvedProjectRemote struct {
+	ProjectID     string `json:"project_id"`
+	ProjectName   string `json:"project_name"`
+	RemoteName    string `json:"remote_name,omitempty"`
+	RepoURL       string `json:"repo_url,omitempty"`
+	GitHubRepo    string `json:"github_repo,omitempty"`
+	DefaultBranch string `json:"default_branch,omitempty"`
+	Source        string `json:"source"` // "project" | "git_remote" | "none"
+}
+
+func (s *Server) handleResolveProjectRemotes(w http.ResponseWriter, r *http.Request) {
+	p, _ := auth.PrincipalFrom(r.Context())
+	var req struct {
+		ProjectIDs []string `json:"project_ids"`
+		Refresh    bool     `json:"refresh"`
+	}
+	if !readJSON(w, r, &req) {
+		return
+	}
+	projects, err := s.resources.ListProjects(r.Context(), p.User.ID)
+	if err != nil {
+		handleStoreErr(w, err)
+		return
+	}
+	wantedIDs := normalizeProjectIDs(req.ProjectIDs)
+	wantedSet := make(map[string]bool, len(wantedIDs))
+	for _, id := range wantedIDs {
+		wantedSet[id] = true
+	}
+
+	remotes := make(map[string]resolvedProjectRemote)
+	for _, proj := range projects {
+		if len(wantedSet) > 0 && !wantedSet[proj.ID] {
+			continue
+		}
+		res := resolvedProjectRemote{
+			ProjectID:     proj.ID,
+			ProjectName:   proj.Name,
+			RepoURL:       strings.TrimSpace(proj.RepoURL),
+			DefaultBranch: strings.TrimSpace(proj.DefaultBranch),
+			Source:        "none",
+		}
+		if res.RepoURL != "" {
+			res.Source = "project"
+		}
+		if (res.RepoURL == "" || req.Refresh) && strings.TrimSpace(proj.AgentID) != "" && strings.TrimSpace(proj.RepoPath) != "" && s.rpc != nil {
+			rpcCtx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+			var gitRes hub.GitRemoteResult
+			rpcErr := s.rpc.Call(rpcCtx, p.User.ID, proj.AgentID, "git.remote", hub.GitRemoteParams{RepoPath: proj.RepoPath}, &gitRes)
+			cancel()
+			if rpcErr == nil && strings.TrimSpace(gitRes.RepoURL) != "" {
+				res.RemoteName = strings.TrimSpace(gitRes.RemoteName)
+				res.RepoURL = strings.TrimSpace(gitRes.RepoURL)
+				if strings.TrimSpace(gitRes.DefaultBranch) != "" {
+					res.DefaultBranch = strings.TrimSpace(gitRes.DefaultBranch)
+				}
+				res.Source = "git_remote"
+				if strings.TrimSpace(proj.RepoURL) != res.RepoURL {
+					updatedProj := proj
+					updatedProj.RepoURL = res.RepoURL
+					if updatedProj.DefaultBranch == "" && res.DefaultBranch != "" {
+						updatedProj.DefaultBranch = res.DefaultBranch
+					}
+					_, _ = s.resources.UpdateProject(r.Context(), p.User.ID, updatedProj)
+				}
+			}
+		}
+		if res.RepoURL != "" {
+			if ghRepo, parseErr := kanban.ParseGitHubRepo(res.RepoURL); parseErr == nil {
+				res.GitHubRepo = ghRepo
+			}
+		}
+		remotes[proj.ID] = res
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{"remotes": remotes})
 }

@@ -120,7 +120,7 @@ export function GitHubSyncModal({
               setProjectId(nextId);
               const proj = projects.find((p) => p.id === nextId);
               const inferred = extractOwnerRepo(proj?.repo_url);
-              if (inferred && !repo) setRepo(inferred);
+              if (inferred) setRepo(inferred);
             }}
             className="w-full bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-2 text-xs text-slate-200"
           >

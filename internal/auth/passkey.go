@@ -127,7 +127,7 @@ func (s *Service) FinishPasskeyRegistration(w http.ResponseWriter, r *http.Reque
 	if err != nil || cookie.Value == "" {
 		return store.PasskeyRecord{}, errors.New("missing passkey registration flow")
 	}
-	http.SetCookie(w, &http.Cookie{Name: s.FlowCookieName(), Value: "", Path: "/", HttpOnly: true, Secure: s.cfg.IsHTTPS(), MaxAge: -1})
+	http.SetCookie(w, &http.Cookie{Name: s.FlowCookieName(), Value: "", Path: "/", HttpOnly: true, Secure: s.cfg.IsHTTPS(), SameSite: http.SameSiteLaxMode, MaxAge: -1})
 
 	flow, err := s.store.ConsumeAuthFlow(r.Context(), passkeyRegFlowKind, vpcrypto.SHA256Hex(cookie.Value))
 	if err != nil || flow.UserID != userID {
@@ -194,7 +194,7 @@ func (s *Service) FinishPasskeyLogin(w http.ResponseWriter, r *http.Request) (st
 	if err != nil || cookie.Value == "" {
 		return store.User{}, errors.New("missing passkey login challenge")
 	}
-	http.SetCookie(w, &http.Cookie{Name: s.FlowCookieName(), Value: "", Path: "/", HttpOnly: true, Secure: s.cfg.IsHTTPS(), MaxAge: -1})
+	http.SetCookie(w, &http.Cookie{Name: s.FlowCookieName(), Value: "", Path: "/", HttpOnly: true, Secure: s.cfg.IsHTTPS(), SameSite: http.SameSiteLaxMode, MaxAge: -1})
 
 	flow, err := s.store.ConsumeAuthFlow(r.Context(), passkeyLoginFlowKind, vpcrypto.SHA256Hex(cookie.Value))
 	if err != nil {
@@ -230,7 +230,7 @@ func (s *Service) FinishPasskeyLogin(w http.ResponseWriter, r *http.Request) (st
 		return store.User{}, errors.New("passkey verification failed")
 	}
 	if ch.Username != "" && matchedUser.user.Username != ch.Username {
-		return store.User{}, errors.New("passkey does not belong to specified user")
+		return store.User{}, errors.New("passkey verification failed")
 	}
 
 	updatedJSON, err := json.Marshal(cred)

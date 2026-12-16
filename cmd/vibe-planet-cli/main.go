@@ -3,14 +3,35 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
+	"regexp"
 	"strings"
 	"time"
 )
+
+var reSafeResourceID = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
+
+func buildTasksListPath(projectID string) string {
+	projectID = strings.TrimSpace(projectID)
+	if projectID == "" {
+		return "/api/v1/tasks"
+	}
+	return "/api/v1/tasks?project_id=" + url.QueryEscape(projectID)
+}
+
+func buildTaskMovePath(taskID string) (string, error) {
+	id := strings.TrimSpace(taskID)
+	if id == "" || id == "." || id == ".." || strings.Contains(id, "..") || !reSafeResourceID.MatchString(id) {
+		return "", errors.New("invalid task id")
+	}
+	return "/api/v1/tasks/" + url.PathEscape(id) + "/move", nil
+}
 
 func main() {
 	baseURL := strings.TrimRight(os.Getenv("VP_URL"), "/")
@@ -88,11 +109,7 @@ Commands:
 			if len(os.Args) >= 3 {
 				_ = fs.Parse(os.Args[3:])
 			}
-			q := ""
-			if *proj != "" {
-				q = "?project_id=" + *proj
-			}
-			call("GET", "/api/v1/tasks"+q, nil)
+			call("GET", buildTasksListPath(*proj), nil)
 		} else if os.Args[2] == "create" {
 			fs := flag.NewFlagSet("create", flag.ExitOnError)
 			proj := fs.String("project", "", "Project ID")
@@ -106,7 +123,12 @@ Commands:
 			id := fs.String("id", "", "Task ID")
 			status := fs.String("status", "todo", "New status")
 			_ = fs.Parse(os.Args[3:])
-			call("POST", "/api/v1/tasks/"+*id+"/move", map[string]any{"status": *status, "position": 0})
+			path, err := buildTaskMovePath(*id)
+			if err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				os.Exit(1)
+			}
+			call("POST", path, map[string]any{"status": *status, "position": 0})
 		}
 	default:
 		fmt.Fprintln(os.Stderr, "unknown command:", os.Args[1])

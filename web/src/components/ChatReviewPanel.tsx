@@ -5,6 +5,7 @@ import {
   ChevronDown,
   ChevronRight,
   FileDiff,
+  FolderGit2,
   GitBranch,
   GitCommit,
   Loader2,
@@ -12,6 +13,7 @@ import {
   RotateCcw,
   Settings,
   ShieldAlert,
+  Sparkles,
   X,
 } from 'lucide-react';
 import {
@@ -24,14 +26,33 @@ import {
   UserSettingsResponse,
   apiFetch,
 } from '../api/client';
+import { isPathInsideRepo, matchTouchedFilesForRepo, normalizePosixPath } from '../utils/reviewInference';
 import { CodeDiffModal } from './CodeDiffViewer';
 
 interface Props {
   agentId?: string;
   workDir?: string;
+  /** Write-only file paths inferred from conversation tool calls. */
+  inferredWriteFiles?: string[];
+  /** Deduplicated parent directory paths of inferredWriteFiles for repository resolution. */
+  inferredWriteDirs?: string[];
   /** Incrementing signal (e.g. when a session finishes) triggers a background refresh. */
   refreshSignal?: number;
   onOpenReviewSettings?: () => void;
+}
+
+interface RepoReviewSection {
+  key: string;
+  workDir: string;
+  label: string;
+  branch?: string;
+  inferred: boolean;
+  allFiles: GitReviewFile[];
+  touchedSet: Set<string>;
+  visibleFiles: GitReviewFile[];
+  adds: number;
+  dels: number;
+  blockedCount: number;
 }
 
 const STATUS_STYLE: Record<string, { label: string; className: string }> = {
@@ -42,14 +63,32 @@ const STATUS_STYLE: Record<string, { label: string; className: string }> = {
   renamed: { label: 'REN', className: 'bg-sky-500/15 text-sky-300 border-sky-500/35' },
 };
 
-export function ChatReviewPanel({ agentId, workDir, refreshSignal = 0, onOpenReviewSettings }: Props) {
-  const [changes, setChanges] = useState<GitReviewChangesResult | null>(null);
+function repoBaseName(path: string): string {
+  const norm = normalizePosixPath(path);
+  if (!norm || norm === '/') return norm || 'repo';
+  const parts = norm.split('/').filter(Boolean);
+  return parts[parts.length - 1] || norm;
+}
+
+const EMPTY_STRING_ARRAY: string[] = [];
+
+export function ChatReviewPanel({
+  agentId,
+  workDir,
+  inferredWriteFiles = EMPTY_STRING_ARRAY,
+  inferredWriteDirs = EMPTY_STRING_ARRAY,
+  refreshSignal = 0,
+  onOpenReviewSettings,
+}: Props) {
+  const [repos, setRepos] = useState<GitReviewChangesResult[]>([]);
   const [loading, setLoading] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [expanded, setExpanded] = useState(true);
+  const [scopeFilter, setScopeFilter] = useState<'session' | 'all'>('session');
   const [reviewSettings, setReviewSettings] = useState<UserReviewSettings | null>(null);
   const [busyKey, setBusyKey] = useState<string>('');
-  const [confirmRevertAll, setConfirmRevertAll] = useState(false);
-  const [diffModalPath, setDiffModalPath] = useState<string | null>(null);
+  const [confirmRevertKey, setConfirmRevertKey] = useState<string | null>(null);
+  const [diffModal, setDiffModal] = useState<{ repoKey: string; path: string } | null>(null);
 
   const [notice, setNotice] = useState<{
     tone: 'success' | 'warning' | 'error';
@@ -57,7 +96,16 @@ export function ChatReviewPanel({ agentId, workDir, refreshSignal = 0, onOpenRev
     blocked?: GitBlockedFileNotice[];
   } | null>(null);
 
-  const canInspect = Boolean(agentId && workDir && workDir.trim().startsWith('/'));
+  const trimmedWorkDir = (workDir || '').trim();
+  const inferredDirsKey = inferredWriteDirs.join('\0');
+  const stableInferredDirs = useMemo(
+    () => (inferredDirsKey ? inferredDirsKey.split('\0') : EMPTY_STRING_ARRAY),
+    [inferredDirsKey]
+  );
+
+  const canInspect = Boolean(
+    agentId && (trimmedWorkDir.startsWith('/') || stableInferredDirs.some((d) => d.startsWith('/')))
+  );
 
   const loadSettings = useCallback(async () => {
     try {
@@ -70,70 +118,209 @@ export function ChatReviewPanel({ agentId, workDir, refreshSignal = 0, onOpenRev
 
   const loadChanges = useCallback(
     async (silent = false) => {
-      if (!canInspect || !agentId || !workDir) {
-        setChanges(null);
+      if (!canInspect || !agentId) {
+        setRepos([]);
+        setLoadError(null);
         return;
       }
-      if (!silent) setLoading(true);
+      if (!silent) {
+        setLoading(true);
+        setLoadError(null);
+      }
       try {
+        const primaryWorkDir = trimmedWorkDir.startsWith('/')
+          ? trimmedWorkDir
+          : stableInferredDirs.find((d) => d.startsWith('/')) || '';
+        const params = new URLSearchParams();
+        if (primaryWorkDir) {
+          params.set('work_dir', primaryWorkDir);
+        }
+        for (const dir of stableInferredDirs) {
+          params.append('touched_path', dir);
+        }
+
         const res = await apiFetch<GitReviewChangesResult>(
-          `/api/v1/agents/${encodeURIComponent(agentId)}/git/changes?work_dir=${encodeURIComponent(workDir)}`
+          `/api/v1/agents/${encodeURIComponent(agentId)}/git/changes?${params.toString()}`
         );
-        setChanges(res);
-      } catch {
+
+        let collected: GitReviewChangesResult[] = [];
+        if (Array.isArray(res.repos)) {
+          collected = res.repos.filter((r) => r && r.is_git_repo);
+        } else {
+          if (res.is_git_repo) {
+            collected.push(res);
+          }
+
+          // Backward-compatible fallback for older agents that ignore touched_path:
+          // query any inferred write directory not already covered by resolved repo roots.
+          if (stableInferredDirs.length > 0) {
+            const seenRoots = new Set<string>(
+              collected.map((r) => normalizePosixPath(r.repo_root || '')).filter(Boolean)
+            );
+            let extraCalls = 0;
+            for (const dir of stableInferredDirs) {
+              if (!dir.startsWith('/')) continue;
+              const covered = Array.from(seenRoots).some((root) => isPathInsideRepo(dir, root));
+              if (covered) continue;
+              if (extraCalls >= 8) break;
+              extraCalls++;
+              try {
+                const subRes = await apiFetch<GitReviewChangesResult>(
+                  `/api/v1/agents/${encodeURIComponent(agentId)}/git/changes?work_dir=${encodeURIComponent(dir)}`
+                );
+                if (subRes.is_git_repo) {
+                  const subRoot = normalizePosixPath(subRes.repo_root || dir);
+                  if (!seenRoots.has(subRoot)) {
+                    seenRoots.add(subRoot);
+                    collected.push(subRes);
+                  }
+                }
+              } catch {
+                // Skip individual candidate directory errors
+              }
+            }
+          }
+        }
+
+        // Deduplicate by repo_root while preserving order
+        const deduped: GitReviewChangesResult[] = [];
+        const seenKey = new Set<string>();
+        for (const r of collected) {
+          const k = normalizePosixPath(r.repo_root || primaryWorkDir);
+          if (k && seenKey.has(k)) continue;
+          if (k) seenKey.add(k);
+          deduped.push(r);
+        }
+
+        setRepos(deduped);
+        setLoadError(null);
+      } catch (e: any) {
         if (!silent) {
-          setChanges(null);
+          setRepos([]);
+          setLoadError(e?.message || '変更一覧の取得に失敗しました');
         }
       } finally {
         if (!silent) setLoading(false);
       }
     },
-    [agentId, workDir, canInspect]
+    [agentId, trimmedWorkDir, stableInferredDirs, canInspect]
   );
 
   useEffect(() => {
     setNotice(null);
-    setDiffModalPath(null);
-    setConfirmRevertAll(false);
+    setDiffModal(null);
+    setConfirmRevertKey(null);
+    setLoadError(null);
     if (!canInspect) {
-      setChanges(null);
+      setRepos([]);
       return;
     }
     loadSettings();
     loadChanges(false);
-  }, [agentId, workDir, canInspect, loadSettings, loadChanges]);
+  }, [agentId, trimmedWorkDir, canInspect, loadSettings, loadChanges]);
 
   useEffect(() => {
     if (!canInspect || refreshSignal === 0) return;
     loadChanges(true);
   }, [refreshSignal, canInspect, loadChanges]);
 
-  const files = changes?.files || [];
-  const totals = useMemo(() => {
-    let adds = 0;
-    let dels = 0;
-    let blockedCount = 0;
-    for (const f of files) {
-      adds += f.additions || 0;
-      dels += f.deletions || 0;
-      if (f.blocked) blockedCount++;
+  // Compute touched-file matches per repo and determine whether session-scoped filtering applies
+  const repoAnalysis = useMemo(() => {
+    const normSessionDir = trimmedWorkDir.startsWith('/') ? normalizePosixPath(trimmedWorkDir) : '';
+    let totalAllFiles = 0;
+    let totalTouchedFiles = 0;
+
+    const rawSections = repos.map((repo, idx) => {
+      const repoDir = (repo.repo_root || trimmedWorkDir || '').trim();
+      const normRepoDir = repoDir ? normalizePosixPath(repoDir) : '';
+      const allFiles = repo.files || [];
+      const touchedSet = matchTouchedFilesForRepo(normRepoDir, allFiles, inferredWriteFiles);
+      totalAllFiles += allFiles.length;
+      totalTouchedFiles += touchedSet.size;
+
+      const inferred = Boolean(
+        normRepoDir && (!normSessionDir || !isPathInsideRepo(normSessionDir, normRepoDir))
+      );
+
+      return {
+        key: normRepoDir || `repo-${idx}`,
+        workDir: repoDir,
+        label: repoBaseName(repoDir),
+        branch: repo.branch,
+        inferred,
+        allFiles,
+        touchedSet,
+      };
+    });
+
+    const hasSessionFocus = totalTouchedFiles > 0 && totalTouchedFiles < totalAllFiles;
+    const effectiveScope: 'session' | 'all' = hasSessionFocus ? scopeFilter : 'all';
+
+    const sections: RepoReviewSection[] = rawSections
+      .map((sec) => {
+        const visibleFiles =
+          effectiveScope === 'session'
+            ? sec.allFiles.filter((f) => sec.touchedSet.has(f.path))
+            : sec.allFiles;
+        let adds = 0;
+        let dels = 0;
+        let blockedCount = 0;
+        for (const f of visibleFiles) {
+          adds += f.additions || 0;
+          dels += f.deletions || 0;
+          if (f.blocked) blockedCount++;
+        }
+        return {
+          ...sec,
+          visibleFiles,
+          adds,
+          dels,
+          blockedCount,
+        };
+      })
+      .filter((sec) => sec.visibleFiles.length > 0);
+
+    let totalVisibleFiles = 0;
+    let totalAdds = 0;
+    let totalDels = 0;
+    let totalBlocked = 0;
+    for (const sec of sections) {
+      totalVisibleFiles += sec.visibleFiles.length;
+      totalAdds += sec.adds;
+      totalDels += sec.dels;
+      totalBlocked += sec.blockedCount;
     }
-    return { adds, dels, blockedCount };
-  }, [files]);
+
+    return {
+      sections,
+      totalAllFiles,
+      totalTouchedFiles,
+      totalVisibleFiles,
+      totalAdds,
+      totalDels,
+      totalBlocked,
+      hasSessionFocus,
+      effectiveScope,
+    };
+  }, [repos, trimmedWorkDir, inferredWriteFiles, scopeFilter]);
 
   const autoCommit = Boolean(reviewSettings?.auto_commit_on_apply);
+  const { sections, totalVisibleFiles, totalAdds, totalDels, totalBlocked, hasSessionFocus, effectiveScope } =
+    repoAnalysis;
+  const isMultiRepo = sections.length > 1;
 
-  const runApply = async (paths: string[], key: string) => {
-    if (!agentId || !workDir || paths.length === 0) return;
+  const runApply = async (targetWorkDir: string, paths: string[], key: string, repoLabel?: string) => {
+    if (!agentId || !targetWorkDir || paths.length === 0) return;
     setBusyKey(key);
     setNotice(null);
+    const prefix = repoLabel ? `[${repoLabel}] ` : '';
     try {
       const res = await apiFetch<GitApplyResult>(
         `/api/v1/agents/${encodeURIComponent(agentId)}/git/apply`,
         {
           method: 'POST',
           body: JSON.stringify({
-            work_dir: workDir,
+            work_dir: targetWorkDir,
             paths,
           }),
         }
@@ -142,19 +329,19 @@ export function ChatReviewPanel({ agentId, workDir, refreshSignal = 0, onOpenRev
       if (res.applied_paths.length === 0 && blocked.length > 0) {
         setNotice({
           tone: 'warning',
-          message: `自動フィルタにより ${blocked.length} 件のファイルが除外されたため Apply を中断しました。`,
+          message: `${prefix}自動フィルタにより ${blocked.length} 件のファイルが除外されたため Apply を中断しました。`,
           blocked,
         });
       } else if (res.committed) {
         setNotice({
           tone: blocked.length > 0 ? 'warning' : 'success',
-          message: `${res.applied_paths.length} 件のファイルを Apply & 自動コミットしました (${res.commit_hash || 'HEAD'})`,
+          message: `${prefix}${res.applied_paths.length} 件のファイルを Apply & 自動コミットしました (${res.commit_hash || 'HEAD'})`,
           blocked: blocked.length > 0 ? blocked : undefined,
         });
       } else {
         setNotice({
           tone: blocked.length > 0 ? 'warning' : 'success',
-          message: `${res.applied_paths.length} 件のファイルを Apply (ステージ) しました`,
+          message: `${prefix}${res.applied_paths.length} 件のファイルを Apply (ステージ) しました`,
           blocked: blocked.length > 0 ? blocked : undefined,
         });
       }
@@ -162,25 +349,103 @@ export function ChatReviewPanel({ agentId, workDir, refreshSignal = 0, onOpenRev
     } catch (e: any) {
       setNotice({
         tone: 'error',
-        message: e.message || 'Apply に失敗しました',
+        message: `${prefix}${e.message || 'Apply に失敗しました'}`,
       });
     } finally {
       setBusyKey('');
     }
   };
 
-  const runRevert = async (paths: string[], key: string) => {
-    if (!agentId || !workDir || paths.length === 0) return;
-    setBusyKey(key);
-    setConfirmRevertAll(false);
+  const runApplyAllRepos = async () => {
+    if (!agentId || sections.length === 0) return;
+    if (sections.length === 1) {
+      const sec = sections[0];
+      await runApply(
+        sec.workDir,
+        sec.visibleFiles.map((f) => f.path),
+        '__all_apply__'
+      );
+      return;
+    }
+
+    setBusyKey('__all_apply__');
     setNotice(null);
+    let appliedCount = 0;
+    const commits: string[] = [];
+    const allBlocked: GitBlockedFileNotice[] = [];
+    const errors: string[] = [];
+
+    try {
+      for (const sec of sections) {
+        const paths = sec.visibleFiles.map((f) => f.path);
+        if (!sec.workDir || paths.length === 0) continue;
+        try {
+          const res = await apiFetch<GitApplyResult>(
+            `/api/v1/agents/${encodeURIComponent(agentId)}/git/apply`,
+            {
+              method: 'POST',
+              body: JSON.stringify({
+                work_dir: sec.workDir,
+                paths,
+              }),
+            }
+          );
+          appliedCount += res.applied_paths.length;
+          if (res.committed) {
+            commits.push(`${sec.label}:${res.commit_hash || 'HEAD'}`);
+          }
+          for (const b of res.blocked_files || []) {
+            allBlocked.push({ ...b, path: `${sec.label}/${b.path}` });
+          }
+        } catch (e: any) {
+          errors.push(`${sec.label}: ${e?.message || 'Apply 失敗'}`);
+        }
+      }
+
+      if (errors.length > 0) {
+        setNotice({
+          tone: 'error',
+          message: `${appliedCount} 件 Apply 済み / 一部失敗 (${errors.join('; ')})`,
+          blocked: allBlocked.length > 0 ? allBlocked : undefined,
+        });
+      } else if (appliedCount === 0 && allBlocked.length > 0) {
+        setNotice({
+          tone: 'warning',
+          message: `自動フィルタにより ${allBlocked.length} 件のファイルが除外されたため Apply を中断しました。`,
+          blocked: allBlocked,
+        });
+      } else if (commits.length > 0) {
+        setNotice({
+          tone: allBlocked.length > 0 ? 'warning' : 'success',
+          message: `${sections.length} リポジトリ・計 ${appliedCount} 件を Apply & 自動コミットしました (${commits.join(', ')})`,
+          blocked: allBlocked.length > 0 ? allBlocked : undefined,
+        });
+      } else {
+        setNotice({
+          tone: allBlocked.length > 0 ? 'warning' : 'success',
+          message: `${sections.length} リポジトリ・計 ${appliedCount} 件を Apply (ステージ) しました`,
+          blocked: allBlocked.length > 0 ? allBlocked : undefined,
+        });
+      }
+      await loadChanges(true);
+    } finally {
+      setBusyKey('');
+    }
+  };
+
+  const runRevert = async (targetWorkDir: string, paths: string[], key: string, repoLabel?: string) => {
+    if (!agentId || !targetWorkDir || paths.length === 0) return;
+    setBusyKey(key);
+    setConfirmRevertKey(null);
+    setNotice(null);
+    const prefix = repoLabel ? `[${repoLabel}] ` : '';
     try {
       const res = await apiFetch<GitRevertResult>(
         `/api/v1/agents/${encodeURIComponent(agentId)}/git/revert`,
         {
           method: 'POST',
           body: JSON.stringify({
-            work_dir: workDir,
+            work_dir: targetWorkDir,
             paths,
           }),
         }
@@ -189,25 +454,207 @@ export function ChatReviewPanel({ agentId, workDir, refreshSignal = 0, onOpenRev
         tone: 'success',
         message:
           res.reverted_paths.length === 1
-            ? `${res.reverted_paths[0]} の変更を Revert しました`
-            : `${res.reverted_paths.length} 件の変更を Revert しました`,
+            ? `${prefix}${res.reverted_paths[0]} の変更を Revert しました`
+            : `${prefix}${res.reverted_paths.length} 件の変更を Revert しました`,
       });
       await loadChanges(true);
     } catch (e: any) {
       setNotice({
         tone: 'error',
-        message: e.message || 'Revert に失敗しました',
+        message: `${prefix}${e.message || 'Revert に失敗しました'}`,
       });
     } finally {
       setBusyKey('');
     }
   };
 
-  if (!canInspect) return null;
-  if (!changes?.is_git_repo && !notice) return null;
-  if (files.length === 0 && !notice) return null;
+  const runRevertAllRepos = async () => {
+    if (!agentId || sections.length === 0) return;
+    if (sections.length === 1) {
+      const sec = sections[0];
+      await runRevert(
+        sec.workDir,
+        sec.visibleFiles.map((f) => f.path),
+        '__all_revert__'
+      );
+      return;
+    }
 
-  const allPaths = files.map((f) => f.path);
+    setBusyKey('__all_revert__');
+    setConfirmRevertKey(null);
+    setNotice(null);
+    let revertedCount = 0;
+    const errors: string[] = [];
+
+    try {
+      for (const sec of sections) {
+        const paths = sec.visibleFiles.map((f) => f.path);
+        if (!sec.workDir || paths.length === 0) continue;
+        try {
+          const res = await apiFetch<GitRevertResult>(
+            `/api/v1/agents/${encodeURIComponent(agentId)}/git/revert`,
+            {
+              method: 'POST',
+              body: JSON.stringify({
+                work_dir: sec.workDir,
+                paths,
+              }),
+            }
+          );
+          revertedCount += res.reverted_paths.length;
+        } catch (e: any) {
+          errors.push(`${sec.label}: ${e?.message || 'Revert 失敗'}`);
+        }
+      }
+
+      if (errors.length > 0) {
+        setNotice({
+          tone: 'error',
+          message: `${revertedCount} 件 Revert 済み / 一部失敗 (${errors.join('; ')})`,
+        });
+      } else {
+        setNotice({
+          tone: 'success',
+          message: `${sections.length} リポジトリ・計 ${revertedCount} 件の変更を Revert しました`,
+        });
+      }
+      await loadChanges(true);
+    } finally {
+      setBusyKey('');
+    }
+  };
+
+  if (!canInspect) return null;
+
+  // Show a compact recoverable error bar if loading changes failed
+  if (sections.length === 0 && !notice) {
+    if (loadError) {
+      return (
+        <div
+          data-testid="chat-review-panel-error"
+          className="shrink-0 border-t border-slate-800/90 bg-slate-900/75 px-2.5 sm:px-4 py-1.5"
+        >
+          <div className="max-w-4xl mx-auto flex items-center justify-between gap-2 text-xs text-amber-200">
+            <div className="flex items-center gap-1.5 min-w-0">
+              <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+              <span className="truncate">編集レビューの取得に失敗しました: {loadError}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => loadChanges(false)}
+              disabled={loading}
+              className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-[11px] shrink-0"
+            >
+              <RefreshCw className={`w-3 h-3 ${loading ? 'animate-spin text-indigo-400' : ''}`} />
+              <span>再試行</span>
+            </button>
+          </div>
+        </div>
+      );
+    }
+    return null;
+  }
+
+  const singleRepo = sections.length === 1 ? sections[0] : null;
+  const activeDiffRepo = diffModal ? sections.find((s) => s.key === diffModal.repoKey) || null : null;
+
+  const renderFileRows = (sec: RepoReviewSection) => (
+    <div className="max-h-40 overflow-y-auto rounded-xl border border-slate-800/90 bg-slate-950/80 divide-y divide-slate-800/70">
+      {sec.visibleFiles.map((file: GitReviewFile) => {
+        const st = STATUS_STYLE[file.status] || STATUS_STYLE.modified;
+        const rowKey = `${sec.key}::${file.path}`;
+        const repoApplyKey = `repo-apply::${sec.key}`;
+        const repoRevertKey = `repo-revert::${sec.key}`;
+        const rowBusy =
+          busyKey === rowKey ||
+          busyKey === repoApplyKey ||
+          busyKey === repoRevertKey ||
+          busyKey === '__all_apply__' ||
+          busyKey === '__all_revert__';
+        const touchedInSession = sec.touchedSet.has(file.path);
+        return (
+          <div
+            key={rowKey}
+            data-testid={`review-file-row-${file.path}`}
+            className="px-2.5 py-1.5 flex flex-wrap sm:flex-nowrap items-center justify-between gap-2 text-xs hover:bg-slate-900/60 transition"
+          >
+            <div className="flex items-center gap-2 min-w-0 flex-1">
+              <span className={`text-[9px] font-mono px-1.5 py-0.2 rounded border shrink-0 ${st.className}`}>
+                {st.label}
+              </span>
+              <button
+                type="button"
+                onClick={() => setDiffModal({ repoKey: sec.key, path: file.path })}
+                className="font-mono text-slate-200 hover:text-indigo-300 truncate text-left"
+                title={sec.workDir ? `${sec.workDir}/${file.path}` : file.path}
+              >
+                {file.path}
+              </button>
+              <span className="text-[10px] font-mono shrink-0 text-slate-500">
+                <span className="text-emerald-400">+{file.additions}</span>{' '}
+                <span className="text-rose-400">-{file.deletions}</span>
+              </span>
+              {effectiveScope === 'all' && touchedInSession && (
+                <span
+                  className="text-[9px] px-1.5 py-0.2 rounded bg-violet-500/15 border border-violet-500/35 text-violet-200 shrink-0"
+                  title="この会話の書き込み操作で変更されたファイル"
+                >
+                  この会話
+                </span>
+              )}
+              {file.staged && !file.unstaged && (
+                <span className="text-[10px] px-1.5 py-0.2 rounded bg-indigo-500/15 border border-indigo-500/30 text-indigo-300 shrink-0">
+                  Applied
+                </span>
+              )}
+              {file.blocked && (
+                <span
+                  className="inline-flex items-center gap-1 text-[10px] px-1.5 py-0.2 rounded bg-amber-500/15 border border-amber-500/35 text-amber-200 shrink-0"
+                  title={`自動フィルタ除外: ${file.block_reason || ''} (${file.block_rule || ''})`}
+                >
+                  <ShieldAlert className="w-2.5 h-2.5 text-amber-400" />
+                  <span>除外</span>
+                </span>
+              )}
+            </div>
+
+            <div className="flex items-center gap-1 shrink-0 ml-auto">
+              <button
+                type="button"
+                onClick={() => setDiffModal({ repoKey: sec.key, path: file.path })}
+                className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-[11px] transition"
+              >
+                Diff
+              </button>
+              <button
+                type="button"
+                disabled={rowBusy || Boolean(file.blocked)}
+                onClick={() => runApply(sec.workDir, [file.path], rowKey, isMultiRepo ? sec.label : undefined)}
+                title={
+                  file.blocked
+                    ? `自動フィルタにより除外: ${file.block_reason || file.block_rule}`
+                    : autoCommit
+                      ? 'Apply して自動コミット'
+                      : 'Apply (ステージング)'
+                }
+                className="px-2 py-0.5 rounded bg-emerald-600/85 hover:bg-emerald-500 disabled:opacity-35 text-white text-[11px] font-medium transition"
+              >
+                Apply
+              </button>
+              <button
+                type="button"
+                disabled={rowBusy}
+                onClick={() => runRevert(sec.workDir, [file.path], rowKey, isMultiRepo ? sec.label : undefined)}
+                className="px-2 py-0.5 rounded bg-rose-600/20 hover:bg-rose-600/35 border border-rose-500/35 disabled:opacity-35 text-rose-200 text-[11px] transition"
+              >
+                Revert
+              </button>
+            </div>
+          </div>
+        );
+      })}
+    </div>
+  );
 
   return (
     <>
@@ -218,7 +665,7 @@ export function ChatReviewPanel({ agentId, workDir, refreshSignal = 0, onOpenRev
         <div className="max-w-4xl mx-auto space-y-2">
           {/* Header Row */}
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2 min-w-0">
+            <div className="flex flex-wrap items-center gap-2 min-w-0">
               <button
                 type="button"
                 onClick={() => setExpanded((v) => !v)}
@@ -232,31 +679,93 @@ export function ChatReviewPanel({ agentId, workDir, refreshSignal = 0, onOpenRev
                 <FileDiff className="w-3.5 h-3.5 text-indigo-400" />
                 <span>編集レビュー</span>
                 <span className="px-1.5 py-0.2 rounded-full bg-indigo-500/20 border border-indigo-500/35 text-indigo-200 text-[10px] font-mono">
-                  {files.length}
+                  {totalVisibleFiles}
                 </span>
               </button>
 
-              {changes?.branch && (
-                <span className="hidden sm:inline-flex items-center gap-1 text-[10px] font-mono text-slate-400 px-1.5 py-0.5 rounded bg-slate-950/70 border border-slate-800">
-                  <GitBranch className="w-2.5 h-2.5 text-indigo-400" />
-                  {changes.branch}
+              {isMultiRepo ? (
+                <span
+                  data-testid="review-multi-repo-badge"
+                  className="inline-flex items-center gap-1 text-[10px] font-mono text-violet-200 px-1.5 py-0.5 rounded bg-violet-500/15 border border-violet-500/35"
+                  title={sections.map((s) => s.workDir).join('\n')}
+                >
+                  <FolderGit2 className="w-2.5 h-2.5 text-violet-300" />
+                  <span>{sections.length} repos</span>
                 </span>
+              ) : (
+                singleRepo && (
+                  <>
+                    <span
+                      data-testid="review-repo-badge"
+                      className="inline-flex items-center gap-1 text-[10px] font-mono text-slate-200 px-1.5 py-0.5 rounded bg-slate-950/75 border border-slate-700/90 max-w-[180px] truncate"
+                      title={singleRepo.workDir}
+                    >
+                      <FolderGit2 className="w-2.5 h-2.5 text-indigo-400 shrink-0" />
+                      <span className="truncate">{singleRepo.label}</span>
+                      {singleRepo.inferred && (
+                        <Sparkles
+                          className="w-2.5 h-2.5 text-violet-300 shrink-0"
+                          aria-label="会話の書き込みから自動検出"
+                        />
+                      )}
+                    </span>
+                    {singleRepo.branch && (
+                      <span className="hidden sm:inline-flex items-center gap-1 text-[10px] font-mono text-slate-400 px-1.5 py-0.5 rounded bg-slate-950/70 border border-slate-800">
+                        <GitBranch className="w-2.5 h-2.5 text-indigo-400" />
+                        {singleRepo.branch}
+                      </span>
+                    )}
+                  </>
+                )
               )}
 
-              {files.length > 0 && (
+              {totalVisibleFiles > 0 && (
                 <span className="text-[11px] font-mono">
-                  <span className="text-emerald-400">+{totals.adds}</span>{' '}
-                  <span className="text-rose-400">-{totals.dels}</span>
+                  <span className="text-emerald-400">+{totalAdds}</span>{' '}
+                  <span className="text-rose-400">-{totalDels}</span>
                 </span>
               )}
 
-              {totals.blockedCount > 0 && (
+              {hasSessionFocus && (
+                <div
+                  role="group"
+                  aria-label="レビュー対象範囲"
+                  className="inline-flex items-center rounded-md border border-slate-800 bg-slate-950/80 p-0.5 text-[10px]"
+                >
+                  <button
+                    type="button"
+                    data-testid="review-scope-session"
+                    onClick={() => setScopeFilter('session')}
+                    className={`px-1.5 py-0.5 rounded transition ${
+                      effectiveScope === 'session'
+                        ? 'bg-violet-600/80 text-white font-medium'
+                        : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    この会話 ({repoAnalysis.totalTouchedFiles})
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="review-scope-all"
+                    onClick={() => setScopeFilter('all')}
+                    className={`px-1.5 py-0.5 rounded transition ${
+                      effectiveScope === 'all'
+                        ? 'bg-slate-700 text-white font-medium'
+                        : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    すべて ({repoAnalysis.totalAllFiles})
+                  </button>
+                </div>
+              )}
+
+              {totalBlocked > 0 && (
                 <span
                   className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-500/15 border border-amber-500/35 text-amber-200 text-[10px]"
                   title="新規作成された機密・怪しいファイルは自動フィルタにより Apply から除外されます"
                 >
                   <ShieldAlert className="w-3 h-3 text-amber-400" />
-                  フィルタ除外 {totals.blockedCount}件
+                  フィルタ除外 {totalBlocked}件
                 </span>
               )}
 
@@ -291,20 +800,24 @@ export function ChatReviewPanel({ agentId, workDir, refreshSignal = 0, onOpenRev
 
             {/* Bulk Actions */}
             <div className="flex items-center gap-1.5">
-              {files.length > 0 && (
+              {totalVisibleFiles > 0 && (
                 <>
-                  <button
-                    type="button"
-                    onClick={() => setDiffModalPath(files[0].path)}
-                    className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-[11px] font-medium transition"
-                  >
-                    <FileDiff className="w-3 h-3 text-indigo-300" />
-                    <span>Diff</span>
-                  </button>
+                  {singleRepo && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setDiffModal({ repoKey: singleRepo.key, path: singleRepo.visibleFiles[0].path })
+                      }
+                      className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-[11px] font-medium transition"
+                    >
+                      <FileDiff className="w-3 h-3 text-indigo-300" />
+                      <span>Diff</span>
+                    </button>
+                  )}
                   <button
                     type="button"
                     disabled={Boolean(busyKey)}
-                    onClick={() => runApply(allPaths, '__all_apply__')}
+                    onClick={runApplyAllRepos}
                     className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-white text-[11px] font-medium transition"
                   >
                     {busyKey === '__all_apply__' ? (
@@ -312,22 +825,22 @@ export function ChatReviewPanel({ agentId, workDir, refreshSignal = 0, onOpenRev
                     ) : (
                       <CheckCircle2 className="w-3 h-3" />
                     )}
-                    <span>Apply All</span>
+                    <span>{isMultiRepo ? `Apply All (${sections.length} repos)` : 'Apply All'}</span>
                   </button>
-                  {confirmRevertAll ? (
+                  {confirmRevertKey === '__all__' ? (
                     <div className="inline-flex items-center gap-1 bg-rose-950/70 border border-rose-500/40 rounded-md px-1.5 py-0.5 text-[11px]">
                       <span className="text-rose-200">全件元に戻す?</span>
                       <button
                         type="button"
                         disabled={Boolean(busyKey)}
-                        onClick={() => runRevert(allPaths, '__all_revert__')}
+                        onClick={runRevertAllRepos}
                         className="px-1.5 py-0.5 rounded bg-rose-600 hover:bg-rose-500 text-white font-medium"
                       >
                         実行
                       </button>
                       <button
                         type="button"
-                        onClick={() => setConfirmRevertAll(false)}
+                        onClick={() => setConfirmRevertKey(null)}
                         className="px-1 text-slate-300 hover:text-white"
                       >
                         取消
@@ -337,7 +850,7 @@ export function ChatReviewPanel({ agentId, workDir, refreshSignal = 0, onOpenRev
                     <button
                       type="button"
                       disabled={Boolean(busyKey)}
-                      onClick={() => setConfirmRevertAll(true)}
+                      onClick={() => setConfirmRevertKey('__all__')}
                       className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-rose-600/15 hover:bg-rose-600/30 border border-rose-500/35 disabled:opacity-40 text-rose-200 text-[11px] font-medium transition"
                     >
                       <RotateCcw className="w-3 h-3" />
@@ -399,84 +912,97 @@ export function ChatReviewPanel({ agentId, workDir, refreshSignal = 0, onOpenRev
             </div>
           )}
 
-          {/* File list */}
-          {expanded && files.length > 0 && (
-            <div className="max-h-40 overflow-y-auto rounded-xl border border-slate-800/90 bg-slate-950/80 divide-y divide-slate-800/70">
-              {files.map((file: GitReviewFile) => {
-                const st = STATUS_STYLE[file.status] || STATUS_STYLE.modified;
-                const rowBusy = busyKey === file.path || busyKey === '__all_apply__' || busyKey === '__all_revert__';
+          {/* File list (single repo or multi-repo grouped) */}
+          {expanded && singleRepo && renderFileRows(singleRepo)}
+
+          {expanded && isMultiRepo && (
+            <div className="space-y-2 max-h-64 overflow-y-auto pr-0.5">
+              {sections.map((sec) => {
+                const repoApplyKey = `repo-apply::${sec.key}`;
+                const repoRevertKey = `repo-revert::${sec.key}`;
+                const secPaths = sec.visibleFiles.map((f) => f.path);
                 return (
                   <div
-                    key={file.path}
-                    data-testid={`review-file-row-${file.path}`}
-                    className="px-2.5 py-1.5 flex flex-wrap sm:flex-nowrap items-center justify-between gap-2 text-xs hover:bg-slate-900/60 transition"
+                    key={sec.key}
+                    data-testid={`review-repo-section-${sec.label}`}
+                    className="rounded-xl border border-slate-800/90 bg-slate-950/50 p-2 space-y-1.5"
                   >
-                    <div className="flex items-center gap-2 min-w-0 flex-1">
-                      <span
-                        className={`text-[9px] font-mono px-1.5 py-0.2 rounded border shrink-0 ${st.className}`}
-                      >
-                        {st.label}
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => setDiffModalPath(file.path)}
-                        className="font-mono text-slate-200 hover:text-indigo-300 truncate text-left"
-                        title={file.path}
-                      >
-                        {file.path}
-                      </button>
-                      <span className="text-[10px] font-mono shrink-0 text-slate-500">
-                        <span className="text-emerald-400">+{file.additions}</span>{' '}
-                        <span className="text-rose-400">-{file.deletions}</span>
-                      </span>
-                      {file.staged && !file.unstaged && (
-                        <span className="text-[10px] px-1.5 py-0.2 rounded bg-indigo-500/15 border border-indigo-500/30 text-indigo-300 shrink-0">
-                          Applied
+                    <div className="flex flex-wrap items-center justify-between gap-2 px-1">
+                      <div className="flex items-center gap-1.5 min-w-0 text-[11px]">
+                        <FolderGit2 className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
+                        <span className="font-mono font-semibold text-slate-100 truncate" title={sec.workDir}>
+                          {sec.label}
                         </span>
-                      )}
-                      {file.blocked && (
-                        <span
-                          className="inline-flex items-center gap-1 text-[10px] px-1.5 py-0.2 rounded bg-amber-500/15 border border-amber-500/35 text-amber-200 shrink-0"
-                          title={`自動フィルタ除外: ${file.block_reason || ''} (${file.block_rule || ''})`}
-                        >
-                          <ShieldAlert className="w-2.5 h-2.5 text-amber-400" />
-                          <span>除外</span>
+                        <span className="px-1.5 py-0.2 rounded-full bg-slate-800 text-slate-300 text-[10px] font-mono">
+                          {sec.visibleFiles.length}
                         </span>
-                      )}
-                    </div>
+                        {sec.branch && (
+                          <span className="hidden sm:inline-flex items-center gap-1 text-[10px] font-mono text-slate-400 px-1.5 py-0.2 rounded bg-slate-900 border border-slate-800">
+                            <GitBranch className="w-2.5 h-2.5 text-indigo-400" />
+                            {sec.branch}
+                          </span>
+                        )}
+                        <span className="text-[10px] font-mono">
+                          <span className="text-emerald-400">+{sec.adds}</span>{' '}
+                          <span className="text-rose-400">-{sec.dels}</span>
+                        </span>
+                      </div>
 
-                    <div className="flex items-center gap-1 shrink-0 ml-auto">
-                      <button
-                        type="button"
-                        onClick={() => setDiffModalPath(file.path)}
-                        className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-[11px] transition"
-                      >
-                        Diff
-                      </button>
-                      <button
-                        type="button"
-                        disabled={rowBusy || Boolean(file.blocked)}
-                        onClick={() => runApply([file.path], file.path)}
-                        title={
-                          file.blocked
-                            ? `自動フィルタにより除外: ${file.block_reason || file.block_rule}`
-                            : autoCommit
-                              ? 'Apply して自動コミット'
-                              : 'Apply (ステージング)'
-                        }
-                        className="px-2 py-0.5 rounded bg-emerald-600/85 hover:bg-emerald-500 disabled:opacity-35 text-white text-[11px] font-medium transition"
-                      >
-                        Apply
-                      </button>
-                      <button
-                        type="button"
-                        disabled={rowBusy}
-                        onClick={() => runRevert([file.path], file.path)}
-                        className="px-2 py-0.5 rounded bg-rose-600/20 hover:bg-rose-600/35 border border-rose-500/35 disabled:opacity-35 text-rose-200 text-[11px] transition"
-                      >
-                        Revert
-                      </button>
+                      <div className="flex items-center gap-1 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => setDiffModal({ repoKey: sec.key, path: sec.visibleFiles[0].path })}
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-[10px] font-medium transition"
+                        >
+                          <FileDiff className="w-2.5 h-2.5 text-indigo-300" />
+                          <span>Diff</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={Boolean(busyKey)}
+                          onClick={() => runApply(sec.workDir, secPaths, repoApplyKey, sec.label)}
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-600/85 hover:bg-emerald-500 disabled:opacity-40 text-white text-[10px] font-medium transition"
+                        >
+                          {busyKey === repoApplyKey ? (
+                            <Loader2 className="w-2.5 h-2.5 animate-spin" />
+                          ) : (
+                            <CheckCircle2 className="w-2.5 h-2.5" />
+                          )}
+                          <span>Apply Repo</span>
+                        </button>
+                        {confirmRevertKey === sec.key ? (
+                          <div className="inline-flex items-center gap-1 bg-rose-950/70 border border-rose-500/40 rounded px-1.5 py-0.5 text-[10px]">
+                            <span className="text-rose-200">戻す?</span>
+                            <button
+                              type="button"
+                              disabled={Boolean(busyKey)}
+                              onClick={() => runRevert(sec.workDir, secPaths, repoRevertKey, sec.label)}
+                              className="px-1.5 py-0.2 rounded bg-rose-600 hover:bg-rose-500 text-white font-medium"
+                            >
+                              実行
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setConfirmRevertKey(null)}
+                              className="px-1 text-slate-300 hover:text-white"
+                            >
+                              取消
+                            </button>
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            disabled={Boolean(busyKey)}
+                            onClick={() => setConfirmRevertKey(sec.key)}
+                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-rose-600/15 hover:bg-rose-600/30 border border-rose-500/35 disabled:opacity-40 text-rose-200 text-[10px] font-medium transition"
+                          >
+                            <RotateCcw className="w-2.5 h-2.5" />
+                            <span>Revert Repo</span>
+                          </button>
+                        )}
+                      </div>
                     </div>
+                    {renderFileRows(sec)}
                   </div>
                 );
               })}
@@ -486,15 +1012,33 @@ export function ChatReviewPanel({ agentId, workDir, refreshSignal = 0, onOpenRev
       </div>
 
       {/* Highlighted Diff Modal */}
-      {diffModalPath !== null && files.length > 0 && (
+      {diffModal !== null && activeDiffRepo && activeDiffRepo.visibleFiles.length > 0 && (
         <CodeDiffModal
-          files={files}
-          initialPath={diffModalPath}
+          files={activeDiffRepo.visibleFiles}
+          initialPath={diffModal.path}
           autoCommit={autoCommit}
-          busyPath={busyKey || undefined}
-          onApplyFile={(p) => runApply([p], p)}
-          onRevertFile={(p) => runRevert([p], p)}
-          onClose={() => setDiffModalPath(null)}
+          busyPath={
+            busyKey.startsWith(`${activeDiffRepo.key}::`)
+              ? busyKey.slice(`${activeDiffRepo.key}::`.length)
+              : busyKey || undefined
+          }
+          onApplyFile={(p) =>
+            runApply(
+              activeDiffRepo.workDir,
+              [p],
+              `${activeDiffRepo.key}::${p}`,
+              isMultiRepo ? activeDiffRepo.label : undefined
+            )
+          }
+          onRevertFile={(p) =>
+            runRevert(
+              activeDiffRepo.workDir,
+              [p],
+              `${activeDiffRepo.key}::${p}`,
+              isMultiRepo ? activeDiffRepo.label : undefined
+            )
+          }
+          onClose={() => setDiffModal(null)}
         />
       )}
     </>

@@ -15,6 +15,11 @@ import {
 } from 'lucide-react';
 import { AgentSession, LocalHistorySession, Task } from '../api/client';
 import { ChatSelection } from '../pages/ChatPage';
+import {
+  UnreadConversationMap,
+  isLocalSessionUnread,
+  isManagedSessionUnread,
+} from '../utils/unreadConversations';
 
 interface Props {
   open: boolean;
@@ -24,6 +29,7 @@ interface Props {
   onSelectTask: (task: Task) => void;
   sessions?: AgentSession[];
   localSessions?: LocalHistorySession[];
+  unreadConversations?: UnreadConversationMap;
   onSelectChat?: (sel: ChatSelection) => void;
 }
 
@@ -35,6 +41,7 @@ export function CommandPalette({
   onSelectTask,
   sessions = [],
   localSessions = [],
+  unreadConversations = {},
   onSelectChat,
 }: Props) {
   const [query, setQuery] = useState('');
@@ -83,6 +90,9 @@ export function CommandPalette({
       onClick={onClose}
     >
       <div
+        role="dialog"
+        aria-modal="true"
+        aria-label="Command Palette"
         className="w-full max-w-xl bg-slate-900 border border-slate-700 rounded-xl shadow-2xl overflow-hidden"
         onClick={(e) => e.stopPropagation()}
       >
@@ -117,44 +127,70 @@ export function CommandPalette({
           {(matchedSessions.length > 0 || matchedLocal.length > 0) && onSelectChat && (
             <div>
               <div className="px-2 py-1 text-[10px] uppercase tracking-wider text-slate-500">Conversations</div>
-              {matchedSessions.map((s) => (
-                <button
-                  key={s.id}
-                  onClick={() => {
-                    onNavigate('chat');
-                    onSelectChat({ source: 'managed', id: s.id });
-                    onClose();
-                  }}
-                  className="w-full flex items-center justify-between px-3 py-2 rounded-lg text-sm text-slate-200 hover:bg-indigo-600/25"
-                >
-                  <span className="truncate inline-flex items-center gap-2">
-                    <MessageSquare className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
-                    <span className="truncate">{s.title || s.prompt}</span>
-                  </span>
-                  <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-400 ml-2 shrink-0">
-                    {s.provider}
-                  </span>
-                </button>
-              ))}
-              {matchedLocal.map((ls) => (
-                <button
-                  key={`${ls.agent_id}:${ls.id}`}
-                  onClick={() => {
-                    onNavigate('chat');
-                    onSelectChat({ source: 'local', agentId: ls.agent_id, id: ls.id });
-                    onClose();
-                  }}
-                  className="w-full flex items-center justify-between px-3 py-2 rounded-lg text-sm text-slate-200 hover:bg-indigo-600/25"
-                >
-                  <span className="truncate inline-flex items-center gap-2">
-                    <HardDrive className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-                    <span className="truncate">{ls.title}</span>
-                  </span>
-                  <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-400 ml-2 shrink-0">
-                    Local · {ls.provider}
-                  </span>
-                </button>
-              ))}
+              {matchedSessions.map((s) => {
+                const unread = isManagedSessionUnread(unreadConversations, s);
+                return (
+                  <button
+                    key={s.id}
+                    onClick={() => {
+                      onSelectChat({ source: 'managed', id: s.id });
+                      onClose();
+                    }}
+                    className="w-full flex items-center justify-between px-3 py-2 rounded-lg text-sm text-slate-200 hover:bg-indigo-600/25"
+                  >
+                    <span className="truncate inline-flex items-center gap-2">
+                      <MessageSquare className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
+                      <span className={`truncate ${unread ? 'font-semibold text-white' : ''}`}>
+                        {s.title || s.prompt}
+                      </span>
+                    </span>
+                    <span className="inline-flex items-center gap-1.5 ml-2 shrink-0">
+                      {unread && (
+                        <span
+                          className="w-2 h-2 rounded-full bg-sky-400"
+                          title="処理完了（未読）"
+                          aria-label="未読"
+                        />
+                      )}
+                      <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-400">
+                        {s.provider}
+                      </span>
+                    </span>
+                  </button>
+                );
+              })}
+              {matchedLocal.map((ls) => {
+                const unread = isLocalSessionUnread(unreadConversations, ls);
+                return (
+                  <button
+                    key={`${ls.agent_id}:${ls.id}`}
+                    onClick={() => {
+                      onSelectChat({ source: 'local', agentId: ls.agent_id, id: ls.id });
+                      onClose();
+                    }}
+                    className="w-full flex items-center justify-between px-3 py-2 rounded-lg text-sm text-slate-200 hover:bg-indigo-600/25"
+                  >
+                    <span className="truncate inline-flex items-center gap-2">
+                      <HardDrive className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                      <span className={`truncate ${unread ? 'font-semibold text-white' : ''}`}>
+                        {ls.title}
+                      </span>
+                    </span>
+                    <span className="inline-flex items-center gap-1.5 ml-2 shrink-0">
+                      {unread && (
+                        <span
+                          className="w-2 h-2 rounded-full bg-sky-400"
+                          title="処理完了（未読）"
+                          aria-label="未読"
+                        />
+                      )}
+                      <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-400">
+                        Local · {ls.provider}
+                      </span>
+                    </span>
+                  </button>
+                );
+              })}
             </div>
           )}
           {matchedTasks.length > 0 && (

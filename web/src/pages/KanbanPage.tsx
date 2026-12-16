@@ -1,5 +1,6 @@
 import { Fragment, useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  BookOpen,
   ChevronDown,
   ChevronRight,
   ChevronsDownUp,
@@ -44,14 +45,24 @@ import { GitHubSyncModal } from '../components/GitHubSyncModal';
 import { ImportProjectsModal } from '../components/ImportProjectsModal';
 import { KanbanCelBuilder } from '../components/KanbanCelBuilder';
 import {
+  CEL_DOCS_URL,
   DEFAULT_KANBAN_COLUMNS,
   KanbanWorkspaceModal,
+  ResolvedKanbanColumn,
   resolveWorkspaceColumns,
 } from '../components/KanbanWorkspaceModal';
 import { LocalPathPicker } from '../components/LocalPathPicker';
 import { ModelSelect } from '../components/ModelSelect';
 import { WorkspaceStudio } from '../components/WorkspaceStudio';
-import { compileTaskCEL, evalCompiledCEL } from '../utils/cel';
+import {
+  CompiledCEL,
+  compileTaskCEL,
+  evalCompiledCEL,
+  extractRemoteDisplay,
+  inferStatusFromColumn,
+  isTaskStatus,
+  resolveWorkspaceProjects,
+} from '../utils/cel';
 import { groupTasksByParent } from '../utils/kanbanGrouping';
 
 interface Props {
@@ -61,8 +72,8 @@ interface Props {
   workspaces: Workspace[];
   kanbanWorkspaces?: KanbanWorkspace[];
   onKanbanWorkspacesChange?: (updater: KanbanWorkspace[] | ((prev: KanbanWorkspace[]) => KanbanWorkspace[])) => void;
-  selectedProjectId: string;
-  onSelectProject: (id: string) => void;
+  selectedKanbanWorkspaceId?: string;
+  onSelectKanbanWorkspace?: (id: string) => void;
   selectedTask: Task | null;
   onSelectTask: (t: Task | null) => void;
   onRefresh: () => void;
@@ -79,18 +90,17 @@ const PRIORITY_BADGE: Record<TaskPriority, string> = {
 
 const KANBAN_COLLAPSED_STORAGE_KEY = 'vibe_planet_kanban_collapsed_columns';
 
-function loadCollapsedColumns(): Partial<Record<TaskStatus, boolean>> {
+function loadCollapsedColumns(): Record<string, boolean> {
   if (typeof window === 'undefined') return {};
   try {
     const raw = window.localStorage.getItem(KANBAN_COLLAPSED_STORAGE_KEY);
     if (!raw) return {};
     const parsed = JSON.parse(raw);
     if (!parsed || typeof parsed !== 'object') return {};
-    const validIds = new Set<string>(DEFAULT_KANBAN_COLUMNS.map((c) => c.id));
-    const result: Partial<Record<TaskStatus, boolean>> = {};
+    const result: Record<string, boolean> = {};
     for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
-      if (validIds.has(k) && v === true) {
-        result[k as TaskStatus] = true;
+      if (k.trim() && v === true) {
+        result[k] = true;
       }
     }
     return result;
@@ -106,8 +116,8 @@ export function KanbanPage({
   workspaces,
   kanbanWorkspaces = [],
   onKanbanWorkspacesChange,
-  selectedProjectId,
-  onSelectProject,
+  selectedKanbanWorkspaceId,
+  onSelectKanbanWorkspace,
   selectedTask,
   onSelectTask,
   onRefresh,
@@ -118,8 +128,20 @@ export function KanbanPage({
   const [search, setSearch] = useState('');
   const [priorityFilter, setPriorityFilter] = useState('');
 
-  // Kanban Workspace + CEL + Parent Issue Grouping state
-  const [activeKanbanWorkspaceId, setActiveKanbanWorkspaceId] = useState<string>('');
+  // Kanban Workspace (aggregation unit) + CEL + Parent Issue Grouping state
+  const [localKanbanWorkspaceId, setLocalKanbanWorkspaceId] = useState<string>('');
+  const activeKanbanWorkspaceId =
+    selectedKanbanWorkspaceId !== undefined ? selectedKanbanWorkspaceId : localKanbanWorkspaceId;
+  const setActiveKanbanWorkspaceId = useCallback(
+    (id: string) => {
+      if (onSelectKanbanWorkspace) {
+        onSelectKanbanWorkspace(id);
+      } else {
+        setLocalKanbanWorkspaceId(id);
+      }
+    },
+    [onSelectKanbanWorkspace]
+  );
   const [celFilter, setCelFilter] = useState('');
   const [showCelBuilder, setShowCelBuilder] = useState(false);
   const [groupByParent, setGroupByParent] = useState(false);
@@ -131,7 +153,7 @@ export function KanbanPage({
 
   const [dragTaskId, setDragTaskId] = useState<string | null>(null);
   const [dragOverCol, setDragOverCol] = useState<string | null>(null);
-  const [collapsedColumns, setCollapsedColumns] = useState<Partial<Record<TaskStatus, boolean>>>(() =>
+  const [collapsedColumns, setCollapsedColumns] = useState<Record<string, boolean>>(() =>
     loadCollapsedColumns()
   );
   const [showNewTask, setShowNewTask] = useState(false);
@@ -149,6 +171,7 @@ export function KanbanPage({
   const [projProvider, setProjProvider] = useState('shell');
 
   // New Task form
+  const [taskProjectId, setTaskProjectId] = useState('');
   const [taskTitle, setTaskTitle] = useState('');
   const [taskDesc, setTaskDesc] = useState('');
   const [taskPriority, setTaskPriority] = useState<TaskPriority>('medium');
@@ -184,14 +207,14 @@ export function KanbanPage({
     [kanbanWorkspaces, activeKanbanWorkspaceId]
   );
 
-  // If the active workspace was deleted, fall back to default All Tasks view
+  // If the active workspace was deleted, fall back to default All Workspaces view
   useEffect(() => {
     if (activeKanbanWorkspaceId && !kanbanWorkspaces.some((w) => w.id === activeKanbanWorkspaceId)) {
       setActiveKanbanWorkspaceId('');
       setCelFilter('');
       setGroupByParent(false);
     }
-  }, [activeKanbanWorkspaceId, kanbanWorkspaces]);
+  }, [activeKanbanWorkspaceId, kanbanWorkspaces, setActiveKanbanWorkspaceId]);
 
   const selectKanbanWorkspace = useCallback(
     (ws: KanbanWorkspace | null) => {
@@ -204,73 +227,126 @@ export function KanbanPage({
       setActiveKanbanWorkspaceId(ws.id);
       setCelFilter(ws.filter_cel || '');
       setGroupByParent(Boolean(ws.group_by_parent));
-      if (ws.project_id) {
-        onSelectProject(ws.project_id);
-      }
     },
-    [onSelectProject]
+    [setActiveKanbanWorkspaceId]
   );
 
-  const activeColumns = useMemo(() => {
+  const projectById = useMemo(() => {
+    const map = new Map<string, Project>();
+    for (const p of projects) map.set(p.id, p);
+    return map;
+  }, [projects]);
+
+  const activeColumns = useMemo<ResolvedKanbanColumn[]>(() => {
     const resolved = resolveWorkspaceColumns(activeKanbanWorkspace?.columns);
     const visible = resolved.filter((c) => !c.hidden);
     return visible.length > 0 ? visible : DEFAULT_KANBAN_COLUMNS.map((c) => ({ ...c, hidden: false }));
   }, [activeKanbanWorkspace]);
 
+  const compiledColumnCELById = useMemo(() => {
+    const map = new Map<string, CompiledCEL>();
+    for (const col of activeColumns) {
+      map.set(col.id, compileTaskCEL(col.cel || ''));
+    }
+    return map;
+  }, [activeColumns]);
+
+  const taskMatchesColumn = useCallback(
+    (col: ResolvedKanbanColumn, task: Task): boolean => {
+      const cel = (col.cel || '').trim();
+      if (cel) {
+        const compiled = compiledColumnCELById.get(col.id);
+        if (!compiled || compiled.error) return false;
+        return evalCompiledCEL(compiled, task, projectById.get(task.project_id));
+      }
+      if (isTaskStatus(col.id)) {
+        return task.status === col.id;
+      }
+      return true;
+    },
+    [compiledColumnCELById, projectById]
+  );
+
+  const statusSelectOptions = useMemo(() => {
+    const labelOverrides = new Map<string, string>();
+    for (const col of activeColumns) {
+      if (isTaskStatus(col.id)) {
+        labelOverrides.set(col.id, col.label);
+      }
+    }
+    return DEFAULT_KANBAN_COLUMNS.map((c) => ({
+      id: c.id,
+      label: labelOverrides.get(c.id) || c.label,
+    }));
+  }, [activeColumns]);
+
   const compiledCEL = useMemo(() => compileTaskCEL(celFilter), [celFilter]);
 
-  const effectiveProjectId = activeKanbanWorkspace?.project_id || selectedProjectId;
+  // Workspace-level aggregation: resolve all Projects contained by the active Workspace's Project CEL
+  const workspaceScopedProjects = useMemo(
+    () => resolveWorkspaceProjects(activeKanbanWorkspace, projects, agents),
+    [activeKanbanWorkspace, projects, agents]
+  );
 
-  const projectScopedTasks = useMemo(
-    () => tasks.filter((t) => !effectiveProjectId || t.project_id === effectiveProjectId),
-    [tasks, effectiveProjectId]
+  const workspaceScopedProjectIds = useMemo(
+    () => new Set(workspaceScopedProjects.map((p) => p.id)),
+    [workspaceScopedProjects]
+  );
+
+  const workspaceScopedTasks = useMemo(
+    () => tasks.filter((t) => workspaceScopedProjectIds.has(t.project_id)),
+    [tasks, workspaceScopedProjectIds]
   );
 
   const filteredTasks = useMemo(() => {
-    return projectScopedTasks.filter((t) => {
+    return workspaceScopedTasks.filter((t) => {
       if (priorityFilter && t.priority !== priorityFilter) return false;
       if (search.trim()) {
         const q = search.toLowerCase();
         const labelMatch = (t.labels || []).some((l) => l.toLowerCase().includes(q));
         const issueMatch = t.github_issue_number ? `#${t.github_issue_number}`.includes(q) : false;
         const parentMatch = (t.parent_issue_title || '').toLowerCase().includes(q);
+        const projMatch = (projectById.get(t.project_id)?.name || '').toLowerCase().includes(q);
         if (
           !t.title.toLowerCase().includes(q) &&
           !t.description.toLowerCase().includes(q) &&
           !labelMatch &&
           !issueMatch &&
-          !parentMatch
+          !parentMatch &&
+          !projMatch
         ) {
           return false;
         }
       }
       if (celFilter.trim() && !compiledCEL.error) {
-        if (!evalCompiledCEL(compiledCEL, t)) return false;
+        if (!evalCompiledCEL(compiledCEL, t, projectById.get(t.project_id))) return false;
       }
       return true;
     });
-  }, [projectScopedTasks, priorityFilter, search, celFilter, compiledCEL]);
+  }, [workspaceScopedTasks, priorityFilter, search, celFilter, compiledCEL, projectById]);
 
   const parentGroups = useMemo(
-    () => (groupByParent ? groupTasksByParent(filteredTasks, projectScopedTasks) : []),
-    [groupByParent, filteredTasks, projectScopedTasks]
+    () => (groupByParent ? groupTasksByParent(filteredTasks, workspaceScopedTasks) : []),
+    [groupByParent, filteredTasks, workspaceScopedTasks]
   );
 
-  // Precompute task count badge for each Kanban workspace tab
-  const workspaceCounts = useMemo(() => {
-    const map: Record<string, number> = {};
+  // Precompute contained project count & task count badge for each Kanban Workspace tab
+  const workspaceStats = useMemo(() => {
+    const map: Record<string, { projectCount: number; taskCount: number }> = {};
     for (const kw of kanbanWorkspaces) {
+      const matchedProjects = resolveWorkspaceProjects(kw, projects, agents);
+      const matchedIds = new Set(matchedProjects.map((p) => p.id));
       const comp = compileTaskCEL(kw.filter_cel || '');
-      let count = 0;
+      let taskCount = 0;
       for (const t of tasks) {
-        if (kw.project_id && t.project_id !== kw.project_id) continue;
-        if (kw.filter_cel?.trim() && !comp.error && !evalCompiledCEL(comp, t)) continue;
-        count++;
+        if (!matchedIds.has(t.project_id)) continue;
+        if (kw.filter_cel?.trim() && !comp.error && !evalCompiledCEL(comp, t, projectById.get(t.project_id))) continue;
+        taskCount++;
       }
-      map[kw.id] = count;
+      map[kw.id] = { projectCount: matchedProjects.length, taskCount };
     }
     return map;
-  }, [kanbanWorkspaces, tasks]);
+  }, [kanbanWorkspaces, projects, agents, tasks, projectById]);
 
   useEffect(() => {
     if (!selectedTask) {
@@ -351,6 +427,8 @@ export function KanbanPage({
     name: string;
     description: string;
     project_id: string;
+    project_ids: string[];
+    project_cel: string;
     github_repo: string;
     filter_cel: string;
     group_by_parent: boolean;
@@ -382,9 +460,6 @@ export function KanbanPage({
         setActiveKanbanWorkspaceId(created.id);
         setCelFilter(created.filter_cel || '');
         setGroupByParent(Boolean(created.group_by_parent));
-        if (created.project_id) {
-          onSelectProject(created.project_id);
-        }
         onRefresh();
       }
     } catch (err: any) {
@@ -420,6 +495,8 @@ export function KanbanPage({
       name: activeKanbanWorkspace.name,
       description: activeKanbanWorkspace.description || '',
       project_id: activeKanbanWorkspace.project_id || '',
+      project_ids: activeKanbanWorkspace.project_ids || [],
+      project_cel: activeKanbanWorkspace.project_cel || '',
       github_repo: activeKanbanWorkspace.github_repo || '',
       filter_cel: celFilter.trim(),
       group_by_parent: groupByParent,
@@ -433,7 +510,7 @@ export function KanbanPage({
     setBusy(true);
     setError('');
     try {
-      const p = await apiFetch<Project>('/api/v1/projects', {
+      await apiFetch<Project>('/api/v1/projects', {
         method: 'POST',
         body: JSON.stringify({
           name: projName,
@@ -447,7 +524,6 @@ export function KanbanPage({
       setProjRepoPath('');
       setProjRepoURL('');
       setShowNewProject(false);
-      onSelectProject(p.id);
       onRefresh();
     } catch (err: any) {
       setError(err.message);
@@ -456,7 +532,8 @@ export function KanbanPage({
     }
   };
 
-  const openNewTaskModal = (prefillParent?: { taskId?: string; issueNum?: number; issueTitle?: string }) => {
+  const openNewTaskModal = (prefillParent?: { taskId?: string; issueNum?: number; issueTitle?: string; projectId?: string }) => {
+    setTaskProjectId(prefillParent?.projectId || workspaceScopedProjects[0]?.id || projects[0]?.id || '');
     setTaskTitle('');
     setTaskDesc('');
     setTaskLabels('');
@@ -468,7 +545,7 @@ export function KanbanPage({
 
   const handleCreateTask = async (e: React.FormEvent) => {
     e.preventDefault();
-    const pid = effectiveProjectId || projects[0]?.id;
+    const pid = taskProjectId || workspaceScopedProjects[0]?.id || projects[0]?.id;
     if (!pid) {
       setError('Create a project first.');
       return;
@@ -565,7 +642,7 @@ export function KanbanPage({
     }
   }, [collapsedColumns]);
 
-  const toggleColumnCollapsed = useCallback((colId: TaskStatus) => {
+  const toggleColumnCollapsed = useCallback((colId: string) => {
     setCollapsedColumns((prev) => {
       const next = { ...prev };
       if (next[colId]) {
@@ -581,7 +658,7 @@ export function KanbanPage({
   const allColumnsCollapsed = collapsedCount === activeColumns.length;
 
   const collapseAllColumns = useCallback(() => {
-    const next: Partial<Record<TaskStatus, boolean>> = {};
+    const next: Record<string, boolean> = {};
     for (const c of activeColumns) {
       next[c.id] = true;
     }
@@ -597,84 +674,96 @@ export function KanbanPage({
     ((activeKanbanWorkspace?.filter_cel || '').trim() !== celFilter.trim() ||
       Boolean(activeKanbanWorkspace?.group_by_parent) !== groupByParent);
 
-  const renderTaskCard = (t: Task) => (
-    <div
-      key={t.id}
-      draggable
-      onDragStart={() => setDragTaskId(t.id)}
-      onDragEnd={() => {
-        setDragTaskId(null);
-        setDragOverCol(null);
-      }}
-      onClick={() => onSelectTask(t)}
-      className={`p-3 rounded-lg bg-slate-900 border cursor-pointer transition hover:border-indigo-500/60 space-y-2 ${
-        selectedTask?.id === t.id ? 'border-indigo-500 ring-1 ring-indigo-500/40' : 'border-slate-800'
-      }`}
-    >
-      <div className="flex items-start justify-between gap-2">
-        <div className="min-w-0 space-y-0.5">
-          {t.github_issue_number ? (
-            <div className="flex items-center gap-1.5 text-[10px] font-mono text-slate-400">
-              <span
-                className={`inline-block w-1.5 h-1.5 rounded-full ${
-                  t.github_issue_state === 'closed' ? 'bg-purple-400' : 'bg-emerald-400'
-                }`}
-              />
-              <span>#{t.github_issue_number}</span>
-              {t.github_repo && <span className="truncate opacity-70">{t.github_repo}</span>}
-            </div>
-          ) : null}
-          <span className="text-xs font-medium text-slate-100 leading-snug block">{t.title}</span>
-        </div>
-        <div className="flex items-center gap-1 shrink-0">
-          <button
-            type="button"
-            onClick={(e) => {
-              e.stopPropagation();
-              openEditForTask(t);
-            }}
-            title="タスクを編集"
-            className="p-1 rounded text-slate-500 hover:text-indigo-300 hover:bg-slate-800"
-          >
-            <Pencil className="w-3 h-3" />
-          </button>
-          <span className={`text-[10px] px-1.5 py-0.5 rounded capitalize ${PRIORITY_BADGE[t.priority]}`}>
-            {t.priority}
-          </span>
-        </div>
-      </div>
-
-      {!groupByParent && (t.parent_issue_number || t.parent_issue_title) ? (
-        <div className="inline-flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded bg-slate-800/80 text-indigo-300 max-w-full">
-          <Layers className="w-2.5 h-2.5 shrink-0" />
-          <span className="truncate">
-            {t.parent_issue_number ? `#${t.parent_issue_number} ` : ''}
-            {t.parent_issue_title || '親Issue'}
-          </span>
-        </div>
-      ) : null}
-
-      {t.description && <p className="text-[11px] text-slate-400 line-clamp-2">{t.description}</p>}
-
-      <div className="flex flex-wrap items-center justify-between gap-1 pt-1">
-        <div className="flex flex-wrap gap-1">
-          <span className="text-[10px] px-1.5 py-0.5 rounded bg-indigo-500/15 text-indigo-300 font-mono">
-            {t.target_provider}
-          </span>
-          {t.labels?.map((l) => (
-            <span key={l} className="text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-400">
-              {l}
+  const renderTaskCard = (t: Task) => {
+    const taskProject = projectById.get(t.project_id);
+    return (
+      <div
+        key={t.id}
+        draggable
+        onDragStart={() => setDragTaskId(t.id)}
+        onDragEnd={() => {
+          setDragTaskId(null);
+          setDragOverCol(null);
+        }}
+        onClick={() => onSelectTask(t)}
+        className={`p-3 rounded-lg bg-slate-900 border cursor-pointer transition hover:border-indigo-500/60 space-y-2 ${
+          selectedTask?.id === t.id ? 'border-indigo-500 ring-1 ring-indigo-500/40' : 'border-slate-800'
+        }`}
+      >
+        <div className="flex items-start justify-between gap-2">
+          <div className="min-w-0 space-y-0.5">
+            {(t.github_issue_number || (projects.length > 1 && taskProject)) ? (
+              <div className="flex flex-wrap items-center gap-1.5 text-[10px] font-mono text-slate-400">
+                {projects.length > 1 && taskProject && (
+                  <span className="px-1.5 py-0.5 rounded bg-slate-800/90 text-sky-300 border border-slate-700/70 truncate max-w-[140px]">
+                    {taskProject.name}
+                  </span>
+                )}
+                {t.github_issue_number ? (
+                  <span className="inline-flex items-center gap-1">
+                    <span
+                      className={`inline-block w-1.5 h-1.5 rounded-full ${
+                        t.github_issue_state === 'closed' ? 'bg-purple-400' : 'bg-emerald-400'
+                      }`}
+                    />
+                    <span>#{t.github_issue_number}</span>
+                    {t.github_repo && <span className="truncate opacity-70">{t.github_repo}</span>}
+                  </span>
+                ) : null}
+              </div>
+            ) : null}
+            <span className="text-xs font-medium text-slate-100 leading-snug block">{t.title}</span>
+          </div>
+          <div className="flex items-center gap-1 shrink-0">
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                openEditForTask(t);
+              }}
+              title="タスクを編集"
+              className="p-1 rounded text-slate-500 hover:text-indigo-300 hover:bg-slate-800"
+            >
+              <Pencil className="w-3 h-3" />
+            </button>
+            <span className={`text-[10px] px-1.5 py-0.5 rounded capitalize ${PRIORITY_BADGE[t.priority]}`}>
+              {t.priority}
             </span>
-          ))}
+          </div>
         </div>
-        {t.active_workspace_id && (
-          <span className="inline-flex items-center gap-0.5 text-[10px] text-emerald-400">
-            <GitBranch className="w-3 h-3" /> active
-          </span>
-        )}
+
+        {!groupByParent && (t.parent_issue_number || t.parent_issue_title) ? (
+          <div className="inline-flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded bg-slate-800/80 text-indigo-300 max-w-full">
+            <Layers className="w-2.5 h-2.5 shrink-0" />
+            <span className="truncate">
+              {t.parent_issue_number ? `#${t.parent_issue_number} ` : ''}
+              {t.parent_issue_title || '親Issue'}
+            </span>
+          </div>
+        ) : null}
+
+        {t.description && <p className="text-[11px] text-slate-400 line-clamp-2">{t.description}</p>}
+
+        <div className="flex flex-wrap items-center justify-between gap-1 pt-1">
+          <div className="flex flex-wrap gap-1">
+            <span className="text-[10px] px-1.5 py-0.5 rounded bg-indigo-500/15 text-indigo-300 font-mono">
+              {t.target_provider}
+            </span>
+            {t.labels?.map((l) => (
+              <span key={l} className="text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-400">
+                {l}
+              </span>
+            ))}
+          </div>
+          {t.active_workspace_id && (
+            <span className="inline-flex items-center gap-0.5 text-[10px] text-emerald-400">
+              <GitBranch className="w-3 h-3" /> active
+            </span>
+          )}
+        </div>
       </div>
-    </div>
-  );
+    );
+  };
 
   return (
     <div className="flex flex-col h-full gap-3">
@@ -698,12 +787,18 @@ export function KanbanPage({
                 : 'bg-slate-900 border-slate-800 text-slate-300 hover:bg-slate-800'
             }`}
           >
-            <span>All Tasks</span>
-            <span className="text-[10px] px-1.5 rounded-full bg-black/25">{projectScopedTasks.length}</span>
+            <span>All Workspaces</span>
+            <span className="text-[10px] px-1.5 rounded-full bg-black/25">{tasks.length}</span>
           </button>
 
           {kanbanWorkspaces.map((kw) => {
             const active = activeKanbanWorkspaceId === kw.id;
+            const stats = workspaceStats[kw.id] ?? { projectCount: 0, taskCount: 0 };
+            const tooltipParts = [
+              kw.project_cel ? `Project CEL: ${kw.project_cel}` : '',
+              kw.filter_cel ? `Task CEL: ${kw.filter_cel}` : '',
+              kw.description || '',
+            ].filter(Boolean);
             return (
               <button
                 key={kw.id}
@@ -715,13 +810,16 @@ export function KanbanPage({
                     ? 'bg-indigo-600 border-indigo-500 text-white font-medium'
                     : 'bg-slate-900 border-slate-800 text-slate-300 hover:bg-slate-800'
                 }`}
-                title={kw.filter_cel ? `CEL: ${kw.filter_cel}` : kw.description || kw.name}
+                title={tooltipParts.join(' | ') || kw.name}
               >
                 <span>{kw.name}</span>
-                {kw.filter_cel && <Filter className="w-3 h-3 opacity-75" />}
+                {(kw.project_cel || kw.filter_cel) && <Filter className="w-3 h-3 opacity-75" />}
                 {kw.group_by_parent && <Layers className="w-3 h-3 opacity-75" />}
-                <span className="text-[10px] px-1.5 rounded-full bg-black/25">
-                  {workspaceCounts[kw.id] ?? 0}
+                <span className="text-[10px] px-1.5 rounded-full bg-black/20 font-mono" title="包含プロジェクト数">
+                  {stats.projectCount}P
+                </span>
+                <span className="text-[10px] px-1.5 rounded-full bg-black/25" title="タスク数">
+                  {stats.taskCount}
                 </span>
               </button>
             );
@@ -776,6 +874,55 @@ export function KanbanPage({
         </div>
       </div>
 
+      {/* WORKSPACE CONTAINED PROJECTS SCOPE BAR */}
+      {projects.length > 0 && (
+        <div
+          data-testid="kanban-workspace-scope"
+          className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-xl bg-slate-900/60 border border-slate-800/90 text-xs"
+        >
+          <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+            <span className="text-[11px] font-medium text-slate-400 shrink-0">
+              包含プロジェクト ({workspaceScopedProjects.length}/{projects.length}):
+            </span>
+            {workspaceScopedProjects.length === 0 ? (
+              <span className="text-[11px] text-amber-300">
+                一致するプロジェクトがありません
+              </span>
+            ) : (
+              workspaceScopedProjects.map((p) => {
+                const remoteDisplay = extractRemoteDisplay(p.repo_url);
+                return (
+                  <span
+                    key={p.id}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-sky-500/10 border border-sky-500/30 text-sky-200 text-[11px]"
+                    title={[p.repo_path, p.repo_url].filter(Boolean).join(' · ') || p.name}
+                  >
+                    <span>{p.name}</span>
+                    {remoteDisplay && (
+                      <span className="font-mono text-[10px] text-emerald-300/90">({remoteDisplay})</span>
+                    )}
+                  </span>
+                );
+              })
+            )}
+          </div>
+          {activeKanbanWorkspace?.project_cel && (
+            <button
+              type="button"
+              onClick={() => {
+                setEditingWorkspace(activeKanbanWorkspace);
+                setShowWorkspaceModal(true);
+              }}
+              className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-indigo-500/15 hover:bg-indigo-500/25 border border-indigo-500/30 text-[11px] font-mono text-indigo-300 max-w-full truncate"
+              title="Project CEL を編集"
+            >
+              <span>Project CEL:</span>
+              <span className="truncate">{activeKanbanWorkspace.project_cel}</span>
+            </button>
+          )}
+        </div>
+      )}
+
       {/* CEL FILTER BAR + AUTO-GENERATOR */}
       <div className="space-y-2">
         <div className="flex flex-wrap items-center gap-2">
@@ -820,6 +967,19 @@ export function KanbanPage({
             <Sparkles className="w-3.5 h-3.5" /> CEL自動生成
           </button>
 
+          <a
+            href={CEL_DOCS_URL}
+            target="_blank"
+            rel="noreferrer"
+            data-testid="kanban-cel-docs-link"
+            title="利用可能なCEL式のドキュメントを開く"
+            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs bg-slate-900 hover:bg-slate-800 border border-slate-800 text-slate-300 hover:text-indigo-300 transition"
+          >
+            <BookOpen className="w-3.5 h-3.5" />
+            <span>CEL Docs</span>
+            <ExternalLink className="w-3 h-3 opacity-70" />
+          </a>
+
           <button
             type="button"
             data-testid="kanban-group-by-parent-toggle"
@@ -845,25 +1005,13 @@ export function KanbanPage({
         )}
 
         {showCelBuilder && (
-          <KanbanCelBuilder tasks={projectScopedTasks} value={celFilter} onChange={setCelFilter} />
+          <KanbanCelBuilder tasks={workspaceScopedTasks} value={celFilter} onChange={setCelFilter} />
         )}
       </div>
 
       {/* Main Toolbar */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-2">
-          <select
-            value={selectedProjectId}
-            onChange={(e) => onSelectProject(e.target.value)}
-            className="bg-slate-900 border border-slate-700 rounded-lg px-3 py-1.5 text-sm text-slate-100"
-          >
-            <option value="">All Projects ({projects.length})</option>
-            {projects.map((p) => (
-              <option key={p.id} value={p.id}>
-                {p.name}
-              </option>
-            ))}
-          </select>
           <button
             onClick={() => setShowNewProject(true)}
             className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium border border-slate-700"
@@ -1008,15 +1156,17 @@ export function KanbanPage({
           className="flex flex-col lg:flex-row gap-3 flex-1 min-h-0 overflow-x-auto pb-2"
         >
           {activeColumns.map((col) => {
-            const colTasks = filteredTasks.filter((t) => t.status === col.id);
+            const colTasks = filteredTasks.filter((t) => taskMatchesColumn(col, t));
+            const targetStatus = inferStatusFromColumn(col);
             const isCollapsed = Boolean(collapsedColumns[col.id]);
-            const isDragTarget = dragOverCol === col.id && dragTaskId !== null;
+            const isDragTarget = dragOverCol === col.id && dragTaskId !== null && targetStatus !== null;
             return (
               <div
                 key={col.id}
                 data-testid={`kanban-col-${col.id}`}
                 data-collapsed={isCollapsed ? 'true' : 'false'}
                 onDragOver={(e) => {
+                  if (!targetStatus) return;
                   e.preventDefault();
                   if (dragOverCol !== col.id) setDragOverCol(col.id);
                 }}
@@ -1026,8 +1176,8 @@ export function KanbanPage({
                   }
                 }}
                 onDrop={() => {
-                  if (dragTaskId) {
-                    handleMove(dragTaskId, col.id);
+                  if (dragTaskId && targetStatus) {
+                    handleMove(dragTaskId, targetStatus);
                     setDragTaskId(null);
                   }
                   setDragOverCol(null);
@@ -1184,6 +1334,7 @@ export function KanbanPage({
                               taskId: group.parentTask?.id,
                               issueNum: group.issueNumber,
                               issueTitle: group.title,
+                              projectId: group.parentTask?.project_id || group.children[0]?.project_id,
                             })
                           }
                           className="inline-flex items-center gap-1 px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 text-[11px]"
@@ -1199,13 +1350,15 @@ export function KanbanPage({
                     <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-5 gap-2.5 p-3">
                       {activeColumns.map((col) => {
                         const laneKey = `${group.key}:${col.id}`;
-                        const colTasks = group.children.filter((t) => t.status === col.id);
-                        const isDragTarget = dragOverCol === laneKey && dragTaskId !== null;
+                        const colTasks = group.children.filter((t) => taskMatchesColumn(col, t));
+                        const targetStatus = inferStatusFromColumn(col);
+                        const isDragTarget = dragOverCol === laneKey && dragTaskId !== null && targetStatus !== null;
                         return (
                           <div
                             key={col.id}
                             data-testid={`parent-lane-col-${col.id}`}
                             onDragOver={(e) => {
+                              if (!targetStatus) return;
                               e.preventDefault();
                               if (dragOverCol !== laneKey) setDragOverCol(laneKey);
                             }}
@@ -1215,8 +1368,8 @@ export function KanbanPage({
                               }
                             }}
                             onDrop={() => {
-                              if (dragTaskId) {
-                                handleMove(dragTaskId, col.id);
+                              if (dragTaskId && targetStatus) {
+                                handleMove(dragTaskId, targetStatus);
                                 setDragTaskId(null);
                               }
                               setDragOverCol(null);
@@ -1288,9 +1441,16 @@ export function KanbanPage({
                             className="hover:bg-slate-800/40 cursor-pointer"
                           >
                             <td className="px-4 py-3 pl-9">
-                              <div className="font-medium text-slate-100">
-                                {t.github_issue_number ? `#${t.github_issue_number} ` : ''}
-                                {t.title}
+                              <div className="flex items-center gap-1.5 font-medium text-slate-100">
+                                {projects.length > 1 && projectById.get(t.project_id) && (
+                                  <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-slate-800 text-sky-300 border border-slate-700/70 shrink-0">
+                                    {projectById.get(t.project_id)!.name}
+                                  </span>
+                                )}
+                                <span>
+                                  {t.github_issue_number ? `#${t.github_issue_number} ` : ''}
+                                  {t.title}
+                                </span>
                               </div>
                               {t.description && <div className="text-slate-500 truncate max-w-md">{t.description}</div>}
                             </td>
@@ -1300,7 +1460,7 @@ export function KanbanPage({
                                 onChange={(e) => handleMove(t.id, e.target.value as TaskStatus)}
                                 className="bg-slate-950 border border-slate-700 rounded px-2 py-1 text-xs"
                               >
-                                {activeColumns.map((c) => (
+                                {statusSelectOptions.map((c) => (
                                   <option key={c.id} value={c.id}>
                                     {c.label}
                                   </option>
@@ -1347,9 +1507,16 @@ export function KanbanPage({
                         className="hover:bg-slate-800/40 cursor-pointer"
                       >
                         <td className="px-4 py-3">
-                          <div className="font-medium text-slate-100">
-                            {t.github_issue_number ? `#${t.github_issue_number} ` : ''}
-                            {t.title}
+                          <div className="flex items-center gap-1.5 font-medium text-slate-100">
+                            {projects.length > 1 && projectById.get(t.project_id) && (
+                              <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-slate-800 text-sky-300 border border-slate-700/70 shrink-0">
+                                {projectById.get(t.project_id)!.name}
+                              </span>
+                            )}
+                            <span>
+                              {t.github_issue_number ? `#${t.github_issue_number} ` : ''}
+                              {t.title}
+                            </span>
                           </div>
                           {t.description && <div className="text-slate-500 truncate max-w-md">{t.description}</div>}
                         </td>
@@ -1359,7 +1526,7 @@ export function KanbanPage({
                             onChange={(e) => handleMove(t.id, e.target.value as TaskStatus)}
                             className="bg-slate-950 border border-slate-700 rounded px-2 py-1 text-xs"
                           >
-                            {activeColumns.map((c) => (
+                            {statusSelectOptions.map((c) => (
                               <option key={c.id} value={c.id}>
                                 {c.label}
                               </option>
@@ -1861,6 +2028,43 @@ export function KanbanPage({
           >
             <h3 className="text-base font-semibold text-white">Create Kanban Task</h3>
             <div>
+              <label className="block text-xs text-slate-400 mb-1">対象プロジェクト *</label>
+              <select
+                required
+                data-testid="new-task-project-select"
+                value={taskProjectId || workspaceScopedProjects[0]?.id || projects[0]?.id || ''}
+                onChange={(e) => setTaskProjectId(e.target.value)}
+                className="w-full bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-2 text-xs text-slate-200"
+              >
+                {workspaceScopedProjects.length > 0 && workspaceScopedProjects.length < projects.length ? (
+                  <>
+                    <optgroup label="このWorkspaceに包含されるプロジェクト">
+                      {workspaceScopedProjects.map((p) => (
+                        <option key={p.id} value={p.id}>
+                          {p.name}
+                        </option>
+                      ))}
+                    </optgroup>
+                    <optgroup label="その他のプロジェクト">
+                      {projects
+                        .filter((p) => !workspaceScopedProjectIds.has(p.id))
+                        .map((p) => (
+                          <option key={p.id} value={p.id}>
+                            {p.name}
+                          </option>
+                        ))}
+                    </optgroup>
+                  </>
+                ) : (
+                  projects.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.name}
+                    </option>
+                  ))
+                )}
+              </select>
+            </div>
+            <div>
               <label className="block text-xs text-slate-400 mb-1">Title</label>
               <input
                 required
@@ -1942,7 +2146,7 @@ export function KanbanPage({
                   className="w-full bg-slate-950 border border-slate-700 rounded-lg px-2 py-2 text-xs"
                 >
                   <option value="">なし</option>
-                  {projectScopedTasks.map((t) => (
+                  {workspaceScopedTasks.map((t) => (
                     <option key={t.id} value={t.id}>
                       {t.github_issue_number ? `#${t.github_issue_number} ` : ''}
                       {t.title}
@@ -1992,8 +2196,9 @@ export function KanbanPage({
         open={showWorkspaceModal}
         workspace={editingWorkspace}
         projects={projects}
-        tasks={projectScopedTasks}
-        initialProjectId={effectiveProjectId}
+        agents={agents}
+        tasks={workspaceScopedTasks}
+        initialProjectCEL={activeKanbanWorkspace?.project_cel || ''}
         initialFilterCEL={celFilter}
         initialGroupByParent={groupByParent}
         busy={busy}
@@ -2008,8 +2213,15 @@ export function KanbanPage({
       {/* GITHUB ISSUE SYNC MODAL */}
       <GitHubSyncModal
         open={showGitHubSync}
-        projects={projects}
-        defaultProjectId={effectiveProjectId}
+        projects={
+          workspaceScopedProjects.length > 0
+            ? [
+                ...workspaceScopedProjects,
+                ...projects.filter((p) => !workspaceScopedProjectIds.has(p.id)),
+              ]
+            : projects
+        }
+        defaultProjectId={workspaceScopedProjects[0]?.id || projects[0]?.id || ''}
         defaultRepo={activeKanbanWorkspace?.github_repo}
         defaultCEL={celFilter}
         onClose={() => setShowGitHubSync(false)}
@@ -2024,10 +2236,7 @@ export function KanbanPage({
       <ImportProjectsModal
         open={showImportProjects}
         onClose={() => setShowImportProjects(false)}
-        onImported={(imported) => {
-          if (imported.length > 0 && !selectedProjectId) {
-            onSelectProject(imported[0].id);
-          }
+        onImported={() => {
           onRefresh();
         }}
       />

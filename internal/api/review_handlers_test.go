@@ -315,3 +315,81 @@ func TestAgentGitRevertForwardsSafeRequest(t *testing.T) {
 		t.Fatalf("expected 1 git.revert RPC call, got %+v", rpc.calls)
 	}
 }
+
+func TestAgentGitReviewChangesForwardsTouchedPathsAndAnnotatesMultiRepoBlockedFiles(t *testing.T) {
+	srv := newTestServer(t)
+	srv.resources = newFakeTenantResourceStore()
+	srv.userSettings = newFakeUserSettingsStore()
+	rpc := &fakeAgentRPCCaller{
+		changesResp: hub.GitReviewChangesResult{
+			IsGitRepo: true,
+			RepoRoot:  "/home/dev/workspace/repo-alpha",
+			Branch:    "main",
+			Files: []hub.GitReviewFile{
+				{Path: "src/app.ts", Status: "modified", IsNew: false},
+			},
+			Repos: []hub.GitReviewChangesResult{
+				{
+					IsGitRepo: true,
+					RepoRoot:  "/home/dev/workspace/repo-alpha",
+					Branch:    "main",
+					Files: []hub.GitReviewFile{
+						{Path: "src/app.ts", Status: "modified", IsNew: false},
+					},
+				},
+				{
+					IsGitRepo: true,
+					RepoRoot:  "/home/dev/workspace/repo-beta",
+					Branch:    "feat/x",
+					Files: []hub.GitReviewFile{
+						{Path: ".env", Status: "untracked", IsNew: true},
+						{Path: "cmd/main.go", Status: "modified", IsNew: false},
+					},
+				},
+			},
+		},
+	}
+	srv.rpc = rpc
+
+	alice := auth.Principal{
+		User:       store.User{ID: "user-alice", Username: "alice", Role: "member"},
+		AuthMethod: "session",
+	}
+
+	req := httptest.NewRequest(
+		http.MethodGet,
+		"/api/v1/agents/agent-alice/git/changes?work_dir=/home/dev/workspace&touched_path=/home/dev/workspace/repo-alpha/src&touched_path=/home/dev/workspace/repo-beta/cmd&touched_path=/home/dev/workspace/repo-alpha/src",
+		nil,
+	)
+	req.SetPathValue("id", "agent-alice")
+	req = req.WithContext(auth.WithPrincipal(req.Context(), alice))
+	rec := httptest.NewRecorder()
+	srv.handleAgentGitChanges(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d (%s)", rec.Code, rec.Body.String())
+	}
+
+	if len(rpc.calls) != 1 || rpc.calls[0].method != "git.review_changes" {
+		t.Fatalf("expected 1 git.review_changes RPC call, got %+v", rpc.calls)
+	}
+	params := rpc.calls[0].params.(hub.GitReviewChangesParams)
+	if len(params.TouchedPaths) != 2 ||
+		params.TouchedPaths[0] != "/home/dev/workspace/repo-alpha/src" ||
+		params.TouchedPaths[1] != "/home/dev/workspace/repo-beta/cmd" {
+		t.Fatalf("expected deduplicated touched_paths forwarded, got %+v", params.TouchedPaths)
+	}
+
+	var res hub.GitReviewChangesResult
+	if err := json.Unmarshal(rec.Body.Bytes(), &res); err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Repos) != 2 {
+		t.Fatalf("expected 2 repos in response, got %+v", res.Repos)
+	}
+	if !res.Repos[1].Files[0].Blocked || res.Repos[1].Files[0].BlockCategory != "env" {
+		t.Fatalf("expected .env in repo[1] to be annotated as blocked, got %+v", res.Repos[1].Files[0])
+	}
+	if res.Repos[1].Files[1].Blocked {
+		t.Fatalf("expected cmd/main.go in repo[1] not to be blocked, got %+v", res.Repos[1].Files[1])
+	}
+}

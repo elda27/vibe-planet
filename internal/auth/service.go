@@ -26,10 +26,13 @@ var usernamePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{1,48}$`)
 
 // Principal represents the authenticated tenant user for the current request.
 type Principal struct {
-	User       store.User
-	AuthMethod string // session, pat, cf_access
-	SessionID  string
-	Scopes     []string
+	User              store.User
+	AuthMethod        string    // session, pat, cf_access
+	SessionAuthMethod string    // password, passkey, oidc, cf_access
+	SessionID         string
+	SessionCreatedAt  time.Time
+	ReauthAt          time.Time
+	Scopes            []string
 }
 
 func (p Principal) HasScope(scope string) bool {
@@ -51,20 +54,25 @@ type Service struct {
 	cfg            config.ServerConfig
 	baseRuntime    config.RuntimeSettings
 	encKey         [32]byte
-	store          *store.Store
+	store          AuthStore
 	passkeys       *PasskeyManager
 	limiter        *RateLimiter
 	trustedProxies []*net.IPNet
 
-	mu          sync.RWMutex
-	runtime     config.RuntimeSettings
-	dbOverride  bool
-	oidc        *OIDCProvider
-	oidcInitErr string
-	cfAccess    *CFAccessVerifier
+	mu               sync.RWMutex
+	runtime          config.RuntimeSettings
+	dbOverride       bool
+	oidc             *OIDCProvider
+	oidcInitErr      string
+	cfAccess         *CFAccessVerifier
+	reauthAt         map[string]time.Time
+	onSessionRevoked func(userID, sessionID string)
 }
 
-func NewService(ctx context.Context, cfg config.ServerConfig, st *store.Store) (*Service, error) {
+func NewService(ctx context.Context, cfg config.ServerConfig, st AuthStore) (*Service, error) {
+	if isNilAuthStore(st) {
+		st = nil
+	}
 	baseRS := cfg.RuntimeSettings()
 	svc := &Service{
 		cfg:            cfg,
@@ -74,6 +82,7 @@ func NewService(ctx context.Context, cfg config.ServerConfig, st *store.Store) (
 		store:          st,
 		limiter:        NewRateLimiter(),
 		trustedProxies: parseTrustedProxies(cfg.TrustedProxyCIDRs),
+		reauthAt:       make(map[string]time.Time),
 	}
 
 	pm, err := NewPasskeyManager(cfg)
@@ -120,7 +129,7 @@ func NewService(ctx context.Context, cfg config.ServerConfig, st *store.Store) (
 	}
 
 	if activeRS.CloudflareAccess.Enabled {
-		cf, err := NewCFAccessVerifier(ctx, activeRS.CloudflareAccess)
+		cf, err := NewCFAccessVerifierWithOptions(ctx, activeRS.CloudflareAccess, cfg.AllowInsecureOIDC)
 		if err != nil {
 			if fromDB {
 				slog.Warn("persisted Cloudflare Access verifier failed to initialize", "err", err)
@@ -222,7 +231,127 @@ func cleanStringList(items []string) []string {
 }
 
 func (s *Service) Config() config.ServerConfig { return s.cfg }
-func (s *Service) Store() *store.Store         { return s.store }
+func (s *Service) Store() AuthStore            { return s.store }
+
+func (s *Service) SetSessionRevokedHook(fn func(userID, sessionID string)) {
+	s.mu.Lock()
+	s.onSessionRevoked = fn
+	s.mu.Unlock()
+}
+
+func (s *Service) NotifySessionRevoked(userID, sessionID string) {
+	s.mu.Lock()
+	if sessionID != "" {
+		delete(s.reauthAt, sessionID)
+	}
+	fn := s.onSessionRevoked
+	s.mu.Unlock()
+	if fn != nil {
+		fn(userID, sessionID)
+	}
+}
+
+func (s *Service) MarkSessionReauthenticated(sessionID string) {
+	if sessionID == "" {
+		return
+	}
+	s.mu.Lock()
+	s.reauthAt[sessionID] = time.Now().UTC()
+	s.mu.Unlock()
+}
+
+func (s *Service) SessionIdleTimeout() time.Duration {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	m := s.runtime.SessionIdleTimeoutMinutes
+	if m <= 0 {
+		m = 24 * 60 // default 24 hours idle timeout independent of 7-day absolute TTL
+	}
+	return time.Duration(m) * time.Minute
+}
+
+func (s *Service) StepUpWindow() time.Duration {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	m := s.runtime.StepUpWindowMinutes
+	if m <= 0 {
+		m = 15
+	}
+	return time.Duration(m) * time.Minute
+}
+
+func (s *Service) RequireStepUpEnabled() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.runtime.RequireStepUpAuth
+}
+
+func (s *Service) RequireMFAEnabled() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.runtime.RequireMFAForPrivileged
+}
+
+func (s *Service) RequireInteractivePTY() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.runtime.RequireInteractivePTY
+}
+
+func (s *Service) MaxPTYsPerUser() int {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.runtime.MaxPTYsPerUser <= 0 {
+		return 8
+	}
+	return s.runtime.MaxPTYsPerUser
+}
+
+func (s *Service) PTYIdleTimeout() time.Duration {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	m := s.runtime.PTYIdleTimeoutMinutes
+	if m <= 0 {
+		return 30 * time.Minute
+	}
+	return time.Duration(m) * time.Minute
+}
+
+// RequirePrivilegedMFA verifies that the principal authenticated using a phishing-resistant
+// or multi-factor method (Passkey/WebAuthn, OIDC MFA, or Cloudflare Access) when enforced.
+func (s *Service) RequirePrivilegedMFA(p Principal) error {
+	if !s.RequireMFAEnabled() {
+		return nil
+	}
+	if p.AuthMethod == "cf_access" {
+		return nil
+	}
+	if p.AuthMethod == "session" {
+		switch p.SessionAuthMethod {
+		case "passkey", "oidc", "cf_access":
+			return nil
+		}
+	}
+	return errors.New("passkey or MFA authentication is required for privileged operations")
+}
+
+// RequireRecentReauth enforces step-up re-authentication within the configured StepUpWindow.
+func (s *Service) RequireRecentReauth(p Principal) error {
+	if !s.RequireStepUpEnabled() {
+		return nil
+	}
+	if p.AuthMethod != "session" {
+		return errors.New("interactive re-authentication required")
+	}
+	reauth := p.ReauthAt
+	if reauth.IsZero() {
+		reauth = p.SessionCreatedAt
+	}
+	if reauth.IsZero() || time.Since(reauth) > s.StepUpWindow() {
+		return errors.New("recent re-authentication required (step-up)")
+	}
+	return nil
+}
 
 func (s *Service) RuntimeSettings() (config.RuntimeSettings, bool) {
 	s.mu.RLock()
@@ -316,7 +445,7 @@ func (s *Service) ApplyRuntimeSettings(ctx context.Context, next config.RuntimeS
 
 	var newCF *CFAccessVerifier
 	if next.CloudflareAccess.Enabled {
-		cf, err := NewCFAccessVerifier(context.Background(), next.CloudflareAccess)
+		cf, err := NewCFAccessVerifierWithOptions(context.Background(), next.CloudflareAccess, s.cfg.AllowInsecureOIDC)
 		if err != nil {
 			return fmt.Errorf("Cloudflare Access initialization failed: %w", err)
 		}
@@ -377,7 +506,7 @@ func (s *Service) ResetRuntimeSettings(ctx context.Context) error {
 
 	var newCF *CFAccessVerifier
 	if base.CloudflareAccess.Enabled {
-		if cf, err := NewCFAccessVerifier(context.Background(), base.CloudflareAccess); err == nil {
+		if cf, err := NewCFAccessVerifierWithOptions(context.Background(), base.CloudflareAccess, s.cfg.AllowInsecureOIDC); err == nil {
 			newCF = cf
 		}
 	}
@@ -414,6 +543,69 @@ const (
 	argonKeyLen  = 32
 	argonSaltLen = 16
 )
+
+var commonWeakPasswords = map[string]struct{}{
+	"password123":  {},
+	"password1234": {},
+	"1234567890":   {},
+	"123456789012": {},
+	"qwerty1234":   {},
+	"qwertyuiop":   {},
+	"qwertyuiop12": {},
+	"admin12345":   {},
+	"letmein123":   {},
+	"welcome123":   {},
+	"changeme123":  {},
+	"vibeplanet":   {},
+	"vibe-planet":  {},
+	"iloveyou12":   {},
+}
+
+// ValidatePasswordPolicy enforces minimum/maximum length, rejects passwords matching/containing
+// username or email, and rejects common/trivially weak passwords.
+func ValidatePasswordPolicy(password, username, email string) error {
+	if len(password) < 10 || len(password) > 128 {
+		return errors.New("password must be between 10 and 128 characters")
+	}
+	lower := strings.ToLower(strings.TrimSpace(password))
+	if _, weak := commonWeakPasswords[lower]; weak {
+		return errors.New("password is too common; choose a stronger passphrase")
+	}
+	// Reject single repeated character (e.g. "aaaaaaaaaaaa")
+	allSame := true
+	first := password[0]
+	for i := 1; i < len(password); i++ {
+		if password[i] != first {
+			allSame = false
+			break
+		}
+	}
+	if allSame {
+		return errors.New("password must not consist of a single repeated character")
+	}
+	if u := strings.ToLower(strings.TrimSpace(username)); len(u) >= 3 {
+		if lower == u || strings.Contains(lower, u) {
+			return errors.New("password must not match or contain your username")
+		}
+	}
+	if e := strings.ToLower(strings.TrimSpace(email)); e != "" {
+		if lower == e {
+			return errors.New("password must not match your email address")
+		}
+		if at := strings.IndexByte(e, '@'); at >= 4 {
+			if local := e[:at]; strings.Contains(lower, local) {
+				return errors.New("password must not contain your email identifier")
+			}
+		}
+	}
+	return nil
+}
+
+// DummyPasswordHash is used to equalize Argon2id verification timing when an account does not exist.
+var DummyPasswordHash = func() string {
+	h, _ := HashPassword("dummy-timing-equalization-passphrase-2026!")
+	return h
+}()
 
 func HashPassword(password string) (string, error) {
 	if len(password) < 10 || len(password) > 128 {
@@ -494,13 +686,20 @@ func (s *Service) IssueSession(w http.ResponseWriter, r *http.Request, user stor
 		SameSite: http.SameSiteLaxMode,
 		MaxAge:   int(ttl.Seconds()),
 	})
+	s.MarkSessionReauthenticated(sess.ID)
 	s.store.RecordAudit(r.Context(), user.ID, "user", "auth.login", "session", sess.ID, s.ClientIP(r), map[string]any{"method": method})
 	return sess, nil
 }
 
 func (s *Service) ClearSession(w http.ResponseWriter, r *http.Request) {
-	if c, err := r.Cookie(s.SessionCookieName()); err == nil && c.Value != "" {
-		_ = s.store.DeleteSessionByTokenHash(r.Context(), vpcrypto.SHA256Hex(c.Value))
+	if c, err := r.Cookie(s.SessionCookieName()); err == nil && c.Value != "" && s.store != nil {
+		tokenHash := vpcrypto.SHA256Hex(c.Value)
+		if sess, u, err := s.store.GetSessionByTokenHash(r.Context(), tokenHash); err == nil {
+			_ = s.store.DeleteSessionByTokenHash(r.Context(), tokenHash)
+			s.NotifySessionRevoked(u.ID, sess.ID)
+		} else {
+			_ = s.store.DeleteSessionByTokenHash(r.Context(), tokenHash)
+		}
 	}
 	http.SetCookie(w, &http.Cookie{
 		Name:     s.SessionCookieName(),
@@ -514,12 +713,15 @@ func (s *Service) ClearSession(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Service) AuthenticateRequest(r *http.Request) (Principal, bool) {
+	if s.store == nil {
+		return Principal{}, false
+	}
 	// 1. Bearer PAT (for CLI / MCP / API automation)
 	if authz := r.Header.Get("Authorization"); strings.HasPrefix(authz, "Bearer ") {
 		raw := strings.TrimSpace(strings.TrimPrefix(authz, "Bearer "))
 		if strings.HasPrefix(raw, "vpt_") {
 			pat, u, err := s.store.VerifyPAT(r.Context(), vpcrypto.SHA256Hex(raw))
-			if err == nil {
+			if err == nil && !u.Disabled {
 				return Principal{User: u, AuthMethod: "pat", Scopes: pat.Scopes}, true
 			}
 		}
@@ -529,8 +731,57 @@ func (s *Service) AuthenticateRequest(r *http.Request) (Principal, bool) {
 	// 2. Hardened Session Cookie
 	if c, err := r.Cookie(s.SessionCookieName()); err == nil && c.Value != "" {
 		sess, u, err := s.store.GetSessionByTokenHash(r.Context(), vpcrypto.SHA256Hex(c.Value))
-		if err == nil {
-			return Principal{User: u, AuthMethod: "session", SessionID: sess.ID}, true
+		if err == nil && !u.Disabled {
+			// Enforce idle timeout independently of absolute session TTL (ASVS-V07-07)
+			if idleTTL := s.SessionIdleTimeout(); idleTTL > 0 && !sess.LastSeenAt.IsZero() && time.Since(sess.LastSeenAt) > idleTTL {
+				slog.Warn("security: session idle timeout exceeded",
+					"user_id", u.ID,
+					"session_id", sess.ID,
+					"ip", s.ClientIP(r),
+				)
+				_ = s.store.DeleteSessionByID(r.Context(), u.ID, sess.ID)
+				s.NotifySessionRevoked(u.ID, sess.ID)
+				return Principal{}, false
+			}
+
+			// Detect abnormal IP / User-Agent changes on the same session (ASVS-V07-10)
+			curIP := s.ClientIP(r)
+			curUA := truncate(r.UserAgent(), 250)
+			ipChanged := sess.IPAddr != "" && curIP != "" && sess.IPAddr != curIP
+			uaChanged := sess.UserAgent != "" && curUA != "" && sess.UserAgent != curUA
+			if ipChanged || uaChanged {
+				slog.Warn("security: session anomaly detected",
+					"user_id", u.ID,
+					"session_id", sess.ID,
+					"prev_ip", sess.IPAddr,
+					"curr_ip", curIP,
+					"ip_changed", ipChanged,
+					"ua_changed", uaChanged,
+				)
+				s.mu.RLock()
+				strict := s.runtime.StrictSessionBinding
+				s.mu.RUnlock()
+				if strict && (uaChanged && ipChanged) {
+					_ = s.store.DeleteSessionByID(r.Context(), u.ID, sess.ID)
+					s.NotifySessionRevoked(u.ID, sess.ID)
+					return Principal{}, false
+				}
+			}
+
+			s.mu.RLock()
+			reauth := s.reauthAt[sess.ID]
+			s.mu.RUnlock()
+			if reauth.IsZero() {
+				reauth = sess.CreatedAt
+			}
+			return Principal{
+				User:              u,
+				AuthMethod:        "session",
+				SessionAuthMethod: sess.AuthMethod,
+				SessionID:         sess.ID,
+				SessionCreatedAt:  sess.CreatedAt,
+				ReauthAt:          reauth,
+			}, true
 		}
 	}
 
@@ -546,7 +797,7 @@ func (s *Service) AuthenticateRequest(r *http.Request) (Principal, bool) {
 					u, err = s.store.UpsertOIDCUser(r.Context(), cfCfg.TeamDomain, sub, uname, email, email, "")
 				}
 				if err == nil && !u.Disabled {
-					return Principal{User: u, AuthMethod: "cf_access"}, true
+					return Principal{User: u, AuthMethod: "cf_access", SessionAuthMethod: "cf_access"}, true
 				}
 			}
 		}

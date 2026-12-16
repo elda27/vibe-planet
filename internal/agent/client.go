@@ -38,6 +38,7 @@ type Daemon struct {
 	terminals   *TerminalManager
 	runner      *SessionRunner
 	modelsCache *providerModelCache
+	quotaCache  *providerQuotaCache
 
 	reconnectCh chan struct{}
 	updating    atomic.Bool
@@ -49,12 +50,14 @@ func NewDaemon(stateDir string, extraAllowedRoots []string) *Daemon {
 		allowedRoots: extraAllowedRoots,
 		reconnectCh:  make(chan struct{}, 1),
 		modelsCache:  newProviderModelCache(),
+		quotaCache:   newProviderQuotaCache(),
 	}
-	d.terminals = NewTerminalManager(
-		func(termID, dataB64 string) {
+	d.terminals = NewTerminalManagerWithSeq(
+		func(termID, dataB64 string, seq uint64) {
 			_ = d.sendFrame(hub.FrameTerminalOutput, hub.TerminalOutputFrame{
 				TerminalID: termID,
 				DataB64:    dataB64,
+				Seq:        seq,
 			})
 		},
 		func(termID string, exitCode int, errMsg string) {
@@ -141,6 +144,12 @@ func (d *Daemon) triggerReconnect() {
 	d.writeMu.Unlock()
 }
 
+func (d *Daemon) cleanupOnControlPlaneDisconnect() {
+	if d.terminals != nil {
+		d.terminals.CloseAll()
+	}
+}
+
 func (d *Daemon) connectAndServe(ctx context.Context) error {
 	st, caPEM, certPEM, keyPEM, err := LoadCredentials(d.stateDir)
 	if err != nil {
@@ -166,6 +175,7 @@ func (d *Daemon) connectAndServe(ctx context.Context) error {
 		}
 		d.writeMu.Unlock()
 		_ = ws.Close(websocket.StatusNormalClosure, "shutdown")
+		d.cleanupOnControlPlaneDisconnect()
 	}()
 
 	slog.Info("connected to control plane", "agent_id", st.AgentID, "spiffe", st.SPIFFEID, "mode", mode)
@@ -423,6 +433,15 @@ func (d *Daemon) handleRPC(ctx context.Context, env hub.Envelope) {
 		res, err := d.GitStatus(ctx, p)
 		d.sendRPCResult(env.ID, res, err)
 
+	case "git.remote":
+		var p hub.GitRemoteParams
+		if err := json.Unmarshal(env.Payload, &p); err != nil {
+			d.sendRPCResult(env.ID, nil, err)
+			return
+		}
+		res, err := d.InspectGitRemote(p)
+		d.sendRPCResult(env.ID, res, err)
+
 	case "git.diff":
 		var p hub.GitDiffParams
 		if err := json.Unmarshal(env.Payload, &p); err != nil {
@@ -527,9 +546,6 @@ func (d *Daemon) handleRPC(ctx context.Context, env hub.Envelope) {
 			}
 			wt, err := d.resolveSessionWorkDir(p.WorktreePath)
 			if err != nil {
-				wt, err = d.resolveSessionWorkDir("")
-			}
-			if err != nil {
 				d.sendRPCResult(env.ID, nil, err)
 				return
 			}
@@ -558,6 +574,15 @@ func (d *Daemon) handleRPC(ctx context.Context, env hub.Envelope) {
 			return
 		}
 		d.sendRPCResult(env.ID, map[string]bool{"ok": true}, d.terminals.Resize(p))
+
+	case "terminal.attach":
+		var p hub.TerminalAttachParams
+		if err := json.Unmarshal(env.Payload, &p); err != nil {
+			d.sendRPCResult(env.ID, nil, err)
+			return
+		}
+		res, err := d.terminals.Attach(p)
+		d.sendRPCResult(env.ID, res, err)
 
 	case "terminal.close":
 		var p hub.TerminalCloseParams
@@ -608,6 +633,17 @@ func (d *Daemon) handleRPC(ctx context.Context, env hub.Envelope) {
 			}
 		}
 		res, err := d.ListModels(ctx, p)
+		d.sendRPCResult(env.ID, res, err)
+
+	case "quota.get":
+		var p hub.GetQuotaParams
+		if len(env.Payload) > 0 {
+			if err := json.Unmarshal(env.Payload, &p); err != nil {
+				d.sendRPCResult(env.ID, nil, err)
+				return
+			}
+		}
+		res, err := d.GetQuota(ctx, p)
 		d.sendRPCResult(env.ID, res, err)
 
 	case "cert.rotate_now":

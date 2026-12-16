@@ -5,12 +5,14 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/coder/websocket"
@@ -50,6 +52,19 @@ func (s *Server) handleCreateProject(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "agent not found")
 			return
 		}
+		if strings.TrimSpace(req.RepoURL) == "" && strings.TrimSpace(req.RepoPath) != "" && s.rpc != nil {
+			rpcCtx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+			var remoteRes hub.GitRemoteResult
+			if err := s.rpc.Call(rpcCtx, p.User.ID, req.AgentID, "git.remote", hub.GitRemoteParams{RepoPath: strings.TrimSpace(req.RepoPath)}, &remoteRes); err == nil {
+				if strings.TrimSpace(remoteRes.RepoURL) != "" {
+					req.RepoURL = strings.TrimSpace(remoteRes.RepoURL)
+				}
+				if strings.TrimSpace(req.DefaultBranch) == "" && strings.TrimSpace(remoteRes.DefaultBranch) != "" {
+					req.DefaultBranch = strings.TrimSpace(remoteRes.DefaultBranch)
+				}
+			}
+			cancel()
+		}
 	}
 	proj, err := s.resources.CreateProject(r.Context(), p.User.ID, req)
 	if err != nil {
@@ -82,6 +97,19 @@ func (s *Server) handleUpdateProject(w http.ResponseWriter, r *http.Request) {
 		if _, err := s.resources.GetAgent(r.Context(), p.User.ID, req.AgentID); err != nil {
 			writeError(w, http.StatusBadRequest, "agent not found")
 			return
+		}
+		if strings.TrimSpace(req.RepoURL) == "" && strings.TrimSpace(req.RepoPath) != "" && s.rpc != nil {
+			rpcCtx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+			var remoteRes hub.GitRemoteResult
+			if err := s.rpc.Call(rpcCtx, p.User.ID, req.AgentID, "git.remote", hub.GitRemoteParams{RepoPath: strings.TrimSpace(req.RepoPath)}, &remoteRes); err == nil {
+				if strings.TrimSpace(remoteRes.RepoURL) != "" {
+					req.RepoURL = strings.TrimSpace(remoteRes.RepoURL)
+				}
+				if strings.TrimSpace(req.DefaultBranch) == "" && strings.TrimSpace(remoteRes.DefaultBranch) != "" {
+					req.DefaultBranch = strings.TrimSpace(remoteRes.DefaultBranch)
+				}
+			}
+			cancel()
 		}
 	}
 	proj, err := s.resources.UpdateProject(r.Context(), p.User.ID, req)
@@ -926,7 +954,13 @@ func (s *Server) handleStopSession(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleRespondPermission(w http.ResponseWriter, r *http.Request) {
 	p, _ := auth.PrincipalFrom(r.Context())
-	sess, err := s.store.GetAgentSession(r.Context(), p.User.ID, r.PathValue("id"))
+	var sess store.AgentSession
+	var err error
+	if s.sec != nil {
+		sess, err = s.sec.GetAgentSession(r.Context(), p.User.ID, r.PathValue("id"))
+	} else {
+		sess, err = s.resources.GetAgentSession(r.Context(), p.User.ID, r.PathValue("id"))
+	}
 	if err != nil {
 		handleStoreErr(w, err)
 		return
@@ -956,7 +990,7 @@ func (s *Server) handleRespondPermission(w http.ResponseWriter, r *http.Request)
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
-	if err := s.hub.Call(ctx, p.User.ID, sess.AgentID, "session.permission", hub.PermissionRespondParams{
+	if err := s.rpc.Call(ctx, p.User.ID, sess.AgentID, "session.permission", hub.PermissionRespondParams{
 		SessionID: sess.ID,
 		RequestID: req.RequestID,
 		Approved:  approved,
@@ -968,13 +1002,30 @@ func (s *Server) handleRespondPermission(w http.ResponseWriter, r *http.Request)
 		handleStoreErr(w, err)
 		return
 	}
-	s.store.RecordAudit(r.Context(), p.User.ID, "user", "session.permission", "session", sess.ID, s.clientIP(r), map[string]any{"approved": approved, "decision": decision})
+	s.recordAudit(r.Context(), p.User.ID, "user", "session.permission", "session", sess.ID, s.clientIP(r), map[string]any{"approved": approved, "decision": decision})
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
 // Real-time Browser Event WebSocket (strictly isolated per user)
 
+func (s *Server) checkWSOrigin(w http.ResponseWriter, r *http.Request) bool {
+	if !s.auth.ValidSameOrigin(r) {
+		slog.Warn("security: cross-origin websocket rejected",
+			"path", r.URL.Path,
+			"ip", s.clientIP(r),
+			"origin", r.Header.Get("Origin"),
+			"sec_fetch_site", r.Header.Get("Sec-Fetch-Site"),
+		)
+		writeError(w, http.StatusForbidden, "cross-origin websocket blocked")
+		return false
+	}
+	return true
+}
+
 func (s *Server) handleUserEventsWS(w http.ResponseWriter, r *http.Request) {
+	if !s.checkWSOrigin(w, r) {
+		return
+	}
 	p, _ := auth.PrincipalFrom(r.Context())
 	ws, err := websocket.Accept(w, r, nil)
 	if err != nil {
@@ -982,11 +1033,11 @@ func (s *Server) handleUserEventsWS(w http.ResponseWriter, r *http.Request) {
 	}
 	defer ws.Close(websocket.StatusNormalClosure, "bye")
 
-	ch, unsub := s.hub.Events().Subscribe(p.User.ID)
-	defer unsub()
-
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
+
+	ch, unsub := s.hub.Events().SubscribeSession(p.User.ID, p.SessionID, cancel)
+	defer unsub()
 
 	// Read loop in background so ping/pong/close frames are processed and disconnects cancel ctx immediately
 	go func() {
@@ -1040,25 +1091,181 @@ func parseTerminalSize(r *http.Request, defaultCols, defaultRows uint16) (uint16
 	return cols, rows
 }
 
-func (s *Server) handleWorkspaceTerminalWS(w http.ResponseWriter, r *http.Request) {
+func isTruthyQuery(v string) bool {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "1", "true", "yes":
+		return true
+	default:
+		return false
+	}
+}
+
+func parseTerminalReconnectParams(r *http.Request) (terminalID string, persist bool, afterSeq uint64, label string) {
+	q := r.URL.Query()
+	terminalID = strings.TrimSpace(q.Get("terminal_id"))
+	if len(terminalID) > 128 {
+		terminalID = ""
+	}
+	persist = terminalID != "" || isTruthyQuery(q.Get("persist"))
+	if rawSeq := strings.TrimSpace(q.Get("after_seq")); rawSeq != "" {
+		if n, err := strconv.ParseUint(rawSeq, 10, 64); err == nil {
+			afterSeq = n
+		}
+	}
+	label = strings.TrimSpace(q.Get("label"))
+	if len(label) > 120 {
+		label = label[:120]
+	}
+	return terminalID, persist, afterSeq, label
+}
+
+func (s *Server) handleListTerminals(w http.ResponseWriter, r *http.Request) {
 	p, _ := auth.PrincipalFrom(r.Context())
-	wsRec, err := s.store.GetWorkspace(r.Context(), p.User.ID, r.PathValue("id"))
+	if s.hub == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"terminals": []hub.TerminalSessionSummary{}})
+		return
+	}
+	raw := s.hub.Terminals().ListSessions(p.User.ID)
+	agentNames := map[string]string{}
+	agentRevoked := map[string]bool{}
+	if s.resources != nil {
+		if agents, err := s.resources.ListAgents(r.Context(), p.User.ID); err == nil {
+			for _, ag := range agents {
+				agentNames[ag.ID] = ag.Name
+				if ag.Status == "revoked" {
+					agentRevoked[ag.ID] = true
+				}
+			}
+		}
+	}
+	out := make([]hub.TerminalSessionSummary, 0, len(raw))
+	for _, item := range raw {
+		if agentRevoked[item.AgentID] {
+			continue
+		}
+		if name := agentNames[item.AgentID]; name != "" {
+			item.AgentName = name
+		}
+		if item.WorkspaceID != "" && s.resources != nil {
+			if wsRec, err := s.resources.GetWorkspace(r.Context(), p.User.ID, item.WorkspaceID); err == nil {
+				if wsRec.Branch != "" {
+					item.WorkspaceName = wsRec.Branch
+				} else {
+					item.WorkspaceName = wsRec.Name
+				}
+			}
+		}
+		out = append(out, item)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"terminals": out})
+}
+
+func (s *Server) handleCloseTerminal(w http.ResponseWriter, r *http.Request) {
+	p, _ := auth.PrincipalFrom(r.Context())
+	if !s.authorizePTY(w, r, p) {
+		return
+	}
+	termID := strings.TrimSpace(r.PathValue("id"))
+	if termID == "" || s.hub == nil {
+		writeError(w, http.StatusNotFound, "terminal session not found")
+		return
+	}
+	if !s.hub.Terminals().TerminateSession(p.User.ID, termID, "user_closed") {
+		writeError(w, http.StatusNotFound, "terminal session not found")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"closed":      true,
+		"terminal_id": termID,
+	})
+}
+
+func (s *Server) authorizePTY(w http.ResponseWriter, r *http.Request, p auth.Principal) bool {
+	if s.auth.RequireInteractivePTY() && p.AuthMethod == "pat" {
+		writeError(w, http.StatusForbidden, "interactive session is required for console/PTY access")
+		return false
+	}
+	if err := s.auth.RequirePrivilegedMFA(p); err != nil {
+		writeError(w, http.StatusForbidden, err.Error())
+		return false
+	}
+	if err := s.auth.RequireRecentReauth(p); err != nil {
+		writeError(w, http.StatusForbidden, err.Error())
+		return false
+	}
+	return true
+}
+
+type terminalBridgeConfig struct {
+	AgentID      string
+	WorkspaceID  string
+	TerminalID   string
+	Persist      bool
+	AfterSeq     uint64
+	Label        string
+	OpenParams   hub.TerminalOpenParams
+	AuditAction  string
+	AuditResType string
+	AuditResID   string
+	AuditMeta    map[string]any
+}
+
+func (s *Server) handleWorkspaceTerminalWS(w http.ResponseWriter, r *http.Request) {
+	if !s.checkWSOrigin(w, r) {
+		return
+	}
+	p, _ := auth.PrincipalFrom(r.Context())
+	if !s.authorizePTY(w, r, p) {
+		return
+	}
+	wsRec, err := s.sec.GetWorkspace(r.Context(), p.User.ID, r.PathValue("id"))
 	if err != nil {
 		handleStoreErr(w, err)
 		return
 	}
 	cols, rows := parseTerminalSize(r, 100, 28)
-	s.bridgeTerminalWS(w, r, p.User.ID, wsRec.AgentID, hub.TerminalOpenParams{
-		WorktreePath: wsRec.WorktreePath,
-		Cols:         cols,
-		Rows:         rows,
-	}, "terminal.open", "workspace", wsRec.ID, nil)
+	termID, persist, afterSeq, label := parseTerminalReconnectParams(r)
+	if label == "" {
+		if wsRec.Branch != "" {
+			label = wsRec.Branch
+		} else {
+			label = wsRec.Name
+		}
+	}
+	meta := map[string]any{
+		"agent_id":     wsRec.AgentID,
+		"workspace_id": wsRec.ID,
+		"work_dir":     wsRec.WorktreePath,
+	}
+	s.bridgeTerminalWS(w, r, p, terminalBridgeConfig{
+		AgentID:     wsRec.AgentID,
+		WorkspaceID: wsRec.ID,
+		TerminalID:  termID,
+		Persist:     persist,
+		AfterSeq:    afterSeq,
+		Label:       label,
+		OpenParams: hub.TerminalOpenParams{
+			WorktreePath: wsRec.WorktreePath,
+			Cols:         cols,
+			Rows:         rows,
+		},
+		AuditAction:  "terminal.open",
+		AuditResType: "workspace",
+		AuditResID:   wsRec.ID,
+		AuditMeta:    meta,
+	})
 }
 
 func (s *Server) handleAgentTerminalWS(w http.ResponseWriter, r *http.Request) {
+	if !s.checkWSOrigin(w, r) {
+		return
+	}
 	p, _ := auth.PrincipalFrom(r.Context())
+	if !s.authorizePTY(w, r, p) {
+		return
+	}
 	agentID := r.PathValue("id")
-	ag, err := s.store.GetAgent(r.Context(), p.User.ID, agentID)
+	ag, err := s.sec.GetAgent(r.Context(), p.User.ID, agentID)
 	if err != nil {
 		handleStoreErr(w, err)
 		return
@@ -1069,15 +1276,30 @@ func (s *Server) handleAgentTerminalWS(w http.ResponseWriter, r *http.Request) {
 	}
 	workDir := strings.TrimSpace(r.URL.Query().Get("work_dir"))
 	cols, rows := parseTerminalSize(r, 100, 28)
-	var meta map[string]any
-	if workDir != "" {
-		meta = map[string]any{"work_dir": workDir}
+	termID, persist, afterSeq, label := parseTerminalReconnectParams(r)
+	if label == "" {
+		label = ag.Name
 	}
-	s.bridgeTerminalWS(w, r, p.User.ID, ag.ID, hub.TerminalOpenParams{
-		WorktreePath: workDir,
-		Cols:         cols,
-		Rows:         rows,
-	}, "terminal.open", "agent", ag.ID, meta)
+	meta := map[string]any{
+		"agent_id": ag.ID,
+		"work_dir": workDir,
+	}
+	s.bridgeTerminalWS(w, r, p, terminalBridgeConfig{
+		AgentID:    ag.ID,
+		TerminalID: termID,
+		Persist:    persist,
+		AfterSeq:   afterSeq,
+		Label:      label,
+		OpenParams: hub.TerminalOpenParams{
+			WorktreePath: workDir,
+			Cols:         cols,
+			Rows:         rows,
+		},
+		AuditAction:  "terminal.open",
+		AuditResType: "agent",
+		AuditResID:   ag.ID,
+		AuditMeta:    meta,
+	})
 }
 
 func isAllowedLoginProvider(provider string) bool {
@@ -1090,70 +1312,386 @@ func isAllowedLoginProvider(provider string) bool {
 }
 
 func (s *Server) handleAgentProviderLoginWS(w http.ResponseWriter, r *http.Request) {
+	if !s.checkWSOrigin(w, r) {
+		return
+	}
 	p, _ := auth.PrincipalFrom(r.Context())
+	if !s.authorizePTY(w, r, p) {
+		return
+	}
 	agentID := r.PathValue("id")
 	provider := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("provider")))
 	if !isAllowedLoginProvider(provider) {
 		writeError(w, http.StatusBadRequest, "unsupported provider for interactive CLI login")
 		return
 	}
-	ag, err := s.store.GetAgent(r.Context(), p.User.ID, agentID)
+	ag, err := s.sec.GetAgent(r.Context(), p.User.ID, agentID)
 	if err != nil {
 		handleStoreErr(w, err)
 		return
 	}
+	if ag.Status == "revoked" {
+		writeError(w, http.StatusForbidden, "agent certificate has been revoked")
+		return
+	}
 	workDir := strings.TrimSpace(r.URL.Query().Get("work_dir"))
-	s.bridgeTerminalWS(w, r, p.User.ID, ag.ID, hub.TerminalOpenParams{
-		WorktreePath: workDir,
-		Mode:         "provider_login",
-		Provider:     provider,
-		Cols:         120,
-		Rows:         26,
-	}, "provider.login", "agent", ag.ID, map[string]any{"provider": provider})
+	s.bridgeTerminalWS(w, r, p, terminalBridgeConfig{
+		AgentID: ag.ID,
+		Persist: false,
+		OpenParams: hub.TerminalOpenParams{
+			WorktreePath: workDir,
+			Mode:         "provider_login",
+			Provider:     provider,
+			Cols:         120,
+			Rows:         26,
+		},
+		AuditAction:  "provider.login",
+		AuditResType: "agent",
+		AuditResID:   ag.ID,
+		AuditMeta: map[string]any{
+			"agent_id": ag.ID,
+			"work_dir": workDir,
+			"provider": provider,
+		},
+	})
 }
 
-func (s *Server) bridgeTerminalWS(w http.ResponseWriter, r *http.Request, userID, agentID string, openParams hub.TerminalOpenParams, auditAction, auditResType, auditResID string, auditMeta map[string]any) {
+func (s *Server) bridgeTerminalWS(w http.ResponseWriter, r *http.Request, p auth.Principal, cfg terminalBridgeConfig) {
+	userID := p.User.ID
+	agentID := cfg.AgentID
+	openParams := cfg.OpenParams
+	ctx, stop := context.WithCancel(r.Context())
+	defer stop()
+
+	clientIP := s.clientIP(r)
+	isReattach := cfg.TerminalID != ""
+	termID := cfg.TerminalID
+	if !isReattach {
+		termID = uuid.NewString()
+	}
+	openParams.TerminalID = termID
+
+	fullMeta := make(map[string]any, len(cfg.AuditMeta)+4)
+	for k, v := range cfg.AuditMeta {
+		fullMeta[k] = v
+	}
+	fullMeta["agent_id"] = agentID
+	fullMeta["work_dir"] = openParams.WorktreePath
+	fullMeta["terminal_id"] = termID
+
+	idleTimeout := s.auth.PTYIdleTimeout()
+	closeAction := "terminal.close"
+	if cfg.AuditAction == "provider.login" {
+		closeAction = "provider.login.end"
+	}
+
+	var (
+		outCh     chan hub.TerminalStreamMsg
+		sub       *hub.TerminalSub
+		replaySeq uint64
+	)
+
+	if isReattach {
+		var summary hub.TerminalSessionSummary
+		var attachErr error
+		outCh, sub, summary, attachErr = s.hub.Terminals().AttachSession(
+			userID,
+			agentID,
+			cfg.WorkspaceID,
+			p.SessionID,
+			termID,
+			openParams.Cols,
+			openParams.Rows,
+			stop,
+		)
+		if attachErr != nil {
+			conn, err := websocket.Accept(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer conn.Close(websocket.StatusNormalClosure, "session not found")
+			code := "session_not_found"
+			if errors.Is(attachErr, hub.ErrTerminalTargetMismatch) {
+				code = "target_mismatch"
+			}
+			_ = wsjson.Write(r.Context(), conn, hub.TerminalStreamMsg{
+				Type:       "error",
+				TerminalID: termID,
+				Code:       code,
+				Error:      attachErr.Error(),
+			})
+			return
+		}
+		if summary.WorkDir != "" && fullMeta["work_dir"] == "" {
+			fullMeta["work_dir"] = summary.WorkDir
+		}
+
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			s.hub.Terminals().DetachSub(userID, termID, sub)
+			return
+		}
+		conn.SetReadLimit(1 << 20)
+		defer conn.Close(websocket.StatusNormalClosure, "closed")
+
+		attachCtx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+		var attachRes hub.TerminalAttachResult
+		err = s.rpc.Call(attachCtx, userID, agentID, "terminal.attach", hub.TerminalAttachParams{
+			TerminalID: termID,
+			AfterSeq:   cfg.AfterSeq,
+			Cols:       openParams.Cols,
+			Rows:       openParams.Rows,
+		}, &attachRes)
+		cancel()
+		if err != nil {
+			s.hub.Terminals().TerminateSession(userID, termID, "attach_failed")
+			_ = wsjson.Write(r.Context(), conn, hub.TerminalStreamMsg{
+				Type:       "error",
+				TerminalID: termID,
+				Code:       "session_not_found",
+				Error:      err.Error(),
+			})
+			return
+		}
+
+		replaySeq = attachRes.Seq
+		if attachRes.WorkDir != "" {
+			fullMeta["work_dir"] = attachRes.WorkDir
+		}
+		s.recordAudit(r.Context(), userID, "user", "terminal.attach", cfg.AuditResType, cfg.AuditResID, clientIP, fullMeta)
+		slog.Info("audit: pty session reattached",
+			"action", "terminal.attach",
+			"user_id", userID,
+			"agent_id", agentID,
+			"work_dir", fullMeta["work_dir"],
+			"terminal_id", termID,
+			"after_seq", cfg.AfterSeq,
+			"replay_seq", attachRes.Seq,
+			"ip", clientIP,
+		)
+
+		readyMsg := hub.TerminalStreamMsg{
+			Type:       "ready",
+			TerminalID: termID,
+			WorkDir:    attachRes.WorkDir,
+			Cols:       attachRes.Cols,
+			Rows:       attachRes.Rows,
+			Reattached: true,
+			ReplayB64:  attachRes.ReplayB64,
+			Seq:        attachRes.Seq,
+			Truncated:  attachRes.Truncated,
+		}
+		if werr := wsjson.Write(r.Context(), conn, readyMsg); werr != nil {
+			s.hub.Terminals().DetachSub(userID, termID, sub)
+			return
+		}
+		s.hub.Events().Publish(userID, "terminal.updated", map[string]any{
+			"terminal_id":  termID,
+			"agent_id":     agentID,
+			"workspace_id": cfg.WorkspaceID,
+			"attached":     true,
+		})
+
+		s.runTerminalBridgeLoops(ctx, stop, conn, p, cfg, termID, sub, outCh, replaySeq, clientIP, fullMeta)
+		return
+	}
+
+	// New terminal open path
+	onTerminate := func(reason string) {
+		if reason != "process_exited" && reason != "agent disconnected" && reason != "agent certificate revoked" {
+			cctx, ccancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_ = s.rpc.Call(cctx, userID, agentID, "terminal.close", hub.TerminalCloseParams{TerminalID: termID}, nil)
+			ccancel()
+		}
+		closeMeta := make(map[string]any, len(fullMeta)+1)
+		for k, v := range fullMeta {
+			closeMeta[k] = v
+		}
+		if reason != "" {
+			closeMeta["reason"] = reason
+		}
+		if reason == "idle_timeout" {
+			slog.Warn("security: pty session closed due to idle timeout",
+				"user_id", userID,
+				"agent_id", agentID,
+				"terminal_id", termID,
+				"ip", clientIP,
+			)
+		}
+		s.recordAudit(context.Background(), userID, "user", closeAction, cfg.AuditResType, cfg.AuditResID, clientIP, closeMeta)
+		slog.Info("audit: pty session ended",
+			"action", closeAction,
+			"user_id", userID,
+			"agent_id", agentID,
+			"work_dir", openParams.WorktreePath,
+			"terminal_id", termID,
+			"reason", reason,
+			"ip", clientIP,
+		)
+		if cfg.Persist {
+			s.hub.Events().Publish(userID, "terminal.closed", map[string]any{
+				"terminal_id":  termID,
+				"agent_id":     agentID,
+				"workspace_id": cfg.WorkspaceID,
+				"reason":       reason,
+			})
+		}
+	}
+
+	var limitErr error
+	outCh, sub, limitErr = s.hub.Terminals().OpenSession(hub.TerminalSessionOptions{
+		UserID:        userID,
+		AgentID:       agentID,
+		WorkspaceID:   cfg.WorkspaceID,
+		WorkDir:       openParams.WorktreePath,
+		Label:         cfg.Label,
+		AuthSessionID: p.SessionID,
+		TerminalID:    termID,
+		Cols:          openParams.Cols,
+		Rows:          openParams.Rows,
+		Persistent:    cfg.Persist,
+		MaxPerUser:    s.auth.MaxPTYsPerUser(),
+		IdleTimeout:   idleTimeout,
+		Cancel:        stop,
+		OnTerminate:   onTerminate,
+	})
+	if limitErr != nil {
+		writeError(w, http.StatusTooManyRequests, limitErr.Error())
+		return
+	}
+
 	conn, err := websocket.Accept(w, r, nil)
 	if err != nil {
+		s.hub.Terminals().AbortOpen(userID, termID)
 		return
 	}
 	conn.SetReadLimit(1 << 20)
 	defer conn.Close(websocket.StatusNormalClosure, "closed")
 
-	termID := uuid.NewString()
-	openParams.TerminalID = termID
-	outCh, unreg := s.hub.Terminals().Register(userID, termID)
-	defer unreg()
-
 	openCtx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
-	err = s.hub.Call(openCtx, userID, agentID, "terminal.open", openParams, nil)
+	err = s.rpc.Call(openCtx, userID, agentID, "terminal.open", openParams, nil)
 	cancel()
 	if err != nil {
-		_ = wsjson.Write(r.Context(), conn, map[string]any{"type": "error", "error": err.Error()})
+		s.hub.Terminals().AbortOpen(userID, termID)
+		_ = wsjson.Write(r.Context(), conn, hub.TerminalStreamMsg{
+			Type:  "error",
+			Error: err.Error(),
+		})
 		return
 	}
+
+	s.recordAudit(r.Context(), userID, "user", cfg.AuditAction, cfg.AuditResType, cfg.AuditResID, clientIP, fullMeta)
+	slog.Info("audit: pty session started",
+		"action", cfg.AuditAction,
+		"user_id", userID,
+		"agent_id", agentID,
+		"work_dir", openParams.WorktreePath,
+		"terminal_id", termID,
+		"persistent", cfg.Persist,
+		"ip", clientIP,
+	)
+
+	if cfg.Persist {
+		readyMsg := hub.TerminalStreamMsg{
+			Type:       "ready",
+			TerminalID: termID,
+			WorkDir:    openParams.WorktreePath,
+			Cols:       openParams.Cols,
+			Rows:       openParams.Rows,
+			Reattached: false,
+			Seq:        0,
+		}
+		if werr := wsjson.Write(r.Context(), conn, readyMsg); werr != nil {
+			s.hub.Terminals().TerminateSession(userID, termID, "client_closed")
+			return
+		}
+		s.hub.Events().Publish(userID, "terminal.opened", map[string]any{
+			"terminal_id":  termID,
+			"agent_id":     agentID,
+			"workspace_id": cfg.WorkspaceID,
+			"work_dir":     openParams.WorktreePath,
+			"label":        cfg.Label,
+		})
+	}
+
+	s.runTerminalBridgeLoops(ctx, stop, conn, p, cfg, termID, sub, outCh, 0, clientIP, fullMeta)
+}
+
+func (s *Server) runTerminalBridgeLoops(
+	ctx context.Context,
+	stop context.CancelFunc,
+	conn *websocket.Conn,
+	p auth.Principal,
+	cfg terminalBridgeConfig,
+	termID string,
+	sub *hub.TerminalSub,
+	outCh chan hub.TerminalStreamMsg,
+	replaySeq uint64,
+	clientIP string,
+	fullMeta map[string]any,
+) {
+	userID := p.User.ID
+	agentID := cfg.AgentID
+	var explicitClose atomic.Bool
+	writerDone := make(chan struct{})
+
 	defer func() {
-		cctx, ccancel := context.WithTimeout(context.Background(), 5*time.Second)
-		_ = s.hub.Call(cctx, userID, agentID, "terminal.close", hub.TerminalCloseParams{TerminalID: termID}, nil)
-		ccancel()
+		stop()
+		<-writerDone
+		if !cfg.Persist || explicitClose.Load() {
+			s.hub.Terminals().TerminateSession(userID, termID, "client_closed")
+			return
+		}
+		if s.hub.Terminals().DetachSub(userID, termID, sub) {
+			s.recordAudit(context.Background(), userID, "user", "terminal.detach", cfg.AuditResType, cfg.AuditResID, clientIP, fullMeta)
+			slog.Info("audit: pty session detached",
+				"action", "terminal.detach",
+				"user_id", userID,
+				"agent_id", agentID,
+				"work_dir", fullMeta["work_dir"],
+				"terminal_id", termID,
+				"ip", clientIP,
+			)
+			s.hub.Events().Publish(userID, "terminal.updated", map[string]any{
+				"terminal_id":  termID,
+				"agent_id":     agentID,
+				"workspace_id": cfg.WorkspaceID,
+				"attached":     false,
+			})
+		}
 	}()
-
-	s.store.RecordAudit(r.Context(), userID, "user", auditAction, auditResType, auditResID, s.clientIP(r), auditMeta)
-
-	ctx, stop := context.WithCancel(r.Context())
-	defer stop()
 
 	// Stream PTY output from agent -> browser
 	go func() {
+		defer close(writerDone)
+		flushFinal := func() {
+			for {
+				select {
+				case msg := <-outCh:
+					if msg.Type == "detached" || msg.Closed {
+						wctx, wcancel := context.WithTimeout(context.Background(), 2*time.Second)
+						_ = wsjson.Write(wctx, conn, msg)
+						wcancel()
+						return
+					}
+				default:
+					return
+				}
+			}
+		}
 		for {
 			select {
 			case <-ctx.Done():
+				flushFinal()
 				return
 			case msg := <-outCh:
+				if replaySeq > 0 && msg.Seq > 0 && msg.Seq <= replaySeq && !msg.Closed && msg.Type == "" {
+					continue
+				}
 				wctx, wcancel := context.WithTimeout(ctx, 10*time.Second)
 				err := wsjson.Write(wctx, conn, msg)
 				wcancel()
-				if err != nil || msg.Closed {
+				if err != nil || msg.Closed || msg.Type == "detached" {
 					stop()
 					return
 				}
@@ -1161,10 +1699,10 @@ func (s *Server) bridgeTerminalWS(w http.ResponseWriter, r *http.Request, userID
 		}
 	}()
 
-	// Read keystrokes & resize events from browser -> agent
+	// Read keystrokes, resize & explicit close events from browser -> agent
 	for {
 		var in struct {
-			Type    string `json:"type"` // input, resize
+			Type    string `json:"type"` // input, resize, close
 			Data    string `json:"data"`
 			DataB64 string `json:"data_b64"`
 			Cols    uint16 `json:"cols"`
@@ -1174,10 +1712,14 @@ func (s *Server) bridgeTerminalWS(w http.ResponseWriter, r *http.Request, userID
 			return
 		}
 		switch in.Type {
+		case "close":
+			explicitClose.Store(true)
+			return
 		case "resize":
 			if in.Cols > 0 && in.Rows > 0 {
+				s.hub.Terminals().UpdateSize(userID, termID, in.Cols, in.Rows)
 				rctx, rcancel := context.WithTimeout(ctx, 5*time.Second)
-				_ = s.hub.Call(rctx, userID, agentID, "terminal.resize", hub.TerminalResizeParams{
+				_ = s.rpc.Call(rctx, userID, agentID, "terminal.resize", hub.TerminalResizeParams{
 					TerminalID: termID,
 					Cols:       in.Cols,
 					Rows:       in.Rows,
@@ -1190,8 +1732,9 @@ func (s *Server) bridgeTerminalWS(w http.ResponseWriter, r *http.Request, userID
 				b64 = base64.StdEncoding.EncodeToString([]byte(in.Data))
 			}
 			if b64 != "" {
+				s.hub.Terminals().Touch(userID, termID)
 				ictx, icancel := context.WithTimeout(ctx, 5*time.Second)
-				_ = s.hub.Call(ictx, userID, agentID, "terminal.input", hub.TerminalInputParams{
+				_ = s.rpc.Call(ictx, userID, agentID, "terminal.input", hub.TerminalInputParams{
 					TerminalID: termID,
 					DataB64:    b64,
 				}, nil)
@@ -1635,5 +2178,69 @@ func (s *Server) handleListAgentModels(w http.ResponseWriter, r *http.Request) {
 		Provider: provider,
 		Models:   hub.FallbackModelsForProvider(provider),
 		Source:   "fallback",
+	})
+}
+
+func (s *Server) handleGetAgentQuota(w http.ResponseWriter, r *http.Request) {
+	p, _ := auth.PrincipalFrom(r.Context())
+	agentID := r.PathValue("id")
+	ag, err := s.resources.GetAgent(r.Context(), p.User.ID, agentID)
+	if err != nil {
+		handleStoreErr(w, err)
+		return
+	}
+
+	provider := hub.NormalizeQuotaProvider(r.URL.Query().Get("provider"))
+	if provider == "" {
+		provider = "agy"
+	}
+	if !hub.SupportsQuotaProvider(provider) {
+		writeJSON(w, http.StatusOK, hub.ProviderQuotaResult{
+			Provider:  provider,
+			Supported: false,
+			Available: false,
+			Source:    "unsupported",
+			Groups:    []hub.QuotaGroup{},
+		})
+		return
+	}
+
+	refresh := r.URL.Query().Get("refresh") == "1" || strings.EqualFold(r.URL.Query().Get("refresh"), "true")
+	if ag.Status != "revoked" && s.hub != nil && s.hub.IsOnline(p.User.ID, ag.ID) {
+		ctx, cancel := context.WithTimeout(r.Context(), 28*time.Second)
+		defer cancel()
+		var res hub.ProviderQuotaResult
+		if err := s.hub.Call(ctx, p.User.ID, ag.ID, "quota.get", hub.GetQuotaParams{
+			Provider: provider,
+			Refresh:  refresh,
+		}, &res); err == nil {
+			if res.Provider == "" {
+				res.Provider = provider
+			}
+			res.Supported = true
+			if res.Groups == nil {
+				res.Groups = []hub.QuotaGroup{}
+			}
+			writeJSON(w, http.StatusOK, res)
+			return
+		} else {
+			writeJSON(w, http.StatusOK, hub.ProviderQuotaResult{
+				Provider:  provider,
+				Supported: true,
+				Available: false,
+				Source:    "error",
+				Groups:    []hub.QuotaGroup{},
+				Warning:   err.Error(),
+			})
+			return
+		}
+	}
+
+	writeJSON(w, http.StatusOK, hub.ProviderQuotaResult{
+		Provider:  provider,
+		Supported: true,
+		Available: false,
+		Source:    "offline",
+		Groups:    []hub.QuotaGroup{},
 	})
 }

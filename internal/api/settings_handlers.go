@@ -105,6 +105,14 @@ func (s *Server) handleUpdateServerSettings(w http.ResponseWriter, r *http.Reque
 		writeError(w, http.StatusForbidden, "admin role is required to modify server settings")
 		return
 	}
+	if err := s.auth.RequirePrivilegedMFA(p); err != nil {
+		writeError(w, http.StatusForbidden, err.Error())
+		return
+	}
+	if err := s.auth.RequireRecentReauth(p); err != nil {
+		writeError(w, http.StatusForbidden, err.Error())
+		return
+	}
 
 	var req struct {
 		AllowRegistration *bool `json:"allow_registration"`
@@ -182,15 +190,13 @@ func (s *Server) handleUpdateServerSettings(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	if s.store != nil {
-		s.store.RecordAudit(r.Context(), p.User.ID, "user", "settings.server.update", "system_settings", "runtime_settings", s.clientIP(r), map[string]any{
-			"oidc_enabled":        next.OIDC.Enabled,
-			"cf_access_enabled":   next.CloudflareAccess.Enabled,
-			"allow_registration":  next.AllowRegistration,
-			"session_ttl_hours":   next.SessionTTLHours,
-			"agent_cert_ttl_days": next.AgentCertTTLDays,
-		})
-	}
+	s.recordAudit(r.Context(), p.User.ID, "user", "settings.server.update", "system_settings", "runtime_settings", s.clientIP(r), map[string]any{
+		"oidc_enabled":        next.OIDC.Enabled,
+		"cf_access_enabled":   next.CloudflareAccess.Enabled,
+		"allow_registration":  next.AllowRegistration,
+		"session_ttl_hours":   next.SessionTTLHours,
+		"agent_cert_ttl_days": next.AgentCertTTLDays,
+	})
 
 	writeJSON(w, http.StatusOK, s.buildServerSettingsResponse(true))
 }
@@ -205,13 +211,19 @@ func (s *Server) handleResetServerSettings(w http.ResponseWriter, r *http.Reques
 		writeError(w, http.StatusForbidden, "admin role is required to reset server settings")
 		return
 	}
+	if err := s.auth.RequirePrivilegedMFA(p); err != nil {
+		writeError(w, http.StatusForbidden, err.Error())
+		return
+	}
+	if err := s.auth.RequireRecentReauth(p); err != nil {
+		writeError(w, http.StatusForbidden, err.Error())
+		return
+	}
 	if err := s.auth.ResetRuntimeSettings(r.Context()); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	if s.store != nil {
-		s.store.RecordAudit(r.Context(), p.User.ID, "user", "settings.server.reset", "system_settings", "runtime_settings", s.clientIP(r), nil)
-	}
+	s.recordAudit(r.Context(), p.User.ID, "user", "settings.server.reset", "system_settings", "runtime_settings", s.clientIP(r), nil)
 	writeJSON(w, http.StatusOK, s.buildServerSettingsResponse(true))
 }
 

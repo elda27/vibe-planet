@@ -49,6 +49,7 @@ type tenantResourceStore interface {
 type Server struct {
 	cfg              config.ServerConfig
 	store            *store.Store
+	sec              securityStore
 	resources        tenantResourceStore
 	userSettings     userSettingsStore
 	rpc              agentRPCCaller
@@ -61,9 +62,11 @@ type Server struct {
 }
 
 func NewServer(cfg config.ServerConfig, st *store.Store, authSvc *auth.Service, ca *vpcrypto.CA, h *hub.Hub) *Server {
+	var sec securityStore
 	var res tenantResourceStore
 	var us userSettingsStore
 	if st != nil {
+		sec = st
 		res = st
 		us = st
 	}
@@ -71,9 +74,15 @@ func NewServer(cfg config.ServerConfig, st *store.Store, authSvc *auth.Service, 
 	if h != nil {
 		caller = h
 	}
+	if authSvc != nil && h != nil {
+		authSvc.SetSessionRevokedHook(func(userID, sessionID string) {
+			h.DisconnectUserSession(userID, sessionID, "session revoked")
+		})
+	}
 	return &Server{
 		cfg:          cfg,
 		store:        st,
+		sec:          sec,
 		resources:    res,
 		userSettings: us,
 		rpc:          caller,
@@ -138,6 +147,7 @@ func (s *Server) authedMux() *http.ServeMux {
 	// Account, Profile, Passkeys, Sessions, PATs, Audit Logs, Server Settings
 	// Interactive authentication required for account/security/server management (PATs rejected).
 	authed.HandleFunc("GET /api/v1/auth/me", s.handleMe)
+	authed.HandleFunc("POST /api/v1/auth/reauth", requireInteractive(s.handleReauth))
 	authed.HandleFunc("PUT /api/v1/auth/profile", requireInteractive(s.handleUpdateProfile))
 	authed.HandleFunc("POST /api/v1/auth/password", requireInteractive(s.handleChangePassword))
 	authed.HandleFunc("POST /api/v1/auth/passkeys/register/begin", requireInteractive(s.handlePasskeyRegisterBegin))
@@ -176,6 +186,7 @@ func (s *Server) authedMux() *http.ServeMux {
 	authed.HandleFunc("POST /api/v1/projects", requireScope("workspace:write", s.handleCreateProject))
 	authed.HandleFunc("GET /api/v1/projects/discover", requireScope("workspace:read", s.handleDiscoverProjects))
 	authed.HandleFunc("POST /api/v1/projects/import", requireScope("workspace:write", s.handleImportProjects))
+	authed.HandleFunc("POST /api/v1/projects/remotes", requireAnyScope([]string{"workspace:read", "tasks:write"}, s.handleResolveProjectRemotes))
 	authed.HandleFunc("GET /api/v1/projects/{id}", requireScope("workspace:read", s.handleGetProject))
 	authed.HandleFunc("PUT /api/v1/projects/{id}", requireScope("workspace:write", s.handleUpdateProject))
 	authed.HandleFunc("DELETE /api/v1/projects/{id}", requireScope("workspace:write", s.handleDeleteProject))
@@ -205,12 +216,15 @@ func (s *Server) authedMux() *http.ServeMux {
 	authed.HandleFunc("GET /api/v1/local-history", requireScope("workspace:read", s.handleListLocalHistory))
 	authed.HandleFunc("GET /api/v1/agents/{id}/local-history/session", requireScope("workspace:read", s.handleGetLocalHistorySession))
 	authed.HandleFunc("GET /api/v1/agents/{id}/models", requireScope("workspace:read", s.handleListAgentModels))
+	authed.HandleFunc("GET /api/v1/agents/{id}/quota", requireScope("workspace:read", s.handleGetAgentQuota))
 	authed.HandleFunc("GET /api/v1/agents/{id}/fs/list", requireScope("workspace:read", s.handleBrowseAgentDir))
 	authed.HandleFunc("GET /api/v1/agents/{id}/git/changes", requireScope("workspace:read", s.handleAgentGitChanges))
 	authed.HandleFunc("POST /api/v1/agents/{id}/git/apply", requireScope("workspace:write", s.handleAgentGitApply))
 	authed.HandleFunc("POST /api/v1/agents/{id}/git/revert", requireScope("workspace:write", s.handleAgentGitRevert))
 	authed.HandleFunc("GET /api/v1/agents/{id}/provider-login/ws", requireInteractive(s.handleAgentProviderLoginWS))
 	authed.HandleFunc("GET /api/v1/agents/{id}/terminal/ws", requireScope("workspace:write", s.handleAgentTerminalWS))
+	authed.HandleFunc("GET /api/v1/terminals", requireScope("workspace:read", s.handleListTerminals))
+	authed.HandleFunc("DELETE /api/v1/terminals/{id}", requireScope("workspace:write", s.handleCloseTerminal))
 
 	// Vibe Kanban Tasks, Workspaces, CEL & GitHub Sync
 	authed.HandleFunc("GET /api/v1/tasks", requireAnyScope([]string{"workspace:read", "tasks:write"}, s.handleListTasks))
@@ -260,6 +274,12 @@ func (s *Server) AgentHandler() http.Handler {
 	mux.HandleFunc("GET /api/v1/agent/releases/download", s.handleAgentReleaseDownload)
 	mux.HandleFunc("GET /api/v1/agent/ws", s.handleAgentWS)
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		slog.Warn("security: blocked non-agent endpoint on mTLS listener",
+			"method", r.Method,
+			"path", r.URL.Path,
+			"host", r.Host,
+			"ip", s.clientIP(r),
+		)
 		writeError(w, http.StatusForbidden, "endpoint not available on mTLS agent listener; use main Web UI")
 	})
 	return auth.SecurityHeaders(true)(mux)
@@ -333,6 +353,12 @@ func (s *Server) agentRelayGuard(next http.Handler) http.Handler {
 			(mtlsHost != "" && reqHost == mtlsHost && mtlsHost != baseHost) ||
 			(strictAllowlist && reqHost != baseHost && !isLoopbackHost(reqHost))
 		if blocked {
+			slog.Warn("security: host policy violation blocked",
+				"method", r.Method,
+				"path", r.URL.Path,
+				"host", reqHost,
+				"ip", s.clientIP(r),
+			)
 			writeError(w, http.StatusForbidden, "endpoint not available on agent relay host; use main Web UI")
 			return
 		}

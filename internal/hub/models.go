@@ -20,6 +20,28 @@ func NormalizeModelProvider(provider string) string {
 	}
 }
 
+// NormalizeQuotaProvider maps provider aliases (including agy-acp) to canonical quota provider IDs.
+func NormalizeQuotaProvider(provider string) string {
+	switch strings.ToLower(strings.TrimSpace(provider)) {
+	case "agy", "antigravity", "agy-acp", "antigravity-acp":
+		return "agy"
+	case "codex":
+		return "codex"
+	default:
+		return NormalizeModelProvider(provider)
+	}
+}
+
+// SupportsQuotaProvider reports whether live remaining-quota discovery is supported for provider.
+func SupportsQuotaProvider(provider string) bool {
+	switch NormalizeQuotaProvider(provider) {
+	case "agy", "codex":
+		return true
+	default:
+		return false
+	}
+}
+
 var effortOrder = map[string]int{
 	"none":       0,
 	"minimal":    1,

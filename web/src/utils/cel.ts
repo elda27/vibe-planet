@@ -1,4 +1,6 @@
-import { Task } from '../api/client';
+import { Agent, KanbanWorkspace, Project, Task } from '../api/client';
+
+export const MAX_CEL_EXPR_LENGTH = 2048;
 
 type TokKind =
   | 'eof'
@@ -36,7 +38,8 @@ type ASTNode =
   | { type: 'unary'; op: 'not'; expr: ASTNode }
   | { type: 'binary'; op: TokKind; left: ASTNode; right: ASTNode }
   | { type: 'call'; name: string; args: ASTNode[] }
-  | { type: 'method'; target: ASTNode; name: string; args: ASTNode[] };
+  | { type: 'method'; target: ASTNode; name: string; args: ASTNode[] }
+  | { type: 'field'; target: ASTNode; name: string };
 
 function isIdentStart(c: string): boolean {
   return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c === '_';
@@ -215,11 +218,15 @@ class Parser {
     while (this.cur().kind === 'dot') {
       this.advance();
       if (this.cur().kind !== 'ident') {
-        throw new Error(`'.' の後にメソッド名が必要です (位置 ${this.cur().pos})`);
+        throw new Error(`'.' の後にフィールドまたはメソッド名が必要です (位置 ${this.cur().pos})`);
       }
       const name = this.advance().text;
-      const args = this.parseArgList();
-      node = { type: 'method', target: node, name, args };
+      if (this.cur().kind === 'lparen') {
+        const args = this.parseArgList();
+        node = { type: 'method', target: node, name, args };
+      } else {
+        node = { type: 'field', target: node, name };
+      }
     }
     return node;
   }
@@ -301,13 +308,101 @@ class Parser {
   }
 }
 
-function buildEnv(task: Task): Record<string, any> {
+export function extractGitHubRepoFromURL(raw?: string): string {
+  if (!raw) return '';
+  const cleaned = raw.trim().replace(/\.git$/, '').replace(/\/$/, '');
+  if (!cleaned) return '';
+  const sshMatch = cleaned.match(/^git@github\.com:([^/\s]+\/[^/\s]+)$/);
+  if (sshMatch) return sshMatch[1];
+  const httpMatch = cleaned.match(/^https?:\/\/(?:www\.)?github\.com\/([^/\s]+\/[^/\s]+)$/);
+  if (httpMatch) return httpMatch[1];
+  if (/^[^/\s]+\/[^/\s]+$/.test(cleaned)) return cleaned;
+  return '';
+}
+
+export function extractRemoteDisplay(raw?: string): string {
+  if (!raw) return '';
+  const gh = extractGitHubRepoFromURL(raw);
+  if (gh) return gh;
+  const trimmed = raw.trim().replace(/\.git$/, '').replace(/\/$/, '');
+  if (!trimmed) return '';
+  const sshScp = trimmed.match(/^[^@\s]+@([^:\s]+):(.+)$/);
+  if (sshScp) return `${sshScp[1]}/${sshScp[2]}`;
+  try {
+    const u = new URL(trimmed);
+    const p = u.pathname.replace(/^\/+/, '');
+    return p ? `${u.host}/${p}` : u.host;
+  } catch {
+    return trimmed;
+  }
+}
+
+const VALID_TASK_STATUSES = new Set<string>(['backlog', 'todo', 'in_progress', 'in_review', 'done', 'cancelled']);
+
+export function isTaskStatus(val?: string): val is 'backlog' | 'todo' | 'in_progress' | 'in_review' | 'done' | 'cancelled' {
+  return Boolean(val && VALID_TASK_STATUSES.has(val));
+}
+
+export function inferStatusFromColumn(col: { id: string; cel?: string }): 'backlog' | 'todo' | 'in_progress' | 'in_review' | 'done' | 'cancelled' | null {
+  const cel = (col.cel || '').trim();
+  const statusMatch = cel.match(/\bstatus\s*==\s*["']([a-z_]+)["']/);
+  if (statusMatch && isTaskStatus(statusMatch[1])) {
+    return statusMatch[1];
+  }
+  if (isTaskStatus(col.id)) {
+    return col.id;
+  }
+  return null;
+}
+
+function buildProjectEnv(project: Project, agentName = ''): Record<string, any> {
+  const repo = extractGitHubRepoFromURL(project.repo_url);
+  const hasRepoURL = Boolean((project.repo_url || '').trim());
+  const hasAgent = Boolean((project.agent_id || '').trim());
+  const projObj: Record<string, any> = {
+    id: project.id || '',
+    project_id: project.id || '',
+    name: project.name || '',
+    project_name: project.name || '',
+    description: project.description || '',
+    repo_path: project.repo_path || '',
+    path: project.repo_path || '',
+    repo_url: project.repo_url || '',
+    url: project.repo_url || '',
+    repo,
+    github_repo: repo,
+    default_branch: project.default_branch || '',
+    branch: project.default_branch || '',
+    default_provider: project.default_provider || '',
+    provider: project.default_provider || '',
+    agent_id: project.agent_id || '',
+    agent_name: agentName || '',
+    agent: agentName || '',
+    import_source: project.import_source || '',
+    has_repo_url: hasRepoURL,
+    has_agent: hasAgent,
+  };
+  return {
+    ...projObj,
+    project: projObj,
+  };
+}
+
+function buildEnv(task: Task, project?: Project): Record<string, any> {
   const labels = Array.isArray(task.labels) ? task.labels : [];
   const parentNum = task.parent_issue_number || 0;
   const issueNum = task.github_issue_number || 0;
   const repo = task.github_repo || '';
   const hasParent = parentNum > 0 || Boolean(task.parent_task_id);
   const isGitHub = issueNum > 0 || Boolean(repo);
+  const projRepo = extractGitHubRepoFromURL(project?.repo_url);
+  const projObj = {
+    id: project?.id || task.project_id || '',
+    name: project?.name || '',
+    repo_path: project?.repo_path || '',
+    repo_url: project?.repo_url || '',
+    repo: projRepo,
+  };
 
   return {
     labels,
@@ -329,6 +424,11 @@ function buildEnv(task: Task): Record<string, any> {
     has_parent: hasParent,
     provider: task.target_provider || '',
     is_github: isGitHub,
+    project_id: projObj.id,
+    project_name: projObj.name,
+    project_repo_path: projObj.repo_path,
+    project_repo_url: projObj.repo_url,
+    project: projObj,
   };
 }
 
@@ -398,20 +498,44 @@ function evalNode(node: ASTNode, env: Record<string, any>): any {
         throw new Error('size() はリストまたは文字列にのみ使用できます');
       }
       if (node.name === 'has') {
-        if (node.args.length !== 1 || node.args[0].type !== 'ident') {
+        if (node.args.length !== 1) {
           throw new Error('has() にはフィールド名を指定してください');
         }
-        const field = node.args[0].name;
-        if (field === 'parent_issue' || field === 'parent_issue_number' || field === 'parent') {
-          return Boolean(env.has_parent);
+        const arg = node.args[0];
+        let v: any;
+        if (arg.type === 'ident') {
+          const field = arg.name;
+          if (field === 'parent_issue' || field === 'parent_issue_number' || field === 'parent') {
+            return Boolean(env.has_parent);
+          }
+          v = env[field];
+        } else if (arg.type === 'field') {
+          try {
+            const target = evalNode(arg.target, env);
+            if (!target || typeof target !== 'object' || Array.isArray(target)) return false;
+            v = target[arg.name];
+          } catch {
+            return false;
+          }
+        } else {
+          throw new Error('has() にはフィールド名を指定してください');
         }
-        const v = env[field];
         if (Array.isArray(v)) return v.length > 0;
         if (typeof v === 'string') return v.trim().length > 0;
         if (typeof v === 'number') return v !== 0;
         return Boolean(v);
       }
       throw new Error(`未知の関数 "${node.name}()"`);
+    }
+    case 'field': {
+      const target = evalNode(node.target, env);
+      if (!target || typeof target !== 'object' || Array.isArray(target)) {
+        throw new Error(`フィールド ".${node.name}" にアクセスできません`);
+      }
+      if (!(node.name in target)) {
+        throw new Error(`未知のフィールド "${node.name}"`);
+      }
+      return target[node.name];
     }
     case 'method': {
       if (node.name === 'exists' || node.name === 'all') {
@@ -492,15 +616,33 @@ const SAMPLE_TASK: Task = {
   updated_at: '',
 };
 
+const SAMPLE_PROJECT: Project = {
+  id: 'proj-sample',
+  agent_id: 'agent-sample',
+  name: 'sample-project',
+  description: 'sample',
+  repo_path: '/workspace/sample',
+  repo_url: 'https://github.com/owner/repo.git',
+  default_branch: 'main',
+  setup_script: '',
+  default_provider: 'shell',
+  import_source: 'manual',
+  created_at: '',
+  updated_at: '',
+};
+
 export function compileTaskCEL(expr: string): CompiledCEL {
   const trimmed = expr.trim();
   if (!trimmed) {
     return { expr: '', ast: null, error: null };
   }
+  if (trimmed.length > MAX_CEL_EXPR_LENGTH) {
+    return { expr: trimmed, ast: null, error: `CEL式は最大 ${MAX_CEL_EXPR_LENGTH} 文字以内にしてください` };
+  }
   try {
     const tokens = tokenize(trimmed);
     const ast = new Parser(tokens).parse();
-    const res = evalNode(ast, buildEnv(SAMPLE_TASK));
+    const res = evalNode(ast, buildEnv(SAMPLE_TASK, SAMPLE_PROJECT));
     if (typeof res !== 'boolean') {
       return { expr: trimmed, ast: null, error: 'CEL式は真偽値 (true/false) を返す必要があります' };
     }
@@ -510,21 +652,187 @@ export function compileTaskCEL(expr: string): CompiledCEL {
   }
 }
 
-export function evalCompiledCEL(compiled: CompiledCEL, task: Task): boolean {
+export function evalCompiledCEL(compiled: CompiledCEL, task: Task, project?: Project): boolean {
   if (!compiled.ast) {
     return true;
   }
   try {
-    return Boolean(evalNode(compiled.ast, buildEnv(task)));
+    return Boolean(evalNode(compiled.ast, buildEnv(task, project)));
   } catch {
     return false;
   }
 }
 
-export function evalTaskCEL(expr: string, task: Task): boolean {
+export function evalTaskCEL(expr: string, task: Task, project?: Project): boolean {
   const compiled = compileTaskCEL(expr);
   if (compiled.error) return false;
-  return evalCompiledCEL(compiled, task);
+  return evalCompiledCEL(compiled, task, project);
+}
+
+export function compileProjectCEL(expr: string): CompiledCEL {
+  const trimmed = expr.trim();
+  if (!trimmed) {
+    return { expr: '', ast: null, error: null };
+  }
+  if (trimmed.length > MAX_CEL_EXPR_LENGTH) {
+    return { expr: trimmed, ast: null, error: `Project CEL式は最大 ${MAX_CEL_EXPR_LENGTH} 文字以内にしてください` };
+  }
+  try {
+    const tokens = tokenize(trimmed);
+    const ast = new Parser(tokens).parse();
+    const res = evalNode(ast, buildProjectEnv(SAMPLE_PROJECT, 'devbox'));
+    if (typeof res !== 'boolean') {
+      return { expr: trimmed, ast: null, error: 'Project CEL式は真偽値 (true/false) を返す必要があります' };
+    }
+    return { expr: trimmed, ast, error: null };
+  } catch (err: any) {
+    return { expr: trimmed, ast: null, error: err?.message || 'Project CEL構文エラー' };
+  }
+}
+
+export function evalCompiledProjectCEL(compiled: CompiledCEL, project: Project, agentName = ''): boolean {
+  if (!compiled.ast) {
+    return true;
+  }
+  try {
+    return Boolean(evalNode(compiled.ast, buildProjectEnv(project, agentName)));
+  } catch {
+    return false;
+  }
+}
+
+export function evalProjectCEL(expr: string, project: Project, agentName = ''): boolean {
+  const compiled = compileProjectCEL(expr);
+  if (compiled.error) return false;
+  return evalCompiledProjectCEL(compiled, project, agentName);
+}
+
+export function resolveWorkspaceProjects(
+  workspace: KanbanWorkspace | null | undefined,
+  projects: Project[],
+  agents: Agent[] = []
+): Project[] {
+  if (!workspace) {
+    return projects;
+  }
+  const explicitIds = (workspace.project_ids || []).map((id) => id.trim()).filter(Boolean);
+  const explicitSet = explicitIds.length > 0 ? new Set(explicitIds) : null;
+  let scoped = explicitSet ? projects.filter((p) => explicitSet.has(p.id)) : projects;
+
+  const projectCEL = (workspace.project_cel || '').trim();
+  if (projectCEL) {
+    const compiled = compileProjectCEL(projectCEL);
+    if (compiled.error) {
+      return [];
+    }
+    const agentNames = new Map<string, string>();
+    for (const a of agents) {
+      agentNames.set(a.id, a.name);
+    }
+    return scoped.filter((p) => evalCompiledProjectCEL(compiled, p, agentNames.get(p.agent_id || '') || ''));
+  }
+  if (explicitSet) {
+    return scoped;
+  }
+  const legacyProjectId = (workspace.project_id || '').trim();
+  if (legacyProjectId) {
+    return projects.filter((p) => p.id === legacyProjectId);
+  }
+  return projects;
+}
+
+export interface ProjectCELSelectionOptions {
+  includeProjects: string[];
+  excludeProjects: string[];
+}
+
+export function buildProjectCELFromSelections(opts: ProjectCELSelectionOptions): string {
+  const clauses: string[] = [];
+  const includes = opts.includeProjects.filter((p) => !opts.excludeProjects.includes(p));
+  if (includes.length === 1) {
+    clauses.push(`name == ${quoteCEL(includes[0])}`);
+  } else if (includes.length > 1) {
+    clauses.push(`name in [${includes.map(quoteCEL).join(', ')}]`);
+  }
+  if (opts.excludeProjects.length === 1) {
+    clauses.push(`name != ${quoteCEL(opts.excludeProjects[0])}`);
+  } else if (opts.excludeProjects.length > 1) {
+    clauses.push(`!(name in [${opts.excludeProjects.map(quoteCEL).join(', ')}])`);
+  }
+  return clauses.join(' && ');
+}
+
+export function suggestProjectCELPresets(projects: Project[]): SmartCELPreset[] {
+  const presets: SmartCELPreset[] = [];
+  const prefixCounts = new Map<string, number>();
+  const orgCounts = new Map<string, number>();
+  const dirCounts = new Map<string, number>();
+  const providerCounts = new Map<string, number>();
+
+  for (const p of projects) {
+    const dashIdx = p.name.indexOf('-');
+    if (dashIdx > 0 && dashIdx < p.name.length - 1) {
+      const pref = p.name.slice(0, dashIdx + 1);
+      prefixCounts.set(pref, (prefixCounts.get(pref) || 0) + 1);
+    }
+    const repo = extractGitHubRepoFromURL(p.repo_url);
+    if (repo.includes('/')) {
+      const org = repo.split('/')[0] + '/';
+      orgCounts.set(org, (orgCounts.get(org) || 0) + 1);
+    }
+    if (p.repo_path && p.repo_path.includes('/')) {
+      const parts = p.repo_path.replace(/\/+$/, '').split('/');
+      if (parts.length >= 3) {
+        const parentDir = parts.slice(0, -1).join('/');
+        if (parentDir && parentDir !== '/') {
+          dirCounts.set(parentDir, (dirCounts.get(parentDir) || 0) + 1);
+        }
+      }
+    }
+    if (p.default_provider) {
+      providerCounts.set(p.default_provider, (providerCounts.get(p.default_provider) || 0) + 1);
+    }
+  }
+
+  for (const [pref, count] of [...prefixCounts.entries()].sort((a, b) => b[1] - a[1]).slice(0, 2)) {
+    if (count >= 2 || projects.length <= 2) {
+      presets.push({
+        id: `proj-prefix-${pref}`,
+        label: `${pref}* (${count})`,
+        cel: `name.startsWith(${quoteCEL(pref)})`,
+      });
+    }
+  }
+
+  for (const [org, count] of [...orgCounts.entries()].sort((a, b) => b[1] - a[1]).slice(0, 2)) {
+    presets.push({
+      id: `proj-org-${org}`,
+      label: `GitHub ${org}* (${count})`,
+      cel: `repo.startsWith(${quoteCEL(org)})`,
+    });
+  }
+
+  for (const [dir, count] of [...dirCounts.entries()].sort((a, b) => b[1] - a[1]).slice(0, 2)) {
+    if (count >= 2) {
+      presets.push({
+        id: `proj-dir-${dir}`,
+        label: `${dir}/* (${count})`,
+        cel: `repo_path.startsWith(${quoteCEL(dir)})`,
+      });
+    }
+  }
+
+  for (const [prov, count] of [...providerCounts.entries()].sort((a, b) => b[1] - a[1]).slice(0, 2)) {
+    if (providerCounts.size > 1) {
+      presets.push({
+        id: `proj-prov-${prov}`,
+        label: `Provider: ${prov} (${count})`,
+        cel: `default_provider == ${quoteCEL(prov)}`,
+      });
+    }
+  }
+
+  return presets;
 }
 
 export interface CELSelectionOptions {

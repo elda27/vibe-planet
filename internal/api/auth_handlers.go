@@ -2,6 +2,7 @@ package api
 
 import (
 	"errors"
+	"log/slog"
 	"net/http"
 	"strings"
 	"time"
@@ -32,7 +33,7 @@ func (s *Server) handleAuthConfig(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 	p, _ := auth.PrincipalFrom(r.Context())
-	fullUser, err := s.store.GetUserByID(r.Context(), p.User.ID)
+	fullUser, err := s.sec.GetUserByID(r.Context(), p.User.ID)
 	hasPassword := false
 	if err == nil {
 		hasPassword = fullUser.PasswordHash != ""
@@ -76,6 +77,36 @@ func (s *Server) handleUpdateProfile(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"user": updated})
 }
 
+func (s *Server) handleReauth(w http.ResponseWriter, r *http.Request) {
+	p, _ := auth.PrincipalFrom(r.Context())
+	ip := s.clientIP(r)
+	if !s.auth.AllowAttempt("reauth:"+p.User.ID+":"+ip, 10, 10*time.Minute) {
+		slog.Warn("security: rate limit exceeded", "action", "reauth", "user_id", p.User.ID, "ip", ip)
+		writeError(w, http.StatusTooManyRequests, "too many re-authentication attempts")
+		return
+	}
+	var req struct {
+		Password string `json:"password"`
+	}
+	if !readJSON(w, r, &req) {
+		return
+	}
+	user, err := s.sec.GetUserByID(r.Context(), p.User.ID)
+	if err != nil {
+		handleStoreErr(w, err)
+		return
+	}
+	if user.Disabled || user.PasswordHash == "" || !auth.VerifyPassword(user.PasswordHash, req.Password) {
+		slog.Warn("security: step-up re-authentication failed", "user_id", p.User.ID, "ip", ip)
+		s.recordAudit(r.Context(), p.User.ID, "user", "auth.reauth_failed", "session", p.SessionID, ip, nil)
+		writeError(w, http.StatusUnauthorized, "re-authentication failed")
+		return
+	}
+	s.auth.MarkSessionReauthenticated(p.SessionID)
+	s.recordAudit(r.Context(), p.User.ID, "user", "auth.reauth", "session", p.SessionID, ip, map[string]any{"method": "password"})
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
 func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 	p, _ := auth.PrincipalFrom(r.Context())
 	if p.AuthMethod == "pat" {
@@ -89,33 +120,41 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 	if !readJSON(w, r, &req) {
 		return
 	}
-	user, err := s.store.GetUserByID(r.Context(), p.User.ID)
+	user, err := s.sec.GetUserByID(r.Context(), p.User.ID)
 	if err != nil {
 		handleStoreErr(w, err)
 		return
 	}
 	if user.PasswordHash != "" {
 		if !auth.VerifyPassword(user.PasswordHash, req.CurrentPassword) {
+			slog.Warn("security: password change rejected due to incorrect current password", "user_id", p.User.ID, "ip", s.clientIP(r))
 			writeError(w, http.StatusUnauthorized, "current password is incorrect")
 			return
 		}
+	}
+	if err := auth.ValidatePasswordPolicy(req.NewPassword, user.Username, user.Email); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
 	}
 	hash, err := auth.HashPassword(req.NewPassword)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if err := s.store.UpdateUserPassword(r.Context(), p.User.ID, hash); err != nil {
+	if err := s.sec.UpdateUserPassword(r.Context(), p.User.ID, hash); err != nil {
 		handleStoreErr(w, err)
 		return
 	}
-	// Revoke all existing sessions on password change and rotate the current session cookie
+	// Revoke all existing sessions on password change, disconnect active WSs, and rotate the current session cookie
 	// so any compromised/stolen session tokens are immediately invalidated.
-	_ = s.store.DeleteAllUserSessions(r.Context(), p.User.ID)
+	_ = s.sec.DeleteAllUserSessions(r.Context(), p.User.ID)
+	if s.hub != nil {
+		s.hub.DisconnectUser(p.User.ID, "password changed")
+	}
 	if p.AuthMethod == "session" {
 		_, _ = s.auth.IssueSession(w, r, user, "password")
 	}
-	s.store.RecordAudit(r.Context(), p.User.ID, "user", "password.change", "user", p.User.ID, s.clientIP(r), nil)
+	s.recordAudit(r.Context(), p.User.ID, "user", "password.change", "user", p.User.ID, s.clientIP(r), nil)
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
@@ -125,6 +164,7 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !s.auth.AllowAttempt("register:"+s.clientIP(r), 10, 15*time.Minute) {
+		slog.Warn("security: rate limit exceeded", "action", "register", "ip", s.clientIP(r))
 		writeError(w, http.StatusTooManyRequests, "too many registration attempts")
 		return
 	}
@@ -142,12 +182,16 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "username must be 2-49 lowercase alphanumeric/._- characters")
 		return
 	}
+	if err := auth.ValidatePasswordPolicy(req.Password, username, strings.TrimSpace(req.Email)); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	hash, err := auth.HashPassword(req.Password)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	user, err := s.store.CreateUser(r.Context(), store.User{
+	user, err := s.sec.CreateUser(r.Context(), store.User{
 		Username:     username,
 		Email:        strings.TrimSpace(req.Email),
 		DisplayName:  strings.TrimSpace(req.DisplayName),
@@ -168,6 +212,7 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	ip := s.clientIP(r)
 	if !s.auth.AllowAttempt("login:ip:"+ip, 25, 10*time.Minute) {
+		slog.Warn("security: rate limit exceeded", "action", "login_ip", "ip", ip)
 		writeError(w, http.StatusTooManyRequests, "too many login attempts; try again later")
 		return
 	}
@@ -184,11 +229,23 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !s.auth.AllowAttempt("login:user:"+username, 12, 10*time.Minute) {
+		slog.Warn("security: rate limit exceeded", "action", "login_user", "username", username, "ip", ip)
 		writeError(w, http.StatusTooManyRequests, "account temporarily rate-limited")
 		return
 	}
-	user, err := s.store.GetUserByUsername(r.Context(), username)
-	if err != nil || user.Disabled || user.PasswordHash == "" || !auth.VerifyPassword(user.PasswordHash, req.Password) {
+	user, err := s.sec.GetUserByUsername(r.Context(), username)
+	pwOK := false
+	if err == nil && !user.Disabled && user.PasswordHash != "" {
+		pwOK = auth.VerifyPassword(user.PasswordHash, req.Password)
+	} else {
+		// Equalize Argon2id timing for unknown/disabled accounts to prevent user enumeration
+		_ = auth.VerifyPassword(auth.DummyPasswordHash, req.Password)
+	}
+	if err != nil || user.Disabled || user.PasswordHash == "" || !pwOK {
+		slog.Warn("security: login failed", "username", username, "ip", ip)
+		if err == nil && user.ID != "" {
+			s.recordAudit(r.Context(), user.ID, "user", "auth.login_failed", "user", user.ID, ip, map[string]any{"method": "password", "disabled": user.Disabled})
+		}
 		writeError(w, http.StatusUnauthorized, "invalid username or password")
 		return
 	}
@@ -201,6 +258,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 	if !s.auth.ValidSameOrigin(r) {
+		slog.Warn("security: csrf origin check failed", "method", r.Method, "path", r.URL.Path, "ip", s.clientIP(r), "origin", r.Header.Get("Origin"))
 		writeError(w, http.StatusForbidden, "cross-origin request blocked")
 		return
 	}
@@ -231,10 +289,12 @@ func (s *Server) handleOIDCCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if _, err := s.auth.CompleteOIDCLogin(w, r); err != nil {
-		http.Redirect(w, r, "/login?auth_error=oidc", http.StatusSeeOther)
+		slog.Warn("security: oidc login failed", "ip", s.clientIP(r), "error", err)
+		http.Redirect(w, r, auth.SanitizePostAuthRedirect("/login?auth_error=oidc"), http.StatusSeeOther)
 		return
 	}
-	http.Redirect(w, r, "/", http.StatusSeeOther)
+	next := auth.SanitizePostAuthRedirect(r.URL.Query().Get("next"))
+	http.Redirect(w, r, next, http.StatusSeeOther)
 }
 
 func (s *Server) handlePasskeyLoginBegin(w http.ResponseWriter, r *http.Request) {
@@ -314,7 +374,7 @@ func (s *Server) handleDeletePasskey(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
 	p, _ := auth.PrincipalFrom(r.Context())
-	items, err := s.store.ListSessions(r.Context(), p.User.ID)
+	items, err := s.sec.ListSessions(r.Context(), p.User.ID)
 	if err != nil {
 		handleStoreErr(w, err)
 		return
@@ -325,27 +385,30 @@ func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
 	p, _ := auth.PrincipalFrom(r.Context())
 	id := r.PathValue("id")
-	if err := s.store.DeleteSessionByID(r.Context(), p.User.ID, id); err != nil {
+	if err := s.sec.DeleteSessionByID(r.Context(), p.User.ID, id); err != nil {
 		handleStoreErr(w, err)
 		return
 	}
+	s.auth.NotifySessionRevoked(p.User.ID, id)
+	s.recordAudit(r.Context(), p.User.ID, "user", "session.revoke", "session", id, s.clientIP(r), nil)
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
 func (s *Server) handleRevokeAllSessions(w http.ResponseWriter, r *http.Request) {
 	p, _ := auth.PrincipalFrom(r.Context())
-	if err := s.store.DeleteAllUserSessions(r.Context(), p.User.ID); err != nil {
+	if err := s.sec.DeleteAllUserSessions(r.Context(), p.User.ID); err != nil {
 		handleStoreErr(w, err)
 		return
 	}
 	s.auth.ClearSession(w, r)
-	s.store.RecordAudit(r.Context(), p.User.ID, "user", "sessions.revoke_all", "user", p.User.ID, s.clientIP(r), nil)
+	s.auth.NotifySessionRevoked(p.User.ID, "")
+	s.recordAudit(r.Context(), p.User.ID, "user", "sessions.revoke_all", "user", p.User.ID, s.clientIP(r), nil)
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
 func (s *Server) handleListPATs(w http.ResponseWriter, r *http.Request) {
 	p, _ := auth.PrincipalFrom(r.Context())
-	items, err := s.store.ListPATs(r.Context(), p.User.ID)
+	items, err := s.sec.ListPATs(r.Context(), p.User.ID)
 	if err != nil {
 		handleStoreErr(w, err)
 		return
@@ -365,6 +428,14 @@ func (s *Server) handleCreatePAT(w http.ResponseWriter, r *http.Request) {
 	p, _ := auth.PrincipalFrom(r.Context())
 	if p.AuthMethod == "pat" {
 		writeError(w, http.StatusForbidden, "personal access tokens cannot create other tokens")
+		return
+	}
+	if err := s.auth.RequirePrivilegedMFA(p); err != nil {
+		writeError(w, http.StatusForbidden, err.Error())
+		return
+	}
+	if err := s.auth.RequireRecentReauth(p); err != nil {
+		writeError(w, http.StatusForbidden, err.Error())
 		return
 	}
 	var req struct {
@@ -408,12 +479,12 @@ func (s *Server) handleCreatePAT(w http.ResponseWriter, r *http.Request) {
 		t := time.Now().UTC().AddDate(0, 0, req.ExpiresInDays)
 		exp = &t
 	}
-	pat, err := s.store.CreatePAT(r.Context(), p.User.ID, name, vpcrypto.SHA256Hex(rawTok), rawTok[:12], req.Scopes, exp)
+	pat, err := s.sec.CreatePAT(r.Context(), p.User.ID, name, vpcrypto.SHA256Hex(rawTok), rawTok[:12], req.Scopes, exp)
 	if err != nil {
 		handleStoreErr(w, err)
 		return
 	}
-	s.store.RecordAudit(r.Context(), p.User.ID, "user", "pat.create", "pat", pat.ID, s.clientIP(r), map[string]any{"name": name})
+	s.recordAudit(r.Context(), p.User.ID, "user", "pat.create", "pat", pat.ID, s.clientIP(r), map[string]any{"name": name})
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"token":  pat,
 		"secret": rawTok,
@@ -423,7 +494,7 @@ func (s *Server) handleCreatePAT(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleDeletePAT(w http.ResponseWriter, r *http.Request) {
 	p, _ := auth.PrincipalFrom(r.Context())
 	id := r.PathValue("id")
-	if err := s.store.DeletePAT(r.Context(), p.User.ID, id); err != nil {
+	if err := s.sec.DeletePAT(r.Context(), p.User.ID, id); err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			writeError(w, http.StatusNotFound, "token not found")
 			return
@@ -431,13 +502,13 @@ func (s *Server) handleDeletePAT(w http.ResponseWriter, r *http.Request) {
 		handleStoreErr(w, err)
 		return
 	}
-	s.store.RecordAudit(r.Context(), p.User.ID, "user", "pat.delete", "pat", id, s.clientIP(r), nil)
+	s.recordAudit(r.Context(), p.User.ID, "user", "pat.delete", "pat", id, s.clientIP(r), nil)
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
 func (s *Server) handleListAuditLogs(w http.ResponseWriter, r *http.Request) {
 	p, _ := auth.PrincipalFrom(r.Context())
-	logs, err := s.store.ListAuditLogs(r.Context(), p.User.ID, 100)
+	logs, err := s.sec.ListAuditLogs(r.Context(), p.User.ID, 100)
 	if err != nil {
 		handleStoreErr(w, err)
 		return

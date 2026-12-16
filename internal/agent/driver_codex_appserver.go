@@ -206,7 +206,12 @@ func runCodexAppServerOnIO(ctx context.Context, ds *driverSession, r io.Reader, 
 				}
 				ds.emitToolCall("command", firstNonEmpty(cmdStr, "commandExecution"), nil)
 			case "fileChange":
-				ds.emitToolCall("file_change", summarizeCodexFileChanges(p.Item), nil)
+				summary := summarizeCodexFileChanges(p.Item)
+				var extra map[string]any
+				if paths := extractToolInputPathsFromMap(p.Item); len(paths) > 0 {
+					extra = map[string]any{"paths": paths}
+				}
+				ds.emitToolCall("file_change", summary, extra)
 			case "mcpToolCall":
 				tool := firstNonEmpty(firstStringField(p.Item, "tool", "name"), "mcp")
 				rawArgs, _ := json.Marshal(p.Item["arguments"])
@@ -457,11 +462,11 @@ func codexStandardApprovalOptions() []permissionOption {
 }
 
 func mapCodexDecision(dec permissionDecision) string {
+	if !dec.Approved || dec.Decision == "deny" {
+		return "decline"
+	}
 	if dec.OptionID == "accept" || dec.OptionID == "acceptForSession" || dec.OptionID == "decline" {
 		return dec.OptionID
-	}
-	if !dec.Approved {
-		return "decline"
 	}
 	if dec.Decision == "allow_always" {
 		return "acceptForSession"

@@ -118,7 +118,7 @@ test.describe('Security Controls E2E', () => {
     await expect(page.getByText('セッションの有効期限が切れました。再度ログインしてください。')).toBeVisible();
   });
 
-  // @owasp OWASP-A04-01
+  // @owasp OWASP-A04-01, ASVS-V06-02
   test('enforces client-side password length and confirmation checks before calling API', async ({ page }) => {
     await mockAuthenticatedApp(page);
 
@@ -299,5 +299,185 @@ test.describe('Security Controls E2E', () => {
     await expect(extLink).toHaveAttribute('href', 'https://example.com/docs');
     await expect(extLink).toHaveAttribute('target', '_blank');
     await expect(extLink).toHaveAttribute('rel', 'noopener noreferrer');
+  });
+
+  // @owasp OWASP-A05-06, ASVS-V01-07
+  test('safely escapes HTML and script XSS payloads in CodeDiffViewer without executing scripts', async ({ page }) => {
+    const diffSession = {
+      id: 'sess-diff-xss',
+      agent_id: 'agent-1',
+      provider: 'claude',
+      title: 'Diff XSS Check',
+      status: 'completed',
+      prompt: 'check diff xss',
+      work_dir: '/home/dev/workspace',
+      created_at: '2026-01-01T00:00:00Z',
+      updated_at: '2026-01-01T00:00:00Z',
+    };
+    const xssPatch = [
+      'diff --git a/src/template.html b/src/template.html',
+      'index 1111111..2222222 100644',
+      '--- a/src/template.html',
+      '+++ b/src/template.html',
+      '@@ -1,2 +1,4 @@',
+      ' <div>safe</div>',
+      '-<span>old</span>',
+      '+<script>window.__diffXss = "script-fired";</script>',
+      '+<img src="x" onerror="window.__diffXss = \'img-fired\'" />',
+      '+<svg onload="window.__diffXss = \'svg-fired\'"></svg>',
+    ].join('\n');
+
+    await mockAuthenticatedApp(page, { sessions: [diffSession] });
+    await page.route('**/api/v1/agents', async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          agents: [
+            {
+              id: 'agent-1',
+              name: 'devbox',
+              status: 'online',
+              providers: ['claude'],
+              allowed_roots: ['/home/dev/workspace'],
+            },
+          ],
+          releases: [],
+        }),
+      });
+    });
+    await page.route('**/api/v1/agents/*/models**', async (route) => {
+      await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ provider: 'claude', models: [] }) });
+    });
+    await page.route('**/api/v1/settings/user', async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ review: { sensitive_filter_enabled: true }, presets: [] }),
+      });
+    });
+    await page.route('**/api/v1/sessions/sess-diff-xss/events**', async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ events: [] }),
+      });
+    });
+    await page.route('**/api/v1/agents/agent-1/git/changes**', async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          is_git_repo: true,
+          repo_root: '/home/dev/workspace',
+          branch: 'main',
+          files: [
+            {
+              path: 'src/template.html',
+              status: 'modified',
+              staged: false,
+              unstaged: true,
+              is_new: false,
+              additions: 3,
+              deletions: 1,
+              patch: xssPatch,
+              blocked: false,
+            },
+          ],
+        }),
+      });
+    });
+
+    await page.goto('/#chat/s/sess-diff-xss');
+    const row = page.getByTestId('review-file-row-src/template.html');
+    await expect(row).toBeVisible();
+    await row.getByRole('button', { name: 'Diff' }).click();
+
+    const diffModal = page.getByTestId('code-diff-modal');
+    await expect(diffModal).toBeVisible();
+    await expect(diffModal.getByText('window.__diffXss', { exact: false }).first()).toBeVisible();
+
+    const xssFired = await page.evaluate(() => (window as any).__diffXss);
+    expect(xssFired).toBeUndefined();
+    await expect(diffModal.locator('script')).toHaveCount(0);
+    await expect(diffModal.locator('img[onerror]')).toHaveCount(0);
+    await expect(diffModal.locator('svg[onload]')).toHaveCount(0);
+  });
+
+  // @owasp ASVS-V14-03, ASVS-V03-07
+  test('never stores credentials or PAT secrets in browser storage and loads only self-hosted assets', async ({ page }) => {
+    await mockAuthenticatedApp(page);
+
+    const rawPatSecret = 'vpt_never_persist_in_web_storage_secret_999';
+    const submittedPassword = 'Super-Secret-Password-Never-In-Storage-1!';
+
+    await page.route('**/api/v1/auth/passkeys', async (route) => {
+      await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ passkeys: [] }) });
+    });
+    await page.route('**/api/v1/auth/sessions', async (route) => {
+      await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ sessions: [], current_session_id: 's1' }) });
+    });
+    await page.route('**/api/v1/auth/pats', async (route) => {
+      if (route.request().method() === 'POST') {
+        await route.fulfill({
+          status: 201,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            token: { id: 'pat-storage-1', name: 'storage-check', prefix: 'vpt_never_pe', scopes: ['workspace:read'] },
+            secret: rawPatSecret,
+          }),
+        });
+        return;
+      }
+      await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ tokens: [] }) });
+    });
+    await page.route('**/api/v1/audit-logs', async (route) => {
+      await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ audit_logs: [] }) });
+    });
+    await page.route('**/api/v1/auth/password', async (route) => {
+      await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ ok: true }) });
+    });
+
+    // 1. Change password
+    await page.goto('/#settings');
+    const pwInputs = page.locator('input[type="password"]');
+    await pwInputs.nth(0).fill('Old-Password-1234!');
+    await pwInputs.nth(1).fill(submittedPassword);
+    await pwInputs.nth(2).fill(submittedPassword);
+    await page.getByRole('button', { name: 'パスワードを更新' }).click();
+
+    // 2. Issue a PAT
+    await page.goto('/#settings/security');
+    await page.getByPlaceholder('トークン名 (例: claude-mcp)').fill('storage-check');
+    await page.getByRole('button', { name: '発行' }).click();
+    await expect(page.getByText(rawPatSecret)).toBeVisible();
+
+    // 3. Verify localStorage and sessionStorage contain zero secrets (ASVS-V14-03)
+    const storageDump = await page.evaluate(() => {
+      const dump = (s: Storage) =>
+        Object.fromEntries(Array.from({ length: s.length }, (_, i) => [s.key(i)!, s.getItem(s.key(i)!)]));
+      return JSON.stringify({ local: dump(window.localStorage), session: dump(window.sessionStorage) });
+    });
+    expect(storageDump).not.toContain(rawPatSecret);
+    expect(storageDump).not.toContain(submittedPassword);
+    expect(storageDump).not.toContain('Old-Password-1234!');
+    expect(storageDump).not.toContain('vps_');
+    expect(storageDump).not.toContain('vpt_');
+
+    // 4. Verify all loaded <script> and stylesheet <link> assets are same-origin (no unverified external CDNs) (ASVS-V03-07)
+    const externalAssets = await page.evaluate(() => {
+      const origin = window.location.origin;
+      const bad: string[] = [];
+      document.querySelectorAll('script[src], link[rel="stylesheet"][href]').forEach((el) => {
+        const attr = el.getAttribute('src') || el.getAttribute('href') || '';
+        if (!attr) return;
+        const resolved = new URL(attr, origin);
+        if (resolved.origin !== origin) {
+          bad.push(resolved.href);
+        }
+      });
+      return bad;
+    });
+    expect(externalAssets).toEqual([]);
   });
 });

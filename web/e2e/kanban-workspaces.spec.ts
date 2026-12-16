@@ -69,12 +69,14 @@ interface MockTask {
 interface MockKanbanWorkspace {
   id: string;
   project_id?: string;
+  project_ids?: string[];
+  project_cel?: string;
   name: string;
   description: string;
   github_repo?: string;
   filter_cel: string;
   group_by_parent: boolean;
-  columns: Array<{ id: string; label: string; hidden?: boolean }>;
+  columns: Array<{ id: string; label: string; cel?: string; hidden?: boolean }>;
   position: number;
   created_at: string;
   updated_at: string;
@@ -252,6 +254,8 @@ async function setupKanbanWorkspaceRoutes(page: Page) {
       const created: MockKanbanWorkspace = {
         id: `kw-created-${++kwCounter}`,
         project_id: body.project_id || '',
+        project_ids: Array.isArray(body.project_ids) ? body.project_ids : [],
+        project_cel: body.project_cel || '',
         name: body.name,
         description: body.description || '',
         github_repo: body.github_repo || '',
@@ -414,6 +418,9 @@ test.describe('Kanban Workspaces, CEL Filtering, Editing & Parent Issue Grouping
     await page.getByTestId('kanban-new-workspace-btn').click();
     await expect(page.getByTestId('kanban-workspace-modal')).toBeVisible();
     await page.getByTestId('workspace-name-input').fill('Backend Sprint');
+    if (!(await page.getByTestId('workspace-cel-input').isVisible())) {
+      await page.getByTestId('workspace-toggle-board-cel').click();
+    }
     await page.getByTestId('workspace-cel-input').fill('"area:backend" in labels');
     await page.getByTestId('workspace-col-label-todo').fill('Ready');
     await page.getByTestId('workspace-col-hidden-backlog').check();
@@ -558,5 +565,480 @@ test.describe('Kanban Workspaces, CEL Filtering, Editing & Parent Issue Grouping
     await page.getByRole('button', { name: 'Task List' }).click();
     await expect(page.getByTestId('parent-list-group-gh:acme/web#42')).toBeVisible();
     await expect(page.getByTestId('parent-list-group-gh:acme/web#42')).toContainText('Epic: Auth Redesign');
+  });
+
+  test('aggregates Kanban by Workspace containing projects defined via Project CEL', async ({ page }) => {
+    await page.setViewportSize({ width: 1280, height: 800 });
+
+    const multiProjects = [
+      {
+        id: 'proj-acme-web',
+        name: 'acme-web',
+        description: 'Acme Frontend',
+        repo_path: '/workspace/acme/web',
+        repo_url: 'https://github.com/acme/web.git',
+        default_branch: 'main',
+        setup_script: '',
+        agent_id: 'agent-1',
+        default_provider: 'agy',
+        created_at: '2026-01-01T00:00:00Z',
+        updated_at: '2026-01-01T00:00:00Z',
+      },
+      {
+        id: 'proj-acme-api',
+        name: 'acme-api',
+        description: 'Acme API',
+        repo_path: '/workspace/acme/api',
+        repo_url: 'https://github.com/acme/api.git',
+        default_branch: 'main',
+        setup_script: '',
+        agent_id: 'agent-1',
+        default_provider: 'claude',
+        created_at: '2026-01-01T00:00:00Z',
+        updated_at: '2026-01-01T00:00:00Z',
+      },
+      {
+        id: 'proj-internal-ops',
+        name: 'internal-ops',
+        description: 'Internal Operations',
+        repo_path: '/workspace/internal/ops',
+        repo_url: 'https://github.com/internal/ops.git',
+        default_branch: 'main',
+        setup_script: '',
+        agent_id: 'agent-1',
+        default_provider: 'shell',
+        created_at: '2026-01-01T00:00:00Z',
+        updated_at: '2026-01-01T00:00:00Z',
+      },
+    ];
+
+    const multiTasks: MockTask[] = [
+      {
+        id: 'task-web-1',
+        project_id: 'proj-acme-web',
+        title: 'Build checkout page',
+        description: 'Frontend task',
+        status: 'todo',
+        priority: 'high',
+        target_provider: 'agy',
+        labels: ['frontend'],
+        position: 0,
+        created_at: '2026-01-01T00:00:00Z',
+        updated_at: '2026-01-01T00:00:00Z',
+      },
+      {
+        id: 'task-api-1',
+        project_id: 'proj-acme-api',
+        title: 'Add billing webhook',
+        description: 'Backend task',
+        status: 'in_progress',
+        priority: 'urgent',
+        target_provider: 'claude',
+        labels: ['backend'],
+        position: 0,
+        created_at: '2026-01-01T00:00:00Z',
+        updated_at: '2026-01-01T00:00:00Z',
+      },
+      {
+        id: 'task-ops-1',
+        project_id: 'proj-internal-ops',
+        title: 'Rotate backup keys',
+        description: 'Ops task',
+        status: 'todo',
+        priority: 'medium',
+        target_provider: 'shell',
+        labels: ['ops'],
+        position: 0,
+        created_at: '2026-01-01T00:00:00Z',
+        updated_at: '2026-01-01T00:00:00Z',
+      },
+    ];
+
+    const multiWorkspaces: Array<MockKanbanWorkspace & { project_cel?: string }> = [
+      {
+        id: 'kw-acme-platform',
+        project_id: '',
+        project_cel: 'name.startsWith("acme-")',
+        name: 'Acme Platform',
+        description: 'All Acme product repos',
+        github_repo: '',
+        filter_cel: '',
+        group_by_parent: false,
+        columns: [],
+        position: 0,
+        created_at: '2026-01-01T00:00:00Z',
+        updated_at: '2026-01-01T00:00:00Z',
+      },
+    ];
+
+    const createdWorkspacePayloads: any[] = [];
+    const createdTaskPayloads: any[] = [];
+    let kwSeq = 1;
+
+    await page.route('**/api/v1/auth/config', (route) =>
+      route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(mockAuthConfig) })
+    );
+    await page.route('**/api/v1/auth/me', (route) =>
+      route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ user: mockUser, has_password: true }) })
+    );
+    await page.routeWebSocket('**/api/v1/ws**', () => {});
+    await page.route('**/api/v1/projects', (route) =>
+      route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ projects: multiProjects }) })
+    );
+    await page.route('**/api/v1/agents', (route) =>
+      route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ agents: [mockAgent], releases: [] }) })
+    );
+    await page.route('**/api/v1/workspaces', (route) =>
+      route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ workspaces: [] }) })
+    );
+    await page.route('**/api/v1/sessions', (route) =>
+      route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ sessions: [] }) })
+    );
+    await page.route('**/api/v1/local-history**', (route) =>
+      route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ sessions: [], errors: [] }) })
+    );
+    await page.route('**/api/v1/kanban/workspaces', async (route) => {
+      if (route.request().method() === 'POST') {
+        const body = route.request().postDataJSON();
+        createdWorkspacePayloads.push(body);
+        const created = {
+          id: `kw-new-${++kwSeq}`,
+          project_id: body.project_id || '',
+          project_cel: body.project_cel || '',
+          name: body.name,
+          description: body.description || '',
+          github_repo: body.github_repo || '',
+          filter_cel: body.filter_cel || '',
+          group_by_parent: Boolean(body.group_by_parent),
+          columns: Array.isArray(body.columns) ? body.columns : [],
+          position: multiWorkspaces.length,
+          created_at: '2026-01-02T00:00:00Z',
+          updated_at: '2026-01-02T00:00:00Z',
+        };
+        multiWorkspaces.push(created);
+        await route.fulfill({ status: 201, contentType: 'application/json', body: JSON.stringify(created) });
+        return;
+      }
+      await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ workspaces: multiWorkspaces }) });
+    });
+    await page.route('**/api/v1/tasks', async (route) => {
+      if (route.request().method() === 'POST') {
+        const body = route.request().postDataJSON();
+        createdTaskPayloads.push(body);
+        const created: MockTask = {
+          id: `task-created-${createdTaskPayloads.length}`,
+          project_id: body.project_id,
+          title: body.title,
+          description: body.description || '',
+          status: body.status || 'todo',
+          priority: body.priority || 'medium',
+          target_provider: body.target_provider || 'shell',
+          labels: body.labels || [],
+          position: 0,
+          created_at: '2026-01-02T00:00:00Z',
+          updated_at: '2026-01-02T00:00:00Z',
+        };
+        multiTasks.push(created);
+        await route.fulfill({ status: 201, contentType: 'application/json', body: JSON.stringify(created) });
+        return;
+      }
+      await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ tasks: multiTasks }) });
+    });
+
+    await page.goto('/#kanban');
+    await expect(page.getByTestId('kanban-workspace-bar')).toBeVisible();
+
+    // Workspace scope bar is visible and shows all 3 projects under default All Workspaces
+    await expect(page.getByTestId('kanban-workspace-scope')).toBeVisible();
+    await expect(page.getByText('Build checkout page')).toBeVisible();
+    await expect(page.getByText('Add billing webhook')).toBeVisible();
+    await expect(page.getByText('Rotate backup keys')).toBeVisible();
+
+    // Switch to "Acme Platform" workspace (project_cel: name.startsWith("acme-"))
+    await page.getByTestId('kanban-workspace-tab-kw-acme-platform').click();
+    await expect(page.getByTestId('kanban-workspace-scope')).toContainText('acme-web');
+    await expect(page.getByTestId('kanban-workspace-scope')).toContainText('acme-api');
+    await expect(page.getByTestId('kanban-workspace-scope')).not.toContainText('internal-ops');
+
+    // Only tasks from acme-web & acme-api are shown; internal-ops task is excluded
+    await expect(page.getByText('Build checkout page')).toBeVisible();
+    await expect(page.getByText('Add billing webhook')).toBeVisible();
+    await expect(page.getByText('Rotate backup keys')).toHaveCount(0);
+
+    // Create a new task inside the multi-project Workspace -> user can select target project (acme-api)
+    await page.getByRole('button', { name: 'New Task' }).click();
+    await expect(page.getByTestId('new-task-project-select')).toBeVisible();
+    await page.getByTestId('new-task-project-select').selectOption('proj-acme-api');
+    await page.getByPlaceholder('Implement feature / fix bug...').fill('Add invoice PDF endpoint');
+    await page.getByRole('button', { name: 'Create Task' }).click();
+    await expect.poll(() => createdTaskPayloads.length).toBe(1);
+    expect(createdTaskPayloads[0].project_id).toBe('proj-acme-api');
+
+    // Create a new Workspace using Project CEL with live preview & validation
+    await page.getByTestId('kanban-new-workspace-btn').click();
+    await expect(page.getByTestId('kanban-workspace-modal')).toBeVisible();
+    await page.getByTestId('workspace-name-input').fill('Ops Only');
+    if (!(await page.getByTestId('workspace-project-cel-input').isVisible())) {
+      await page.getByTestId('workspace-toggle-project-cel').click();
+    }
+
+    // Invalid project CEL shows error and disables save
+    await page.getByTestId('workspace-project-cel-input').fill('name ==');
+    await expect(page.getByTestId('workspace-project-cel-error')).toBeVisible();
+    await expect(page.getByTestId('workspace-save-btn')).toBeDisabled();
+
+    // Valid project CEL previews matched projects live
+    await page.getByTestId('workspace-project-cel-input').fill('repo_path.startsWith("/workspace/internal")');
+    await expect(page.getByTestId('workspace-project-cel-error')).toHaveCount(0);
+    await expect(page.getByTestId('workspace-matched-projects')).toContainText('1 / 3');
+    await expect(page.getByTestId('workspace-matched-projects')).toContainText('internal-ops');
+    await page.getByTestId('workspace-save-btn').click();
+
+    await expect(page.getByTestId('kanban-workspace-modal')).toHaveCount(0);
+    await expect.poll(() => createdWorkspacePayloads.length).toBe(1);
+    expect(createdWorkspacePayloads[0].project_cel).toBe('repo_path.startsWith("/workspace/internal")');
+
+    // Newly created Ops Only workspace aggregates only internal-ops tasks
+    await expect(page.getByText('Rotate backup keys')).toBeVisible();
+    await expect(page.getByText('Build checkout page')).toHaveCount(0);
+    await expect(page.getByText('Add billing webhook')).toHaveCount(0);
+  });
+
+  test('supports multi-select projects, auto-reads default remotes, per-column CEL, deleting/adding columns, and CEL docs link', async ({ page }) => {
+    await page.setViewportSize({ width: 1280, height: 800 });
+
+    const multiProjects = [
+      {
+        id: 'proj-planet',
+        name: 'vibe-planet',
+        description: 'Main server',
+        repo_path: '/workspace/vibe-planet',
+        repo_url: 'https://github.com/elda27/vibe-planet.git',
+        default_branch: 'main',
+        setup_script: '',
+        agent_id: 'agent-1',
+        default_provider: 'agy',
+        created_at: '2026-01-01T00:00:00Z',
+        updated_at: '2026-01-01T00:00:00Z',
+      },
+      {
+        id: 'proj-agent',
+        name: 'vibe-agent',
+        description: 'Agent daemon',
+        repo_path: '/workspace/vibe-agent',
+        repo_url: '', // Empty initially -> auto-resolved via /api/v1/projects/remotes
+        default_branch: 'main',
+        setup_script: '',
+        agent_id: 'agent-1',
+        default_provider: 'claude',
+        created_at: '2026-01-01T00:00:00Z',
+        updated_at: '2026-01-01T00:00:00Z',
+      },
+      {
+        id: 'proj-other',
+        name: 'other-repo',
+        description: 'Unselected',
+        repo_path: '/workspace/other-repo',
+        repo_url: 'https://github.com/other/repo.git',
+        default_branch: 'main',
+        setup_script: '',
+        agent_id: 'agent-1',
+        default_provider: 'shell',
+        created_at: '2026-01-01T00:00:00Z',
+        updated_at: '2026-01-01T00:00:00Z',
+      },
+    ];
+
+    const multiTasks: MockTask[] = [
+      {
+        id: 't-urgent-bug',
+        project_id: 'proj-planet',
+        title: 'Critical auth crash',
+        description: 'Urgent bug on planet',
+        status: 'todo',
+        priority: 'urgent',
+        target_provider: 'agy',
+        labels: ['bug', 'security'],
+        position: 0,
+        created_at: '2026-01-01T00:00:00Z',
+        updated_at: '2026-01-01T00:00:00Z',
+      },
+      {
+        id: 't-agent-wip',
+        project_id: 'proj-agent',
+        title: 'Stream PTY resize',
+        description: 'Agent feature',
+        status: 'in_progress',
+        priority: 'medium',
+        target_provider: 'claude',
+        labels: ['feature'],
+        position: 0,
+        created_at: '2026-01-01T00:00:00Z',
+        updated_at: '2026-01-01T00:00:00Z',
+      },
+      {
+        id: 't-other-1',
+        project_id: 'proj-other',
+        title: 'Unrelated other task',
+        description: 'Should not appear when unselected',
+        status: 'todo',
+        priority: 'urgent',
+        target_provider: 'shell',
+        labels: ['bug'],
+        position: 0,
+        created_at: '2026-01-01T00:00:00Z',
+        updated_at: '2026-01-01T00:00:00Z',
+      },
+    ];
+
+    const savedWorkspaces: MockKanbanWorkspace[] = [];
+    const createdPayloads: any[] = [];
+
+    await page.route('**/api/v1/auth/config', (route) =>
+      route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(mockAuthConfig) })
+    );
+    await page.route('**/api/v1/auth/me', (route) =>
+      route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ user: mockUser, has_password: true }) })
+    );
+    await page.routeWebSocket('**/api/v1/ws**', () => {});
+    await page.route('**/api/v1/projects/remotes', async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          remotes: {
+            'proj-planet': {
+              project_id: 'proj-planet',
+              project_name: 'vibe-planet',
+              remote_name: 'origin',
+              repo_url: 'https://github.com/elda27/vibe-planet.git',
+              github_repo: 'elda27/vibe-planet',
+              source: 'project',
+            },
+            'proj-agent': {
+              project_id: 'proj-agent',
+              project_name: 'vibe-agent',
+              remote_name: 'origin',
+              repo_url: 'git@github.com:elda27/vibe-agent.git',
+              github_repo: 'elda27/vibe-agent',
+              source: 'git_remote',
+            },
+          },
+        }),
+      });
+    });
+    await page.route('**/api/v1/projects', (route) =>
+      route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ projects: multiProjects }) })
+    );
+    await page.route('**/api/v1/agents', (route) =>
+      route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ agents: [mockAgent], releases: [] }) })
+    );
+    await page.route('**/api/v1/workspaces', (route) =>
+      route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ workspaces: [] }) })
+    );
+    await page.route('**/api/v1/sessions', (route) =>
+      route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ sessions: [] }) })
+    );
+    await page.route('**/api/v1/local-history**', (route) =>
+      route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ sessions: [], errors: [] }) })
+    );
+    await page.route('**/api/v1/kanban/workspaces', async (route) => {
+      if (route.request().method() === 'POST') {
+        const body = route.request().postDataJSON();
+        createdPayloads.push(body);
+        const created: MockKanbanWorkspace = {
+          id: 'kw-vibe-suite',
+          project_id: '',
+          project_ids: body.project_ids || [],
+          project_cel: body.project_cel || '',
+          name: body.name,
+          description: body.description || '',
+          github_repo: body.github_repo || '',
+          filter_cel: body.filter_cel || '',
+          group_by_parent: Boolean(body.group_by_parent),
+          columns: body.columns || [],
+          position: 0,
+          created_at: '2026-01-02T00:00:00Z',
+          updated_at: '2026-01-02T00:00:00Z',
+        };
+        savedWorkspaces.push(created);
+        await route.fulfill({ status: 201, contentType: 'application/json', body: JSON.stringify(created) });
+        return;
+      }
+      await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ workspaces: savedWorkspaces }) });
+    });
+    await page.route('**/api/v1/tasks', (route) =>
+      route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ tasks: multiTasks }) })
+    );
+
+    await page.goto('/#kanban');
+    await page.getByTestId('kanban-new-workspace-btn').click();
+    await expect(page.getByTestId('kanban-workspace-modal')).toBeVisible();
+
+    // 1. Verify CEL docs link exists and points to /docs/cel.html (and loads 200)
+    const docsLink = page.getByTestId('cel-docs-link');
+    await expect(docsLink).toBeVisible();
+    await expect(docsLink).toHaveAttribute('href', '/docs/cel.html');
+    const docsResp = await page.request.get('/docs/cel.html');
+    expect(docsResp.status()).toBe(200);
+    expect(await docsResp.text()).toContain('CEL 式リファレンス');
+
+    // 2. Verify default columns have pre-filled CEL expressions
+    await expect(page.getByTestId('workspace-col-cel-backlog')).toHaveValue('status == "backlog"');
+    await expect(page.getByTestId('workspace-col-cel-todo')).toHaveValue('status == "todo"');
+    await expect(page.getByTestId('workspace-col-cel-in_progress')).toHaveValue('status == "in_progress"');
+    await expect(page.getByTestId('workspace-col-cel-in_review')).toHaveValue('status == "in_review"');
+    await expect(page.getByTestId('workspace-col-cel-done')).toHaveValue('status == "done"');
+
+    // 3. Multi-select two projects (vibe-planet and vibe-agent)
+    await page.getByTestId('workspace-name-input').fill('Vibe Suite');
+    await page.getByTestId('workspace-project-checkbox-proj-planet').check();
+    await page.getByTestId('workspace-project-checkbox-proj-agent').check();
+
+    // 4. Verify auto-resolved default remotes for both selected projects (and NOT unselected proj-other)
+    const remotesBox = page.getByTestId('workspace-auto-remotes');
+    await expect(remotesBox).toContainText('elda27/vibe-planet');
+    await expect(remotesBox).toContainText('elda27/vibe-agent');
+    await expect(remotesBox).not.toContainText('other/repo');
+
+    // 5. Delete default columns (backlog, todo, in_review, done) leaving in_progress, then add custom CEL column
+    await page.getByTestId('workspace-col-delete-backlog').click();
+    await page.getByTestId('workspace-col-delete-todo').click();
+    await page.getByTestId('workspace-col-delete-in_review').click();
+    await page.getByTestId('workspace-col-delete-done').click();
+    await expect(page.getByTestId('workspace-col-row-backlog')).toHaveCount(0);
+    await expect(page.getByTestId('workspace-col-row-done')).toHaveCount(0);
+
+    // Add a custom column with CEL validation test
+    await page.getByTestId('workspace-add-col-btn').click();
+    await page.getByTestId('workspace-col-label-custom_1').fill('Urgent Bugs');
+    await page.getByTestId('workspace-col-cel-custom_1').fill('priority ==');
+    await expect(page.getByTestId('workspace-col-cel-error-custom_1')).toBeVisible();
+    await expect(page.getByTestId('workspace-save-btn')).toBeDisabled();
+
+    await page.getByTestId('workspace-col-cel-custom_1').fill('priority == "urgent" && "bug" in labels');
+    await expect(page.getByTestId('workspace-col-cel-error-custom_1')).toHaveCount(0);
+    await expect(page.getByTestId('workspace-save-btn')).toBeEnabled();
+
+    await page.getByTestId('workspace-save-btn').click();
+    await expect(page.getByTestId('kanban-workspace-modal')).toHaveCount(0);
+
+    // 6. Verify saved payload
+    await expect.poll(() => createdPayloads.length).toBe(1);
+    expect(createdPayloads[0].project_ids).toEqual(['proj-planet', 'proj-agent']);
+    expect(createdPayloads[0].github_repo).toBe('elda27/vibe-planet');
+    expect(createdPayloads[0].columns).toEqual([
+      { id: 'in_progress', label: 'In Progress', cel: 'status == "in_progress"', hidden: false },
+      { id: 'custom_1', label: 'Urgent Bugs', cel: 'priority == "urgent" && "bug" in labels', hidden: false },
+    ]);
+
+    // 7. Verify board renders ONLY those 2 columns and routes tasks by each column's CEL
+    await expect(page.getByTestId('kanban-col-backlog')).toHaveCount(0);
+    await expect(page.getByTestId('kanban-col-done')).toHaveCount(0);
+    await expect(page.getByTestId('kanban-col-in_progress')).toContainText('Stream PTY resize');
+    await expect(page.getByTestId('kanban-col-custom_1')).toContainText('Urgent Bugs');
+    await expect(page.getByTestId('kanban-col-custom_1')).toContainText('Critical auth crash');
+    // Unselected project's task must not appear even though it matches urgent + bug
+    await expect(page.getByText('Unrelated other task')).toHaveCount(0);
   });
 });

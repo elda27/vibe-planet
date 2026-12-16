@@ -366,4 +366,240 @@ test.describe('Chat code review (Apply / Revert / Highlighted Diff) & User Revie
     expect(savedPayload.review.custom_deny_patterns).toEqual(['*.secret.local']);
     await expect(page.getByText(/保存しました/)).toBeVisible();
   });
+
+  test('infers multiple repositories from write-only tool calls in a non-git parent workDir and operates per repo', async ({
+    page,
+  }) => {
+    await setupBaseMocks(page);
+
+    const session = {
+      id: 'sess-multi-repo-1',
+      agent_id: 'agent-1',
+      provider: 'agy',
+      model: 'gemini-4-neon',
+      title: 'Fix alpha and beta together',
+      prompt: 'Fix both repos',
+      work_dir: '/home/dev/workspace',
+      status: 'completed',
+      created_at: '2026-06-01T11:00:00Z',
+      updated_at: '2026-06-01T11:05:00Z',
+    };
+
+    let alphaFiles = [
+      {
+        path: 'src/app.ts',
+        status: 'modified',
+        staged: false,
+        unstaged: true,
+        is_new: false,
+        additions: 1,
+        deletions: 1,
+        patch: 'diff --git a/src/app.ts b/src/app.ts\n--- a/src/app.ts\n+++ b/src/app.ts\n@@ -1 +1 @@\n-old\n+new\n',
+      },
+      {
+        path: 'src/unrelated.ts',
+        status: 'modified',
+        staged: false,
+        unstaged: true,
+        is_new: false,
+        additions: 2,
+        deletions: 0,
+        patch: 'diff --git a/src/unrelated.ts b/src/unrelated.ts\n--- a/src/unrelated.ts\n+++ b/src/unrelated.ts\n@@ -1 +1,3 @@\n keep\n+a\n+b\n',
+      },
+    ];
+    let betaFiles = [
+      {
+        path: 'cmd/main.go',
+        status: 'untracked',
+        staged: false,
+        unstaged: true,
+        is_new: true,
+        additions: 2,
+        deletions: 0,
+        patch: 'diff --git a/cmd/main.go b/cmd/main.go\nnew file mode 100644\n--- /dev/null\n+++ b/cmd/main.go\n@@ -0,0 +1,2 @@\n+package main\n+func main() {}\n',
+      },
+    ];
+
+    const seenTouchedPaths: string[][] = [];
+    const applyRequests: any[] = [];
+    const revertRequests: any[] = [];
+
+    await page.route('**/api/v1/sessions', (route) =>
+      route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ sessions: [session] }) })
+    );
+    await page.route('**/api/v1/sessions/sess-multi-repo-1/events**', (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          events: [
+            {
+              id: 1,
+              session_id: 'sess-multi-repo-1',
+              kind: 'user_prompt',
+              payload: { text: 'Fix both repos' },
+              created_at: '2026-06-01T11:00:00Z',
+            },
+            {
+              id: 2,
+              session_id: 'sess-multi-repo-1',
+              kind: 'tool_call',
+              payload: {
+                tool: 'read_file',
+                kind: 'read',
+                command: '/home/dev/workspace/repo-readonly/secret.ts',
+                paths: ['/home/dev/workspace/repo-readonly/secret.ts'],
+              },
+              created_at: '2026-06-01T11:00:05Z',
+            },
+            {
+              id: 3,
+              session_id: 'sess-multi-repo-1',
+              kind: 'tool_call',
+              payload: {
+                tool: 'edit_file',
+                kind: 'edit',
+                command: '/home/dev/workspace/repo-alpha/src/app.ts',
+                paths: ['/home/dev/workspace/repo-alpha/src/app.ts'],
+              },
+              created_at: '2026-06-01T11:00:10Z',
+            },
+            {
+              id: 4,
+              session_id: 'sess-multi-repo-1',
+              kind: 'tool_call',
+              payload: {
+                tool: 'write_file',
+                kind: 'edit',
+                command: '{"Path":"repo-beta/cmd/main.go","Content":"package main"}',
+              },
+              created_at: '2026-06-01T11:00:15Z',
+            },
+            {
+              id: 5,
+              session_id: 'sess-multi-repo-1',
+              kind: 'assistant_message',
+              payload: { text: 'Updated both repositories.' },
+              created_at: '2026-06-01T11:00:20Z',
+            },
+          ],
+        }),
+      })
+    );
+    await page.route('**/api/v1/settings/user', (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ review: defaultUserReviewSettings, presets: mockPresets }),
+      })
+    );
+    await page.route('**/api/v1/agents/agent-1/git/changes**', (route) => {
+      const url = new URL(route.request().url());
+      const touched = url.searchParams.getAll('touched_path');
+      seenTouchedPaths.push(touched);
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          is_git_repo: true,
+          repo_root: '/home/dev/workspace/repo-alpha',
+          branch: 'main',
+          files: alphaFiles,
+          repos: [
+            {
+              is_git_repo: true,
+              repo_root: '/home/dev/workspace/repo-alpha',
+              branch: 'main',
+              files: alphaFiles,
+            },
+            {
+              is_git_repo: true,
+              repo_root: '/home/dev/workspace/repo-beta',
+              branch: 'feat/beta',
+              files: betaFiles,
+            },
+          ],
+        }),
+      });
+    });
+    await page.route('**/api/v1/agents/agent-1/git/apply', async (route) => {
+      const body = route.request().postDataJSON();
+      applyRequests.push(body);
+      if (body.work_dir === '/home/dev/workspace/repo-alpha') {
+        alphaFiles = alphaFiles.filter((f) => !(body.paths || []).includes(f.path));
+      } else if (body.work_dir === '/home/dev/workspace/repo-beta') {
+        betaFiles = betaFiles.filter((f) => !(body.paths || []).includes(f.path));
+      }
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          applied_paths: body.paths || [],
+          committed: true,
+          commit_hash: 'def5678',
+          blocked_files: [],
+        }),
+      });
+    });
+    await page.route('**/api/v1/agents/agent-1/git/revert', async (route) => {
+      const body = route.request().postDataJSON();
+      revertRequests.push(body);
+      if (body.work_dir === '/home/dev/workspace/repo-beta') {
+        betaFiles = betaFiles.filter((f) => !(body.paths || []).includes(f.path));
+      }
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ reverted_paths: body.paths || [] }),
+      });
+    });
+
+    await page.goto('/#chat/s/sess-multi-repo-1');
+
+    // WorkDir chip is prominently visible in the conversation header
+    const workdirChip = page.getByTestId('conversation-workdir');
+    await expect(workdirChip).toBeVisible();
+    await expect(workdirChip).toHaveAttribute('title', '/home/dev/workspace');
+
+    // Review panel infers both repos and excludes read_file repo
+    const reviewPanel = page.getByTestId('chat-review-panel');
+    await expect(reviewPanel).toBeVisible();
+    await expect(reviewPanel.getByTestId('review-multi-repo-badge')).toContainText('2 repos');
+
+    const latestTouched = seenTouchedPaths[seenTouchedPaths.length - 1] || [];
+    expect(latestTouched).toContain('/home/dev/workspace/repo-alpha/src');
+    expect(latestTouched).toContain('/home/dev/workspace/repo-beta/cmd');
+    expect(latestTouched.some((p) => p.includes('repo-readonly'))).toBe(false);
+
+    // Default session-scoped filter shows only files written in this conversation
+    const alphaSection = reviewPanel.getByTestId('review-repo-section-repo-alpha');
+    const betaSection = reviewPanel.getByTestId('review-repo-section-repo-beta');
+    await expect(alphaSection.getByText('src/app.ts')).toBeVisible();
+    await expect(alphaSection.getByText('src/unrelated.ts')).toBeHidden();
+    await expect(betaSection.getByText('cmd/main.go')).toBeVisible();
+
+    // Switching scope to "all" reveals unrelated dirty files in repo-alpha
+    await reviewPanel.getByTestId('review-scope-all').click();
+    await expect(alphaSection.getByText('src/unrelated.ts')).toBeVisible();
+    await reviewPanel.getByTestId('review-scope-session').click();
+    await expect(alphaSection.getByText('src/unrelated.ts')).toBeHidden();
+
+    // Apply only repo-alpha via its per-repo Apply button
+    await alphaSection.getByRole('button', { name: 'Apply Repo' }).click();
+    await expect.poll(() => applyRequests.length).toBe(1);
+    expect(applyRequests[0]).toEqual({
+      work_dir: '/home/dev/workspace/repo-alpha',
+      paths: ['src/app.ts'],
+    });
+    await expect(reviewPanel.getByText(/\[repo-alpha\].*def5678/)).toBeVisible();
+
+    // Revert remaining file in repo-beta using its own work_dir
+    const betaRow = reviewPanel.getByTestId('review-file-row-cmd/main.go');
+    await betaRow.getByRole('button', { name: 'Revert' }).click();
+    await expect.poll(() => revertRequests.length).toBe(1);
+    expect(revertRequests[0]).toEqual({
+      work_dir: '/home/dev/workspace/repo-beta',
+      paths: ['cmd/main.go'],
+    });
+  });
 });

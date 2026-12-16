@@ -35,6 +35,19 @@ import { LoginPage } from './pages/LoginPage';
 import { SettingsPage, SettingsTab, VALID_SETTINGS_TABS } from './pages/SettingsPage';
 import { ShellLaunchRequest, ShellPage } from './pages/ShellPage';
 import { ScrollDirection, ScrollDirectionTracker } from './utils/scrollDirection';
+import {
+  UnreadConversationMap,
+  clearUnreadForSelection,
+  clearUnreadForSession,
+  countUnreadConversations,
+  enrichAndPruneUnread,
+  isActiveSessionStatus,
+  isCompletionStatus,
+  isSelectionViewingSession,
+  markSessionUnread,
+  readUnreadConversations,
+  saveUnreadConversations,
+} from './utils/unreadConversations';
 
 type View = 'chat' | 'shell' | 'kanban' | 'agents' | 'settings';
 
@@ -42,6 +55,19 @@ interface RouteState {
   view: View;
   chatSelection: ChatSelection;
   settingsTab?: SettingsTab;
+  commandPalette?: boolean;
+}
+
+type DeferredAfterPalettePop =
+  | { type: 'openPalette' }
+  | { type: 'navigate'; view: View; chatSelection: ChatSelection; replace: boolean; settingsTab?: SettingsTab };
+
+function sameChatSelection(a: ChatSelection, b: ChatSelection): boolean {
+  if (a === b) return true;
+  if (!a || !b || a.source !== b.source) return false;
+  if (a.source === 'managed' && b.source === 'managed') return a.id === b.id;
+  if (a.source === 'local' && b.source === 'local') return a.agentId === b.agentId && a.id === b.id;
+  return false;
 }
 
 const VALID_VIEWS = new Set<View>(['chat', 'shell', 'kanban', 'agents', 'settings']);
@@ -137,16 +163,182 @@ export function App() {
   const [localLoading, setLocalLoading] = useState(false);
   const [localErrors, setLocalErrors] = useState<string[]>([]);
 
-  const [selectedProjectId, setSelectedProjectId] = useState('');
+  const [selectedKanbanWorkspaceId, setSelectedKanbanWorkspaceId] = useState('');
   const [selectedTask, setSelectedTask] = useState<Task | null>(null);
   const [liveEvents, setLiveEvents] = useState<LiveEvent[]>([]);
   const [wsConnected, setWsConnected] = useState(true);
   const [syncGeneration, setSyncGeneration] = useState(0);
+  const [unreadConversations, setUnreadConversations] = useState<UnreadConversationMap>({});
+  const [unreadOwnerId, setUnreadOwnerId] = useState<string | null>(null);
   const appBarVisibleRef = useRef(true);
   const appBarTransitionUntilRef = useRef(0);
   const eventSeqRef = useRef(0);
   const sessionsReqSeqRef = useRef(0);
   const localInFlightRef = useRef(false);
+  const viewRef = useRef<View>(view);
+  viewRef.current = view;
+  const chatSelectionRef = useRef<ChatSelection>(chatSelection);
+  chatSelectionRef.current = chatSelection;
+  const settingsTabRef = useRef<SettingsTab>(settingsTab);
+  settingsTabRef.current = settingsTab;
+  const paletteOpenRef = useRef(paletteOpen);
+  paletteOpenRef.current = paletteOpen;
+  const paletteHistoryPushedRef = useRef(false);
+  const pendingPalettePopRef = useRef(false);
+  const deferredAfterPalettePopRef = useRef<DeferredAfterPalettePop | null>(null);
+  const sessionsRef = useRef<AgentSession[]>(sessions);
+  sessionsRef.current = sessions;
+  const localSessionsRef = useRef<LocalHistorySession[]>(localSessions);
+  localSessionsRef.current = localSessions;
+  const sessionsHydratedRef = useRef(false);
+  const hydratedAtMsRef = useRef(0);
+  const prevSessionStatusRef = useRef<Map<string, string>>(new Map());
+  const prevServerUpdatedAtRef = useRef<Map<string, string>>(new Map());
+  const lastReadAtRef = useRef<Map<string, number>>(new Map());
+
+  const isTabVisible = () => typeof document === 'undefined' || document.visibilityState !== 'hidden';
+
+  const recordSessionReadNow = useCallback((sessionId: string) => {
+    if (!sessionId) return;
+    lastReadAtRef.current.set(sessionId, Date.now());
+  }, []);
+
+  const markViewingSelectionRead = useCallback(
+    (
+      targetView: View,
+      targetSelection: ChatSelection,
+      sessList: AgentSession[],
+      localList: LocalHistorySession[]
+    ) => {
+      if (targetView !== 'chat' || !targetSelection || !isTabVisible()) return;
+      const now = Date.now();
+      if (targetSelection.source === 'managed') {
+        lastReadAtRef.current.set(targetSelection.id, now);
+        const matched = sessList.find((s) => s.id === targetSelection.id);
+        if (matched?.external_session_id) {
+          for (const s of sessList) {
+            if (s.agent_id === matched.agent_id && s.external_session_id === matched.external_session_id) {
+              lastReadAtRef.current.set(s.id, now);
+            }
+          }
+        }
+      } else {
+        const localMatch = localList.find(
+          (ls) => ls.agent_id === targetSelection.agentId && ls.id === targetSelection.id
+        );
+        const targetExt = localMatch?.external_session_id || targetSelection.id;
+        for (const s of sessList) {
+          if (s.agent_id === targetSelection.agentId && s.external_session_id && s.external_session_id === targetExt) {
+            lastReadAtRef.current.set(s.id, now);
+          }
+        }
+      }
+      setUnreadConversations((prev) => clearUnreadForSelection(prev, targetSelection, sessList, localList));
+    },
+    []
+  );
+
+  const reconcileSessionsSnapshot = useCallback(
+    (nextSessions: AgentSession[]) => {
+      const wasHydrated = sessionsHydratedRef.current;
+      if (!wasHydrated) {
+        sessionsHydratedRef.current = true;
+        hydratedAtMsRef.current = Date.now();
+        for (const s of nextSessions) {
+          if (!prevSessionStatusRef.current.has(s.id)) {
+            prevSessionStatusRef.current.set(s.id, s.status);
+          }
+          if (s.updated_at) {
+            prevServerUpdatedAtRef.current.set(s.id, s.updated_at);
+          }
+        }
+        setUnreadConversations((prev) => {
+          const enriched = enrichAndPruneUnread(prev, nextSessions, localSessionsRef.current, true);
+          if (viewRef.current === 'chat' && chatSelectionRef.current && isTabVisible()) {
+            return clearUnreadForSelection(enriched, chatSelectionRef.current, nextSessions, localSessionsRef.current);
+          }
+          return enriched;
+        });
+        return;
+      }
+
+      const newlyCompleted: AgentSession[] = [];
+      const newlyActive: AgentSession[] = [];
+
+      for (const s of nextSessions) {
+        const prevStatus = prevSessionStatusRef.current.get(s.id);
+        const prevUpdated = prevServerUpdatedAtRef.current.get(s.id);
+        prevSessionStatusRef.current.set(s.id, s.status);
+        if (s.updated_at) {
+          prevServerUpdatedAtRef.current.set(s.id, s.updated_at);
+        }
+
+        if (isActiveSessionStatus(s.status)) {
+          newlyActive.push(s);
+          continue;
+        }
+        if (!isCompletionStatus(s.status)) continue;
+
+        const transitionedFromActive = isActiveSessionStatus(prevStatus);
+        const updatedMs = s.updated_at ? Date.parse(s.updated_at) : NaN;
+        const prevUpdatedMs = prevUpdated ? Date.parse(prevUpdated) : NaN;
+        const lastReadMs = lastReadAtRef.current.get(s.id) || 0;
+        const newSinceHydration =
+          !prevStatus && !Number.isNaN(updatedMs) && updatedMs >= hydratedAtMsRef.current - 10_000;
+        const completedAgainBetweenPolls = Boolean(
+          prevStatus &&
+            !transitionedFromActive &&
+            !Number.isNaN(updatedMs) &&
+            !Number.isNaN(prevUpdatedMs) &&
+            updatedMs > prevUpdatedMs &&
+            updatedMs > lastReadMs + 5_000
+        );
+
+        if (transitionedFromActive || newSinceHydration || completedAgainBetweenPolls) {
+          const viewing = isSelectionViewingSession(
+            viewRef.current,
+            chatSelectionRef.current,
+            s,
+            nextSessions,
+            localSessionsRef.current,
+            isTabVisible()
+          );
+          if (viewing) {
+            recordSessionReadNow(s.id);
+          } else {
+            newlyCompleted.push(s);
+          }
+        }
+      }
+
+      setUnreadConversations((prev) => {
+        let next = prev;
+        for (const s of newlyActive) {
+          next = clearUnreadForSession(next, s);
+        }
+        for (const s of newlyCompleted) {
+          if (!isCompletionStatus(s.status)) continue;
+          next = markSessionUnread(next, {
+            sessionId: s.id,
+            status: s.status,
+            completedAt: s.updated_at || new Date().toISOString(),
+            agentId: s.agent_id,
+            externalSessionId: s.external_session_id,
+          });
+        }
+        return enrichAndPruneUnread(next, nextSessions, localSessionsRef.current, true);
+      });
+    },
+    [recordSessionReadNow]
+  );
+
+  const handleMarkAllRead = useCallback(() => {
+    const now = Date.now();
+    for (const s of sessionsRef.current) {
+      lastReadAtRef.current.set(s.id, now);
+    }
+    setUnreadConversations({});
+  }, []);
 
   const setAppBarVisibleImmediate = useCallback((visible: boolean) => {
     appBarVisibleRef.current = visible;
@@ -172,10 +364,54 @@ export function App() {
     setAppBarVisible(nextVisible);
   }, []);
 
+  const pushPaletteHistoryEntry = useCallback(() => {
+    if (typeof window === 'undefined') return;
+    const currentView = viewRef.current;
+    const currentSelection = chatSelectionRef.current;
+    const currentTab = currentView === 'settings' ? settingsTabRef.current : undefined;
+    const currentHash = window.location.hash || buildRouteHash(currentView, currentSelection, currentTab);
+    const paletteState: RouteState = {
+      view: currentView,
+      chatSelection: currentSelection,
+      settingsTab: currentTab,
+      commandPalette: true,
+    };
+    window.history.pushState(paletteState, '', currentHash);
+    paletteHistoryPushedRef.current = true;
+  }, []);
+
+  const openPalette = useCallback(() => {
+    if (paletteOpenRef.current) return;
+    paletteOpenRef.current = true;
+    setPaletteOpen(true);
+    if (pendingPalettePopRef.current) {
+      deferredAfterPalettePopRef.current = { type: 'openPalette' };
+      return;
+    }
+    pushPaletteHistoryEntry();
+  }, [pushPaletteHistoryEntry]);
+
+  const closePalette = useCallback(() => {
+    if (!paletteOpenRef.current && !paletteHistoryPushedRef.current) return;
+    paletteOpenRef.current = false;
+    setPaletteOpen(false);
+    if (deferredAfterPalettePopRef.current?.type === 'openPalette') {
+      deferredAfterPalettePopRef.current = null;
+      return;
+    }
+    if (paletteHistoryPushedRef.current) {
+      paletteHistoryPushedRef.current = false;
+      if (typeof window !== 'undefined' && (window.history.state as RouteState | null)?.commandPalette) {
+        pendingPalettePopRef.current = true;
+        window.history.back();
+      }
+    }
+  }, []);
+
   // Push browser history entries so mobile/browser Back button returns to previous view/conversation
   const navigateTo = useCallback(
     (nextView: View, nextSelection: ChatSelection = null, replace = false, nextSettingsTab?: SettingsTab) => {
-      const resolvedTab = nextView === 'settings' ? nextSettingsTab || settingsTab : undefined;
+      const resolvedTab = nextView === 'settings' ? nextSettingsTab || settingsTabRef.current : undefined;
       const nextHash = buildRouteHash(nextView, nextSelection, resolvedTab);
       if (nextView === 'shell') {
         setShellMounted(true);
@@ -186,41 +422,117 @@ export function App() {
         setSettingsTab(resolvedTab);
       }
       setAppBarVisibleImmediate(true);
+
+      const wasPaletteOpen = paletteOpenRef.current;
+      const wasPaletteHistoryPushed = paletteHistoryPushedRef.current;
+      if (wasPaletteOpen) {
+        paletteOpenRef.current = false;
+        setPaletteOpen(false);
+      }
+      if (wasPaletteHistoryPushed) {
+        paletteHistoryPushedRef.current = false;
+      }
+
       if (typeof window !== 'undefined') {
+        if (pendingPalettePopRef.current) {
+          deferredAfterPalettePopRef.current = {
+            type: 'navigate',
+            view: nextView,
+            chatSelection: nextSelection,
+            replace,
+            settingsTab: resolvedTab,
+          };
+          return;
+        }
         const state: RouteState = { view: nextView, chatSelection: nextSelection, settingsTab: resolvedTab };
-        if (replace || window.location.hash === nextHash) {
+        if (wasPaletteHistoryPushed) {
+          if (window.location.hash === nextHash) {
+            if ((window.history.state as RouteState | null)?.commandPalette) {
+              pendingPalettePopRef.current = true;
+              window.history.back();
+            } else {
+              window.history.replaceState(state, '', nextHash);
+            }
+          } else {
+            // Replace the temporary palette history entry with the destination route so Back returns
+            // directly to the previous view without reopening the command palette.
+            window.history.replaceState(state, '', nextHash);
+          }
+        } else if (replace || window.location.hash === nextHash) {
           window.history.replaceState(state, '', nextHash);
         } else {
           window.history.pushState(state, '', nextHash);
         }
       }
     },
-    [settingsTab, setAppBarVisibleImmediate]
+    [setAppBarVisibleImmediate]
   );
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
-    // Ensure initial history state is populated
+    // Ensure initial history state is populated (and strip any stale commandPalette marker on reload)
     const cur = parseRouteHash(window.location.hash);
     window.history.replaceState(cur, '', buildRouteHash(cur.view, cur.chatSelection, cur.settingsTab));
 
     const onPopState = (e: PopStateEvent) => {
+      const wasPendingPalettePop = pendingPalettePopRef.current;
+      const wasPaletteHistoryActive = paletteHistoryPushedRef.current;
+      pendingPalettePopRef.current = false;
+      paletteHistoryPushedRef.current = false;
+
+      const deferred = deferredAfterPalettePopRef.current;
+      deferredAfterPalettePopRef.current = null;
+      if (wasPendingPalettePop && deferred) {
+        if (deferred.type === 'openPalette') {
+          paletteOpenRef.current = true;
+          setPaletteOpen(true);
+          pushPaletteHistoryEntry();
+        } else if (deferred.type === 'navigate') {
+          navigateTo(deferred.view, deferred.chatSelection, deferred.replace, deferred.settingsTab);
+        }
+        return;
+      }
+
+      // Never maintain the command palette across browser Back/Forward navigation
+      paletteOpenRef.current = false;
+      setPaletteOpen(false);
+
       const st = (e.state as RouteState | null) || parseRouteHash(window.location.hash);
       const nextView = st.view || 'chat';
+      const nextSelection = st.chatSelection ?? null;
+      const nextTab = st.settingsTab;
+
+      if (st.commandPalette) {
+        window.history.replaceState(
+          { view: nextView, chatSelection: nextSelection, settingsTab: nextTab },
+          '',
+          window.location.hash || buildRouteHash(nextView, nextSelection, nextTab)
+        );
+      }
+
+      const sameRoute =
+        nextView === viewRef.current &&
+        sameChatSelection(nextSelection, chatSelectionRef.current) &&
+        (nextView !== 'settings' || !nextTab || nextTab === settingsTabRef.current);
+
+      if ((wasPendingPalettePop || wasPaletteHistoryActive) && sameRoute) {
+        return;
+      }
+
       if (nextView === 'shell') {
         setShellMounted(true);
       }
       setView(nextView);
-      setChatSelection(st.chatSelection ?? null);
-      if (st.settingsTab) {
-        setSettingsTab(st.settingsTab);
+      setChatSelection(nextSelection);
+      if (nextTab) {
+        setSettingsTab(nextTab);
       }
       setHistoryDrawerOpen(false);
       setAppBarVisibleImmediate(true);
     };
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
-  }, [setAppBarVisibleImmediate]);
+  }, [setAppBarVisibleImmediate, pushPaletteHistoryEntry, navigateTo]);
 
   // Auto-hide App Bar on scroll down / reveal on scroll up for non-chat/shell pages (window scroll)
   useEffect(() => {
@@ -254,12 +566,15 @@ export function App() {
     try {
       const s = await apiFetch<{ sessions: AgentSession[] }>('/api/v1/sessions');
       if (reqSeq === sessionsReqSeqRef.current) {
-        setSessions(s.sessions || []);
+        const nextSessions = s.sessions || [];
+        sessionsRef.current = nextSessions;
+        setSessions(nextSessions);
+        reconcileSessionsSnapshot(nextSessions);
       }
     } catch {
       // ignore if logged out or offline
     }
-  }, []);
+  }, [reconcileSessionsSnapshot]);
 
   const loadData = useCallback(async () => {
     const reqSeq = ++sessionsReqSeqRef.current;
@@ -284,12 +599,15 @@ export function App() {
       setTasks(nextTasks);
       setSelectedTask((cur) => (cur ? nextTasks.find((item) => item.id === cur.id) || cur : null));
       if (reqSeq === sessionsReqSeqRef.current) {
-        setSessions(s.sessions || []);
+        const nextSessions = s.sessions || [];
+        sessionsRef.current = nextSessions;
+        setSessions(nextSessions);
+        reconcileSessionsSnapshot(nextSessions);
       }
     } catch {
       // ignore if logged out
     }
-  }, []);
+  }, [reconcileSessionsSnapshot]);
 
   const loadLocalHistory = useCallback(async (silent = false) => {
     if (localInFlightRef.current) return;
@@ -299,8 +617,11 @@ export function App() {
     }
     try {
       const res = await apiFetch<LocalHistoryListResponse>('/api/v1/local-history?limit=80');
-      setLocalSessions(res.sessions || []);
+      const nextLocal = res.sessions || [];
+      localSessionsRef.current = nextLocal;
+      setLocalSessions(nextLocal);
       setLocalErrors(res.errors || []);
+      markViewingSelectionRead(viewRef.current, chatSelectionRef.current, sessionsRef.current, nextLocal);
     } catch {
       // ignore if offline or logged out
     } finally {
@@ -313,6 +634,7 @@ export function App() {
 
   useEffect(() => {
     return onUnauthorized(() => {
+      closePalette();
       setUser((prev) => {
         if (prev) {
           setLoginNotice('セッションの有効期限が切れました。再度ログインしてください。');
@@ -320,7 +642,7 @@ export function App() {
         return null;
       });
     });
-  }, []);
+  }, [closePalette]);
 
   const refreshAuthConfig = useCallback(async () => {
     try {
@@ -347,6 +669,37 @@ export function App() {
       })
       .finally(() => setLoading(false));
   }, []);
+
+  // Load & reset per-user unread conversation tracking
+  useEffect(() => {
+    sessionsHydratedRef.current = false;
+    hydratedAtMsRef.current = 0;
+    prevSessionStatusRef.current = new Map();
+    prevServerUpdatedAtRef.current = new Map();
+    lastReadAtRef.current = new Map();
+
+    if (!user?.id) {
+      setUnreadOwnerId(null);
+      setUnreadConversations({});
+      return;
+    }
+
+    const stored = readUnreadConversations(user.id);
+    setUnreadConversations(stored);
+    setUnreadOwnerId(user.id);
+  }, [user?.id]);
+
+  // Persist unread conversation marks to localStorage only after state has hydrated for the active user
+  useEffect(() => {
+    if (!user?.id || unreadOwnerId !== user.id) return;
+    saveUnreadConversations(unreadConversations, user.id);
+  }, [user?.id, unreadOwnerId, unreadConversations]);
+
+  // Clear unread mark immediately when the user views a conversation
+  useEffect(() => {
+    if (!user) return;
+    markViewingSelectionRead(view, chatSelection, sessions, localSessions);
+  }, [user, view, chatSelection, sessions, localSessions, markViewingSelectionRead]);
 
   useEffect(() => {
     if (!user) return;
@@ -424,28 +777,115 @@ export function App() {
             // Invalidate any earlier in-flight GET /api/v1/sessions so it cannot revert fresher WS state
             sessionsReqSeqRef.current += 1;
             const created = msg.payload as AgentSession;
-            setSessions((prev) => {
+            prevSessionStatusRef.current.set(created.id, created.status);
+            if (created.updated_at) {
+              prevServerUpdatedAtRef.current.set(created.id, created.updated_at);
+            }
+            const nextSessions = (() => {
+              const prev = sessionsRef.current;
               const idx = prev.findIndex((s) => s.id === created.id);
               if (idx >= 0) {
-                const next = [...prev];
-                next[idx] = { ...next[idx], ...created };
-                return next;
+                const copy = [...prev];
+                copy[idx] = { ...copy[idx], ...created };
+                return copy;
               }
               return [created, ...prev];
-            });
+            })();
+            sessionsRef.current = nextSessions;
+            setSessions(nextSessions);
+            if (isActiveSessionStatus(created.status)) {
+              setUnreadConversations((prev) => clearUnreadForSession(prev, created));
+            } else if (isCompletionStatus(created.status)) {
+              const completionStatus = created.status;
+              const viewing = isSelectionViewingSession(
+                viewRef.current,
+                chatSelectionRef.current,
+                created,
+                nextSessions,
+                localSessionsRef.current,
+                isTabVisible()
+              );
+              if (viewing) {
+                recordSessionReadNow(created.id);
+              } else {
+                setUnreadConversations((prev) =>
+                  markSessionUnread(prev, {
+                    sessionId: created.id,
+                    status: completionStatus,
+                    completedAt: created.updated_at || new Date().toISOString(),
+                    agentId: created.agent_id,
+                    externalSessionId: created.external_session_id,
+                  })
+                );
+              }
+            }
             scheduleSessionsSync();
           } else if (msg.type === 'session.updated' && msg.payload?.id) {
             sessionsReqSeqRef.current += 1;
             const updated = msg.payload as AgentSession;
-            setSessions((prev) => {
+            const prevStatus = prevSessionStatusRef.current.get(updated.id);
+            const prevUpdated = prevServerUpdatedAtRef.current.get(updated.id);
+            prevSessionStatusRef.current.set(updated.id, updated.status);
+            if (updated.updated_at) {
+              prevServerUpdatedAtRef.current.set(updated.id, updated.updated_at);
+            }
+            const nextSessions = (() => {
+              const prev = sessionsRef.current;
               const idx = prev.findIndex((s) => s.id === updated.id);
               if (idx >= 0) {
-                const next = [...prev];
-                next[idx] = { ...next[idx], ...updated };
-                return next;
+                const copy = [...prev];
+                copy[idx] = { ...copy[idx], ...updated };
+                return copy;
               }
               return [updated, ...prev];
-            });
+            })();
+            sessionsRef.current = nextSessions;
+            setSessions(nextSessions);
+            if (isActiveSessionStatus(updated.status)) {
+              setUnreadConversations((prev) => clearUnreadForSession(prev, updated));
+            } else if (isCompletionStatus(updated.status)) {
+              const completionStatus = updated.status;
+              const transitionedFromActive = isActiveSessionStatus(prevStatus);
+              const updatedMs = updated.updated_at ? Date.parse(updated.updated_at) : NaN;
+              const prevUpdatedMs = prevUpdated ? Date.parse(prevUpdated) : NaN;
+              const lastReadMs = lastReadAtRef.current.get(updated.id) || 0;
+              const completedAgain = Boolean(
+                prevStatus &&
+                  !transitionedFromActive &&
+                  !Number.isNaN(updatedMs) &&
+                  !Number.isNaN(prevUpdatedMs) &&
+                  updatedMs > prevUpdatedMs &&
+                  updatedMs > lastReadMs + 5_000
+              );
+              if (transitionedFromActive || completedAgain) {
+                const viewing = isSelectionViewingSession(
+                  viewRef.current,
+                  chatSelectionRef.current,
+                  updated,
+                  nextSessions,
+                  localSessionsRef.current,
+                  isTabVisible()
+                );
+                if (viewing) {
+                  recordSessionReadNow(updated.id);
+                  setUnreadConversations((prev) => clearUnreadForSession(prev, updated));
+                } else {
+                  setUnreadConversations((prev) =>
+                    markSessionUnread(prev, {
+                      sessionId: updated.id,
+                      status: completionStatus,
+                      completedAt: updated.updated_at || new Date().toISOString(),
+                      agentId: updated.agent_id,
+                      externalSessionId: updated.external_session_id,
+                    })
+                  );
+                }
+              } else {
+                setUnreadConversations((prev) =>
+                  enrichAndPruneUnread(prev, nextSessions, localSessionsRef.current, sessionsHydratedRef.current)
+                );
+              }
+            }
             scheduleSessionsSync();
             scheduleLocalSync();
           } else if (msg.type === 'session.status' && msg.payload?.session_id) {
@@ -453,12 +893,46 @@ export function App() {
             const sid = String(msg.payload.session_id);
             const nextStatus = String(msg.payload.status || '');
             const nowISO = new Date().toISOString();
+            const existing = sessionsRef.current.find((s) => s.id === sid);
             if (nextStatus) {
-              setSessions((prev) =>
-                prev.map((s) =>
-                  s.id === sid ? { ...s, status: nextStatus, updated_at: nowISO } : s
-                )
+              prevSessionStatusRef.current.set(sid, nextStatus);
+              const nextSessions = sessionsRef.current.map((s) =>
+                s.id === sid ? { ...s, status: nextStatus, updated_at: nowISO } : s
               );
+              sessionsRef.current = nextSessions;
+              setSessions(nextSessions);
+
+              const sessionInfo = {
+                id: sid,
+                agent_id: existing?.agent_id,
+                external_session_id: existing?.external_session_id,
+              };
+              if (isActiveSessionStatus(nextStatus)) {
+                setUnreadConversations((prev) => clearUnreadForSession(prev, sessionInfo));
+              } else if (isCompletionStatus(nextStatus)) {
+                const viewing = isSelectionViewingSession(
+                  viewRef.current,
+                  chatSelectionRef.current,
+                  sessionInfo,
+                  nextSessions,
+                  localSessionsRef.current,
+                  isTabVisible()
+                );
+                if (viewing) {
+                  recordSessionReadNow(sid);
+                  setUnreadConversations((prev) => clearUnreadForSession(prev, sessionInfo));
+                } else {
+                  setUnreadConversations((prev) =>
+                    markSessionUnread(prev, {
+                      sessionId: sid,
+                      status: nextStatus,
+                      completedAt: nowISO,
+                      agentId: existing?.agent_id,
+                      externalSessionId: existing?.external_session_id,
+                    })
+                  );
+                }
+              }
             }
             scheduleSessionsSync();
             if (
@@ -535,6 +1009,12 @@ export function App() {
 
     const handleResumeSync = () => {
       if (disposed || document.visibilityState === 'hidden') return;
+      markViewingSelectionRead(
+        viewRef.current,
+        chatSelectionRef.current,
+        sessionsRef.current,
+        localSessionsRef.current
+      );
       if (!ws || (ws.readyState !== WebSocket.OPEN && ws.readyState !== WebSocket.CONNECTING)) {
         backoffMs = 1000;
         connect();
@@ -565,7 +1045,7 @@ export function App() {
         ws.close();
       }
     };
-  }, [user, loadData, loadSessionsOnly, loadLocalHistory]);
+  }, [user, loadData, loadSessionsOnly, loadLocalHistory, markViewingSelectionRead, recordSessionReadNow]);
 
   // Silently refresh conversation status & local CLI history when history drawer opens
   useEffect(() => {
@@ -593,6 +1073,7 @@ export function App() {
 
   // Global Cmd/Ctrl+K shortcut (preserve Ctrl+K inside xterm terminals for shell kill-to-end-of-line)
   useEffect(() => {
+    if (!user) return;
     const onKey = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         const activeEl = document.activeElement as HTMLElement | null;
@@ -600,14 +1081,18 @@ export function App() {
           return;
         }
         e.preventDefault();
-        setPaletteOpen((v) => !v);
-      } else if (e.key === 'Escape') {
-        setPaletteOpen(false);
+        if (paletteOpenRef.current) {
+          closePalette();
+        } else {
+          openPalette();
+        }
+      } else if (e.key === 'Escape' && paletteOpenRef.current) {
+        closePalette();
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, []);
+  }, [user, openPalette, closePalette]);
 
   const openShellForAgent = useCallback(
     (agent: Agent) => {
@@ -625,6 +1110,7 @@ export function App() {
 
   const handleLogout = async () => {
     await apiFetch('/api/v1/auth/logout', { method: 'POST' }).catch(() => {});
+    closePalette();
     setUser(null);
     setSelectedTask(null);
     setChatSelection(null);
@@ -665,6 +1151,7 @@ export function App() {
   const runningSessionsCount = sessions.filter(
     (s) => s.status === 'running' || s.status === 'waiting_permission'
   ).length;
+  const unreadConversationsCount = countUnreadConversations(unreadConversations, sessions, localSessions);
   const totalConversations = sessions.length + localSessions.length;
 
   const isFixedViewportView = view === 'chat' || view === 'shell';
@@ -710,9 +1197,16 @@ export function App() {
             <span className="w-[3em] text-center text-[10px] rounded-full bg-slate-800 text-slate-300 font-mono">
               {totalConversations}
             </span>
-            {runningSessionsCount > 0 && (
+            {unreadConversationsCount > 0 ? (
+              <span
+                data-testid="history-unread-dot"
+                title={`処理完了の未読会話が ${unreadConversationsCount} 件あります`}
+                aria-label={`未読 ${unreadConversationsCount} 件`}
+                className="absolute -right-0.5 -top-0.5 w-2.5 h-2.5 rounded-full bg-sky-400 ring-2 ring-slate-950 shadow-[0_0_8px_rgba(56,189,248,0.7)]"
+              />
+            ) : runningSessionsCount > 0 ? (
               <span className="absolute right-0.5 top-0.5 w-1.5 h-1.5 rounded-full bg-indigo-400" />
-            )}
+            ) : null}
           </button>
 
           <button
@@ -742,7 +1236,9 @@ export function App() {
                 title={
                   id === 'agents' && updatableAgentsCount > 0
                     ? `${label} (${updatableAgentsCount} 件の更新あり)`
-                    : label
+                    : id === 'chat' && unreadConversationsCount > 0
+                      ? `${label} (${unreadConversationsCount} 件の未読完了あり)`
+                      : label
                 }
                 className={`inline-flex items-center gap-1.5 px-2 sm:px-3 py-1.5 rounded-lg transition shrink-0 ${id === 'chat' ? 'lg:min-w-24' : ''} ${
                   view === id
@@ -752,6 +1248,15 @@ export function App() {
               >
                 <Icon className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
                 <span className="hidden lg:inline">{label}</span>
+                {id === 'chat' && unreadConversationsCount > 0 && (
+                  <span
+                    data-testid="nav-chat-unread-dot"
+                    className={`w-2 h-2 rounded-full shrink-0 ${
+                      view === 'chat' ? 'bg-sky-300 ring-1 ring-white/40' : 'bg-sky-400 shadow-[0_0_6px_rgba(56,189,248,0.7)]'
+                    }`}
+                    title={`処理完了の未読会話が ${unreadConversationsCount} 件あります`}
+                  />
+                )}
                 {id === 'agents' && updatableAgentsCount > 0 && (
                   <span
                     className="w-2 h-2 rounded-full bg-amber-400 animate-pulse"
@@ -774,7 +1279,7 @@ export function App() {
             </span>
           )}
           <button
-            onClick={() => setPaletteOpen(true)}
+            onClick={openPalette}
             className="inline-flex items-center gap-1.5 px-2 sm:px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-800 text-xs text-slate-400 hover:text-slate-200"
             title="Command Palette (⌘K)"
           >
@@ -815,6 +1320,8 @@ export function App() {
             visible={view === 'shell'}
             launchRequest={shellLaunchRequest}
             onConsumeLaunchRequest={() => setShellLaunchRequest(null)}
+            liveEvents={liveEvents}
+            syncGeneration={syncGeneration}
             fullscreen={shellFullscreen}
             onFullscreenChange={setShellFullscreen}
             onNavigateAgents={() => navigateTo('agents', null)}
@@ -857,6 +1364,8 @@ export function App() {
             liveEvents={liveEvents}
             wsConnected={wsConnected}
             syncGeneration={syncGeneration}
+            unreadConversations={unreadConversations}
+            onMarkAllRead={handleMarkAllRead}
           />
         </main>
       ) : view !== 'shell' ? (
@@ -869,8 +1378,8 @@ export function App() {
               workspaces={workspaces}
               kanbanWorkspaces={kanbanWorkspaces}
               onKanbanWorkspacesChange={setKanbanWorkspaces}
-              selectedProjectId={selectedProjectId}
-              onSelectProject={setSelectedProjectId}
+              selectedKanbanWorkspaceId={selectedKanbanWorkspaceId}
+              onSelectKanbanWorkspace={setSelectedKanbanWorkspaceId}
               selectedTask={selectedTask}
               onSelectTask={setSelectedTask}
               onRefresh={loadData}
@@ -910,7 +1419,7 @@ export function App() {
 
       <CommandPalette
         open={paletteOpen}
-        onClose={() => setPaletteOpen(false)}
+        onClose={closePalette}
         onNavigate={(v) => {
           if (v.startsWith('settings:')) {
             const tab = v.slice('settings:'.length) as SettingsTab;
@@ -923,6 +1432,7 @@ export function App() {
         onSelectTask={(t) => setSelectedTask(t)}
         sessions={sessions}
         localSessions={localSessions}
+        unreadConversations={unreadConversations}
         onSelectChat={(sel) => navigateTo('chat', sel)}
       />
     </div>

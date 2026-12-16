@@ -1,6 +1,9 @@
 package hub
 
-import "encoding/json"
+import (
+	"encoding/json"
+	"time"
+)
 
 // Frame types exchanged between vibe-planet-server and vibe-planet-agent over mTLS WebSocket.
 const (
@@ -65,6 +68,7 @@ type SessionEventFrame struct {
 type TerminalOutputFrame struct {
 	TerminalID string `json:"terminal_id"`
 	DataB64    string `json:"data_b64"`
+	Seq        uint64 `json:"seq,omitempty"`
 }
 
 type TerminalExitFrame struct {
@@ -152,6 +156,17 @@ type GitStatusParams struct {
 	WorktreePath string `json:"worktree_path"`
 }
 
+type GitRemoteParams struct {
+	RepoPath string `json:"repo_path"`
+}
+
+type GitRemoteResult struct {
+	IsGitRepo     bool   `json:"is_git_repo"`
+	RemoteName    string `json:"remote_name,omitempty"`
+	RepoURL       string `json:"repo_url,omitempty"`
+	DefaultBranch string `json:"default_branch,omitempty"`
+}
+
 type GitStatusFile struct {
 	Path   string `json:"path"`
 	Status string `json:"status"`
@@ -219,14 +234,16 @@ type GitReviewFile struct {
 }
 
 type GitReviewChangesParams struct {
-	WorktreePath string `json:"worktree_path"`
+	WorktreePath string   `json:"worktree_path"`
+	TouchedPaths []string `json:"touched_paths,omitempty"`
 }
 
 type GitReviewChangesResult struct {
-	IsGitRepo bool            `json:"is_git_repo"`
-	RepoRoot  string          `json:"repo_root,omitempty"`
-	Branch    string          `json:"branch,omitempty"`
-	Files     []GitReviewFile `json:"files"`
+	IsGitRepo bool                     `json:"is_git_repo"`
+	RepoRoot  string                   `json:"repo_root,omitempty"`
+	Branch    string                   `json:"branch,omitempty"`
+	Files     []GitReviewFile          `json:"files"`
+	Repos     []GitReviewChangesResult `json:"repos,omitempty"`
 }
 
 type GitBlockedFileNotice struct {
@@ -329,6 +346,39 @@ type TerminalCloseParams struct {
 	TerminalID string `json:"terminal_id"`
 }
 
+type TerminalAttachParams struct {
+	TerminalID string `json:"terminal_id"`
+	AfterSeq   uint64 `json:"after_seq,omitempty"`
+	Cols       uint16 `json:"cols,omitempty"`
+	Rows       uint16 `json:"rows,omitempty"`
+}
+
+type TerminalAttachResult struct {
+	TerminalID string `json:"terminal_id"`
+	WorkDir    string `json:"work_dir,omitempty"`
+	Cols       uint16 `json:"cols"`
+	Rows       uint16 `json:"rows"`
+	ReplayB64  string `json:"replay_b64,omitempty"`
+	Seq        uint64 `json:"seq"`
+	Truncated  bool   `json:"truncated,omitempty"`
+}
+
+type TerminalSessionSummary struct {
+	TerminalID     string     `json:"terminal_id"`
+	AgentID        string     `json:"agent_id,omitempty"`
+	AgentName      string     `json:"agent_name,omitempty"`
+	WorkspaceID    string     `json:"workspace_id,omitempty"`
+	WorkspaceName  string     `json:"workspace_name,omitempty"`
+	WorkDir        string     `json:"work_dir,omitempty"`
+	Label          string     `json:"label,omitempty"`
+	Cols           uint16     `json:"cols"`
+	Rows           uint16     `json:"rows"`
+	Attached       bool       `json:"attached"`
+	CreatedAt      time.Time  `json:"created_at"`
+	LastActivityAt time.Time  `json:"last_activity_at"`
+	DetachedAt     *time.Time `json:"detached_at,omitempty"`
+}
+
 // Local CLI Conversation History Discovery (Claude Code, Codex, Gemini CLI, OpenCode)
 
 type ListLocalHistoryParams struct {
@@ -409,4 +459,48 @@ type ListModelsResult struct {
 	Models   []ProviderModel `json:"models"`
 	Source   string          `json:"source,omitempty"` // "live", "cache", "fallback"
 	Warning  string          `json:"warning,omitempty"`
+}
+
+// Provider Quota / Rate Limit Discovery (agy, codex)
+
+type GetQuotaParams struct {
+	Provider string `json:"provider"`
+	Refresh  bool   `json:"refresh,omitempty"`
+}
+
+type QuotaBucket struct {
+	ID               string  `json:"id"`
+	Name             string  `json:"name"`
+	Window           string  `json:"window,omitempty"`      // e.g. "5h", "weekly", "24h"
+	WindowMins       int64   `json:"window_mins,omitempty"` // duration in minutes if known
+	RemainingPercent float64 `json:"remaining_percent"`     // 0..100
+	UsedPercent      float64 `json:"used_percent"`          // 0..100
+	ResetAt          string  `json:"reset_at,omitempty"`    // RFC3339 UTC timestamp
+	Description      string  `json:"description,omitempty"`
+}
+
+type QuotaGroup struct {
+	ID          string        `json:"id"`
+	Name        string        `json:"name"`
+	Description string        `json:"description,omitempty"`
+	Buckets     []QuotaBucket `json:"buckets"`
+}
+
+type QuotaCredits struct {
+	HasCredits bool   `json:"has_credits"`
+	Unlimited  bool   `json:"unlimited"`
+	Balance    string `json:"balance,omitempty"`
+}
+
+type ProviderQuotaResult struct {
+	Provider    string        `json:"provider"`
+	Supported   bool          `json:"supported"`
+	Available   bool          `json:"available"`
+	Source      string        `json:"source,omitempty"` // "live", "cache", "offline", "unsupported", "error"
+	Plan        string        `json:"plan,omitempty"`
+	Description string        `json:"description,omitempty"`
+	Groups      []QuotaGroup  `json:"groups"`
+	Credits     *QuotaCredits `json:"credits,omitempty"`
+	FetchedAt   string        `json:"fetched_at,omitempty"` // RFC3339 UTC
+	Warning     string        `json:"warning,omitempty"`
 }

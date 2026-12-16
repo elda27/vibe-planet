@@ -40,22 +40,26 @@ type Task struct {
 type KanbanColumnConfig struct {
 	ID     string `json:"id"`
 	Label  string `json:"label"`
+	CEL    string `json:"cel,omitempty"`
 	Hidden bool   `json:"hidden,omitempty"`
 }
 
 type KanbanWorkspace struct {
-	ID            string               `json:"id"`
-	OwnerUserID   string               `json:"owner_user_id"`
-	ProjectID     string               `json:"project_id,omitempty"`
-	Name          string               `json:"name"`
-	Description   string               `json:"description"`
-	GitHubRepo    string               `json:"github_repo,omitempty"`
-	FilterCEL     string               `json:"filter_cel"`
-	GroupByParent bool                 `json:"group_by_parent"`
-	Columns       []KanbanColumnConfig `json:"columns"`
-	Position      int                  `json:"position"`
-	CreatedAt     time.Time            `json:"created_at"`
-	UpdatedAt     time.Time            `json:"updated_at"`
+	ID                string               `json:"id"`
+	OwnerUserID       string               `json:"owner_user_id"`
+	ProjectID         string               `json:"project_id,omitempty"`
+	ProjectIDs        []string             `json:"project_ids,omitempty"`
+	ProjectCEL        string               `json:"project_cel"`
+	MatchedProjectIDs []string             `json:"matched_project_ids,omitempty"`
+	Name              string               `json:"name"`
+	Description       string               `json:"description"`
+	GitHubRepo        string               `json:"github_repo,omitempty"`
+	FilterCEL         string               `json:"filter_cel"`
+	GroupByParent     bool                 `json:"group_by_parent"`
+	Columns           []KanbanColumnConfig `json:"columns"`
+	Position          int                  `json:"position"`
+	CreatedAt         time.Time            `json:"created_at"`
+	UpdatedAt         time.Time            `json:"updated_at"`
 }
 
 type TaskAttempt struct {
@@ -278,7 +282,7 @@ func (s *Store) ListKanbanWorkspaces(ctx context.Context, userID string) ([]Kanb
 	out := []KanbanWorkspace{}
 	err := s.WithUserTx(ctx, userID, func(tx pgx.Tx) error {
 		rows, err := tx.Query(ctx, `
-			SELECT id, owner_user_id, project_id, name, description, github_repo, filter_cel, group_by_parent, columns, position, created_at, updated_at
+			SELECT id, owner_user_id, project_id, project_ids, project_cel, name, description, github_repo, filter_cel, group_by_parent, columns, position, created_at, updated_at
 			FROM kanban_workspaces
 			WHERE owner_user_id = $1
 			ORDER BY position ASC, created_at ASC
@@ -290,7 +294,7 @@ func (s *Store) ListKanbanWorkspaces(ctx context.Context, userID string) ([]Kanb
 		for rows.Next() {
 			var kw KanbanWorkspace
 			var rawCols []byte
-			if err := rows.Scan(&kw.ID, &kw.OwnerUserID, &kw.ProjectID, &kw.Name, &kw.Description, &kw.GitHubRepo, &kw.FilterCEL, &kw.GroupByParent, &rawCols, &kw.Position, &kw.CreatedAt, &kw.UpdatedAt); err != nil {
+			if err := rows.Scan(&kw.ID, &kw.OwnerUserID, &kw.ProjectID, &kw.ProjectIDs, &kw.ProjectCEL, &kw.Name, &kw.Description, &kw.GitHubRepo, &kw.FilterCEL, &kw.GroupByParent, &rawCols, &kw.Position, &kw.CreatedAt, &kw.UpdatedAt); err != nil {
 				return err
 			}
 			kw.Columns = decodeKanbanColumns(rawCols)
@@ -306,10 +310,10 @@ func (s *Store) GetKanbanWorkspace(ctx context.Context, userID, workspaceID stri
 	var rawCols []byte
 	err := s.WithUserTx(ctx, userID, func(tx pgx.Tx) error {
 		err := tx.QueryRow(ctx, `
-			SELECT id, owner_user_id, project_id, name, description, github_repo, filter_cel, group_by_parent, columns, position, created_at, updated_at
+			SELECT id, owner_user_id, project_id, project_ids, project_cel, name, description, github_repo, filter_cel, group_by_parent, columns, position, created_at, updated_at
 			FROM kanban_workspaces
 			WHERE id = $1 AND owner_user_id = $2
-		`, workspaceID, userID).Scan(&kw.ID, &kw.OwnerUserID, &kw.ProjectID, &kw.Name, &kw.Description, &kw.GitHubRepo, &kw.FilterCEL, &kw.GroupByParent, &rawCols, &kw.Position, &kw.CreatedAt, &kw.UpdatedAt)
+		`, workspaceID, userID).Scan(&kw.ID, &kw.OwnerUserID, &kw.ProjectID, &kw.ProjectIDs, &kw.ProjectCEL, &kw.Name, &kw.Description, &kw.GitHubRepo, &kw.FilterCEL, &kw.GroupByParent, &rawCols, &kw.Position, &kw.CreatedAt, &kw.UpdatedAt)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrNotFound
 		}
@@ -325,6 +329,9 @@ func (s *Store) CreateKanbanWorkspace(ctx context.Context, userID string, kw Kan
 	kw.ID = uuid.NewString()
 	kw.OwnerUserID = userID
 	kw.Name = strings.TrimSpace(kw.Name)
+	if kw.ProjectIDs == nil {
+		kw.ProjectIDs = []string{}
+	}
 	if kw.Columns == nil {
 		kw.Columns = []KanbanColumnConfig{}
 	}
@@ -335,6 +342,11 @@ func (s *Store) CreateKanbanWorkspace(ctx context.Context, userID string, kw Kan
 	err = s.WithUserTx(ctx, userID, func(tx pgx.Tx) error {
 		if kw.ProjectID != "" {
 			if err := ensureOwnedProject(ctx, tx, kw.ProjectID, userID); err != nil {
+				return err
+			}
+		}
+		for _, pid := range kw.ProjectIDs {
+			if err := ensureOwnedProject(ctx, tx, pid, userID); err != nil {
 				return err
 			}
 		}
@@ -342,10 +354,10 @@ func (s *Store) CreateKanbanWorkspace(ctx context.Context, userID string, kw Kan
 		_ = tx.QueryRow(ctx, `SELECT COALESCE(MAX(position), -1) FROM kanban_workspaces WHERE owner_user_id = $1`, userID).Scan(&maxPos)
 		kw.Position = maxPos + 1
 		return tx.QueryRow(ctx, `
-			INSERT INTO kanban_workspaces (id, owner_user_id, project_id, name, description, github_repo, filter_cel, group_by_parent, columns, position)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+			INSERT INTO kanban_workspaces (id, owner_user_id, project_id, project_ids, project_cel, name, description, github_repo, filter_cel, group_by_parent, columns, position)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
 			RETURNING created_at, updated_at
-		`, kw.ID, userID, kw.ProjectID, kw.Name, kw.Description, kw.GitHubRepo, kw.FilterCEL, kw.GroupByParent, rawCols, kw.Position).
+		`, kw.ID, userID, kw.ProjectID, kw.ProjectIDs, kw.ProjectCEL, kw.Name, kw.Description, kw.GitHubRepo, kw.FilterCEL, kw.GroupByParent, rawCols, kw.Position).
 			Scan(&kw.CreatedAt, &kw.UpdatedAt)
 	})
 	return kw, err
@@ -353,6 +365,9 @@ func (s *Store) CreateKanbanWorkspace(ctx context.Context, userID string, kw Kan
 
 func (s *Store) UpdateKanbanWorkspace(ctx context.Context, userID string, kw KanbanWorkspace) (KanbanWorkspace, error) {
 	kw.Name = strings.TrimSpace(kw.Name)
+	if kw.ProjectIDs == nil {
+		kw.ProjectIDs = []string{}
+	}
 	if kw.Columns == nil {
 		kw.Columns = []KanbanColumnConfig{}
 	}
@@ -366,13 +381,18 @@ func (s *Store) UpdateKanbanWorkspace(ctx context.Context, userID string, kw Kan
 				return err
 			}
 		}
+		for _, pid := range kw.ProjectIDs {
+			if err := ensureOwnedProject(ctx, tx, pid, userID); err != nil {
+				return err
+			}
+		}
 		err := tx.QueryRow(ctx, `
 			UPDATE kanban_workspaces
-			SET project_id = $3, name = $4, description = $5, github_repo = $6,
-			    filter_cel = $7, group_by_parent = $8, columns = $9, position = $10, updated_at = NOW()
+			SET project_id = $3, project_ids = $4, project_cel = $5, name = $6, description = $7, github_repo = $8,
+			    filter_cel = $9, group_by_parent = $10, columns = $11, position = $12, updated_at = NOW()
 			WHERE id = $1 AND owner_user_id = $2
 			RETURNING created_at, updated_at
-		`, kw.ID, userID, kw.ProjectID, kw.Name, kw.Description, kw.GitHubRepo, kw.FilterCEL, kw.GroupByParent, rawCols, kw.Position).
+		`, kw.ID, userID, kw.ProjectID, kw.ProjectIDs, kw.ProjectCEL, kw.Name, kw.Description, kw.GitHubRepo, kw.FilterCEL, kw.GroupByParent, rawCols, kw.Position).
 			Scan(&kw.CreatedAt, &kw.UpdatedAt)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrNotFound

@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -284,5 +286,104 @@ func TestRenewFallbackPoPWorksWithInternalCAOnCustomPort(t *testing.T) {
 	}
 	if renewed.CertSerial == st.CertSerial || renewed.CertSerial == "" {
 		t.Fatalf("expected rotated cert serial, old=%q new=%q", st.CertSerial, renewed.CertSerial)
+	}
+}
+
+// @owasp OWASP-A08-03, ASVS-V12-04
+func TestEnrollAbortsBeforeSendingCSROnCAPinMismatch(t *testing.T) {
+	rogueCA, err := vpcrypto.GenerateCA("rogue.example.com")
+	if err != nil {
+		t.Fatalf("GenerateCA rogue: %v", err)
+	}
+	expectedCA, err := vpcrypto.GenerateCA("legit.example.com")
+	if err != nil {
+		t.Fatalf("GenerateCA expected: %v", err)
+	}
+
+	csrSubmitted := false
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/v1/pki/ca.crt", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(rogueCA.CertPEM)
+	})
+	mux.HandleFunc("POST /api/v1/agents/enroll", func(w http.ResponseWriter, r *http.Request) {
+		csrSubmitted = true
+		http.Error(w, "should never be reached", http.StatusInternalServerError)
+	})
+
+	// 1. Plain HTTP / system-trusted relay path with rogue CA cert must abort BEFORE sending CSR
+	plainTS := httptest.NewServer(mux)
+	defer plainTS.Close()
+
+	_, err = Enroll(context.Background(), EnrollOptions{
+		ServerURL: plainTS.URL,
+		CASHA256:  expectedCA.FingerprintSHA256(),
+		Token:     "vpe_secret_token_should_not_be_sent",
+		Name:      "mitm-test",
+		StateDir:  t.TempDir(),
+	})
+	if err == nil {
+		t.Fatal("expected Enroll to fail on Root CA SHA-256 mismatch over HTTP/relay")
+	}
+	if csrSubmitted {
+		t.Fatal("Enroll MUST abort before sending CSR / token when Root CA SHA-256 mismatches")
+	}
+
+	// 2. Direct TLS path with rogue internal CA must also abort BEFORE sending CSR
+	serverCert, _, _, err := rogueCA.IssueServerCert([]string{"localhost", "127.0.0.1"}, nil, time.Hour)
+	if err != nil {
+		t.Fatalf("IssueServerCert: %v", err)
+	}
+	tlsTS := httptest.NewUnstartedServer(mux)
+	tlsTS.TLS = rogueCA.BuildMTLSServerConfig(serverCert, false, nil)
+	tlsTS.StartTLS()
+	defer tlsTS.Close()
+
+	_, err = Enroll(context.Background(), EnrollOptions{
+		MTLSEndpoint: strings.Replace(tlsTS.URL, "127.0.0.1", "localhost", 1),
+		CASHA256:     expectedCA.FingerprintSHA256(),
+		Token:        "vpe_secret_token_should_not_be_sent",
+		Name:         "mitm-tls-test",
+		StateDir:     t.TempDir(),
+	})
+	if err == nil {
+		t.Fatal("expected Enroll to fail on Root CA SHA-256 mismatch over TLS")
+	}
+	if csrSubmitted {
+		t.Fatal("Enroll MUST abort before sending CSR over TLS when Root CA SHA-256 mismatches")
+	}
+}
+
+// @owasp ASVS-V05-05, OWASP-A02-04
+func TestSaveCredentialsEnforces0700DirAnd0600PrivateKey(t *testing.T) {
+	base := t.TempDir()
+	stateDir := filepath.Join(base, "agent-state")
+	// Pre-create with overly permissive 0o755 to ensure SaveCredentials tightens to 0o700
+	if err := os.MkdirAll(stateDir, 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if err := os.Chmod(stateDir, 0o755); err != nil {
+		t.Fatalf("chmod: %v", err)
+	}
+
+	if err := SaveCredentials(stateDir, State{AgentID: "ag-1", Name: "devbox"}, []byte("CA"), []byte("CERT"), []byte("PRIVATE-KEY")); err != nil {
+		t.Fatalf("SaveCredentials: %v", err)
+	}
+
+	dirInfo, err := os.Stat(stateDir)
+	if err != nil {
+		t.Fatalf("stat stateDir: %v", err)
+	}
+	if got := dirInfo.Mode().Perm(); got != 0o700 {
+		t.Fatalf("stateDir permissions = %04o, want 0700", got)
+	}
+
+	for _, name := range []string{"client.key", "client.crt", "ca.crt", "agent.json"} {
+		fi, err := os.Stat(filepath.Join(stateDir, name))
+		if err != nil {
+			t.Fatalf("stat %s: %v", name, err)
+		}
+		if got := fi.Mode().Perm(); got != 0o600 {
+			t.Fatalf("%s permissions = %04o, want 0600", name, got)
+		}
 	}
 }

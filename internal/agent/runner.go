@@ -201,6 +201,12 @@ func (r *SessionRunner) execute(ctx context.Context, ar *activeRun, p hub.StartS
 	effectivePrompt, imagePaths := buildPromptWithAttachmentNotes(p.Prompt, attachments)
 
 	cmdName, cmdArgs, description := buildProviderCommand(provider, p.Model, p.ReasoningEffort, effectivePrompt, p.ExternalSessionID, p.PermissionMode)
+	if cmdName == "" {
+		r.emitEvent(p.SessionID, p.TaskID, "error", "failed", map[string]any{
+			"error": fmt.Sprintf("unsupported provider %q", provider),
+		})
+		return
+	}
 	if len(imagePaths) > 0 && provider == "codex" {
 		// Insert `-i <image>` right before prompt/session args for Codex CLI
 		insertAt := 1
@@ -559,8 +565,12 @@ func buildProviderCommand(provider, model, reasoningEffort, prompt, externalSess
 		}
 		return "gh", []string{"copilot", "suggest", "-t", "shell", "--", prompt}, "gh copilot suggest <prompt>"
 
-	default:
+	case "shell":
 		// Built-in safe shell runner: runs prompt as a shell command inside the working directory
 		return "sh", []string{"-c", prompt}, "sh -c <command>"
+
+	default:
+		// Reject any unlisted/arbitrary provider name instead of falling through to shell execution.
+		return "", nil, ""
 	}
 }

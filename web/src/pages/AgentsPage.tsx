@@ -18,6 +18,7 @@ import {
 } from 'lucide-react';
 import { Agent, AgentRelease, AgentUpdateResponse, AuthConfig, apiFetch } from '../api/client';
 import { ProviderLoginModal } from '../components/ProviderLoginModal';
+import { AgentQuotaPanel } from '../components/ProviderQuota';
 import { providerDisplayName, supportsProviderLogin } from '../utils/providerAuth';
 
 interface Props {
@@ -558,6 +559,14 @@ export function AgentsPage({ agents, releases, serverVersion, authConfig, onRefr
                     );
                   })}
                 </div>
+
+                {a.status !== 'revoked' && (
+                  <AgentQuotaPanel
+                    agentId={a.id}
+                    online={a.status === 'online'}
+                    providers={a.providers}
+                  />
+                )}
               </div>
 
               {a.status !== 'revoked' && (

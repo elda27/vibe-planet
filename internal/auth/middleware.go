@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"strings"
@@ -40,9 +41,34 @@ func SecurityHeaders(isHTTPS bool) func(http.Handler) http.Handler {
 			if isHTTPS {
 				h.Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
 			}
+			if strings.HasPrefix(r.URL.Path, "/api/") {
+				h.Set("Cache-Control", "no-store")
+				h.Set("Pragma", "no-cache")
+			}
 			next.ServeHTTP(w, r)
 		})
 	}
+}
+
+// SanitizePostAuthRedirect restricts post-authentication redirects to safe,
+// same-origin relative paths and rejects external URLs, protocol-relative URLs,
+// backslash tricks, and header injection characters.
+func SanitizePostAuthRedirect(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" || !strings.HasPrefix(s, "/") {
+		return "/"
+	}
+	if strings.HasPrefix(s, "//") || strings.HasPrefix(s, `/\`) || strings.Contains(s, `\`) {
+		return "/"
+	}
+	if strings.ContainsAny(s, "\r\n\x00") {
+		return "/"
+	}
+	u, err := url.Parse(s)
+	if err != nil || u.Scheme != "" || u.Host != "" || u.User != nil {
+		return "/"
+	}
+	return s
 }
 
 // RequireAuth enforces user authentication and CSRF protection on state-changing cookie requests.
@@ -56,6 +82,14 @@ func (s *Service) RequireAuth(next http.Handler) http.Handler {
 		// CSRF origin verification for cookie/browser-authenticated mutations (session & Cloudflare Access)
 		if (p.AuthMethod == "session" || p.AuthMethod == "cf_access") && isStateChanging(r.Method) {
 			if !s.validSameOrigin(r) {
+				slog.Warn("security: csrf origin check failed",
+					"method", r.Method,
+					"path", r.URL.Path,
+					"ip", s.ClientIP(r),
+					"user_id", p.User.ID,
+					"origin", r.Header.Get("Origin"),
+					"sec_fetch_site", r.Header.Get("Sec-Fetch-Site"),
+				)
 				http.Error(w, `{"error":"cross-origin request blocked"}`, http.StatusForbidden)
 				return
 			}
@@ -98,10 +132,13 @@ func (s *Service) validSameOrigin(r *http.Request) bool {
 	if strings.EqualFold(strings.TrimRight(origin, "/"), s.cfg.BaseURL) {
 		return true
 	}
-	// Also allow exact Host header match (e.g. local port-forward)
+	// Also allow exact Host header match (e.g. local port-forward), while rejecting scheme downgrade for configured HTTPS BaseURL host.
 	u, err := url.Parse(origin)
 	if err != nil {
 		return false
+	}
+	if baseURL, err := url.Parse(s.cfg.BaseURL); err == nil && baseURL.Host != "" && strings.EqualFold(u.Host, baseURL.Host) {
+		return strings.EqualFold(u.Scheme, baseURL.Scheme)
 	}
 	return strings.EqualFold(u.Host, r.Host)
 }

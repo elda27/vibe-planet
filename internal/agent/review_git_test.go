@@ -240,3 +240,107 @@ func TestGitApplyAndRevertRejectUnsafePaths(t *testing.T) {
 		}
 	}
 }
+
+func initGitRepoAt(t *testing.T, dir string) {
+	t.Helper()
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	if _, err := runGit(ctx, dir, "init", "-b", "main"); err != nil {
+		t.Fatalf("git init %s: %v", dir, err)
+	}
+	_, _ = runGit(ctx, dir, "config", "user.name", "Test")
+	_, _ = runGit(ctx, dir, "config", "user.email", "test@example.com")
+	if err := os.WriteFile(filepath.Join(dir, "README.md"), []byte("# repo\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runGit(ctx, dir, "add", "-A"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runGit(ctx, dir, "commit", "-m", "init"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestGitReviewChangesResolvesMultipleReposFromTouchedPaths(t *testing.T) {
+	parentDir := t.TempDir()
+	outsideDir := t.TempDir()
+
+	repoA := filepath.Join(parentDir, "repo-alpha")
+	repoB := filepath.Join(parentDir, "repo-beta")
+	outsideRepo := filepath.Join(outsideDir, "secret-repo")
+	initGitRepoAt(t, repoA)
+	initGitRepoAt(t, repoB)
+	initGitRepoAt(t, outsideRepo)
+
+	// Make changes inside repoA (nested subdir), repoB, and outsideRepo
+	subA := filepath.Join(repoA, "src", "pkg")
+	if err := os.MkdirAll(subA, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	fileA := filepath.Join(subA, "app.ts")
+	if err := os.WriteFile(fileA, []byte("export const a = 1;\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fileB := filepath.Join(repoB, "README.md")
+	if err := os.WriteFile(fileB, []byte("# repo beta updated\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fileOut := filepath.Join(outsideRepo, "README.md")
+	if err := os.WriteFile(fileOut, []byte("# outside\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	d := &Daemon{
+		stateDir:     t.TempDir(),
+		allowedRoots: []string{parentDir},
+	}
+
+	// Non-git parentDir with touched paths across two allowed repos + one disallowed outside repo
+	res, err := d.GitReviewChanges(context.Background(), hub.GitReviewChangesParams{
+		WorktreePath: parentDir,
+		TouchedPaths: []string{
+			fileA,
+			filepath.Join("repo-alpha", "src", "pkg", "nonexistent-deleted.ts"),
+			fileB,
+			fileOut,
+		},
+	})
+	if err != nil {
+		t.Fatalf("GitReviewChanges: %v", err)
+	}
+	if !res.IsGitRepo {
+		t.Fatalf("expected IsGitRepo=true when touched repos exist, got %+v", res)
+	}
+	if len(res.Repos) != 2 {
+		t.Fatalf("expected 2 unique allowed repos (excluding outsideRepo), got %d: %+v", len(res.Repos), res.Repos)
+	}
+
+	evalA, _ := filepath.EvalSymlinks(repoA)
+	evalB, _ := filepath.EvalSymlinks(repoB)
+	if res.Repos[0].RepoRoot != evalA || len(res.Repos[0].Files) != 1 || res.Repos[0].Files[0].Path != "src/pkg/app.ts" {
+		t.Fatalf("unexpected repo[0]: %+v", res.Repos[0])
+	}
+	if res.Repos[1].RepoRoot != evalB || len(res.Repos[1].Files) != 1 || res.Repos[1].Files[0].Path != "README.md" {
+		t.Fatalf("unexpected repo[1]: %+v", res.Repos[1])
+	}
+}
+
+func TestExtractToolInputPathsPreservesPathsBeforeTruncation(t *testing.T) {
+	hugeContent := strings.Repeat("x", 3000)
+	args := map[string]any{
+		"Content": hugeContent,
+		"Path":    "/home/dev/workspace/repo-alpha/src/app.ts",
+	}
+	paths := extractToolInputPathsFromMap(args)
+	if len(paths) != 1 || paths[0] != "/home/dev/workspace/repo-alpha/src/app.ts" {
+		t.Fatalf("expected path preserved from map with large content, got %+v", paths)
+	}
+
+	patch := "*** Begin Patch\n*** Update File: /repo/a.go\n@@\n-old\n+new\n*** Add File: /repo/b.go\n+hello\n*** End Patch"
+	patchPaths := extractPatchHeaderPaths(patch)
+	if len(patchPaths) != 2 || patchPaths[0] != "/repo/a.go" || patchPaths[1] != "/repo/b.go" {
+		t.Fatalf("unexpected apply_patch paths: %+v", patchPaths)
+	}
+}

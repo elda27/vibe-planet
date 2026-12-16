@@ -170,6 +170,7 @@ export interface ProjectGroupableItem {
   isUnassignedProject: boolean;
   agentName?: string;
   status?: string;
+  unread?: boolean;
   updatedAt: string;
 }
 
@@ -183,6 +184,7 @@ export interface ProjectConversationGroup<T extends ProjectGroupableItem> {
   agentNames: string[];
   latestUpdatedAt: string;
   activeCount: number;
+  unreadCount: number;
   duplicateName: boolean;
   items: T[];
 }
@@ -205,6 +207,7 @@ export function groupConversationsByProject<T extends ProjectGroupableItem>(
         agentNames: [],
         latestUpdatedAt: item.updatedAt || '',
         activeCount: 0,
+        unreadCount: 0,
         duplicateName: false,
         items: [],
       };
@@ -217,6 +220,9 @@ export function groupConversationsByProject<T extends ProjectGroupableItem>(
     }
     if (item.status === 'running' || item.status === 'waiting_permission') {
       group.activeCount += 1;
+    }
+    if (item.unread) {
+      group.unreadCount += 1;
     }
     if (item.agentName && !group.agentNames.includes(item.agentName)) {
       group.agentNames.push(item.agentName);

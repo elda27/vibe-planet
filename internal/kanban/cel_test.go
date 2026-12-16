@@ -209,3 +209,147 @@ func TestParseParentIssueFromBodyAndTaskLists(t *testing.T) {
 		t.Fatalf("parent issue #42 should not have itself as parent")
 	}
 }
+
+func TestEvalProjectCEL(t *testing.T) {
+	acmeWeb := ProjectContext{
+		ID:              "proj-acme-web",
+		Name:            "acme-web",
+		Description:     "Acme storefront web app",
+		RepoPath:        "/workspace/acme/web",
+		RepoURL:         "https://github.com/acme/web.git",
+		DefaultBranch:   "main",
+		DefaultProvider: "agy",
+		AgentID:         "agent-1",
+		AgentName:       "devbox-1",
+		ImportSource:    "antigravity",
+	}
+
+	acmeAPI := ProjectContext{
+		ID:              "proj-acme-api",
+		Name:            "acme-api",
+		Description:     "Acme backend API",
+		RepoPath:        "/workspace/acme/api",
+		RepoURL:         "git@github.com:acme/api.git",
+		DefaultBranch:   "develop",
+		DefaultProvider: "claude",
+		AgentID:         "agent-1",
+		AgentName:       "devbox-1",
+		ImportSource:    "manual",
+	}
+
+	legacyOps := ProjectContext{
+		ID:              "proj-legacy-ops",
+		Name:            "legacy-ops",
+		Description:     "Internal ops scripts",
+		RepoPath:        "/workspace/internal/ops",
+		RepoURL:         "",
+		DefaultBranch:   "master",
+		DefaultProvider: "shell",
+		AgentID:         "agent-2",
+		AgentName:       "ops-box",
+	}
+
+	oversized := `name == "` + string(make([]byte, MaxCELExprLength+10)) + `"`
+
+	cases := []struct {
+		name    string
+		expr    string
+		ctx     ProjectContext
+		want    bool
+		wantErr bool
+	}{
+		{"empty matches all", "", acmeWeb, true, false},
+		{"name startsWith match", `name.startsWith("acme-")`, acmeWeb, true, false},
+		{"name startsWith miss", `name.startsWith("acme-")`, legacyOps, false, false},
+		{"project.name field access", `project.name.startsWith("acme-")`, acmeAPI, true, false},
+		{"name in list", `name in ["acme-web", "acme-api"]`, acmeAPI, true, false},
+		{"name in list miss", `name in ["acme-web", "acme-api"]`, legacyOps, false, false},
+		{"repo_path startsWith", `repo_path.startsWith("/workspace/acme")`, acmeWeb, true, false},
+		{"project.repo_path startsWith", `project.repo_path.startsWith("/workspace/acme")`, legacyOps, false, false},
+		{"normalized github repo prefix", `repo.startsWith("acme/")`, acmeAPI, true, false},
+		{"project.repo equality", `project.repo == "acme/web"`, acmeWeb, true, false},
+		{"repo_url contains", `repo_url.contains("github.com/acme/")`, acmeWeb, true, false},
+		{"default_provider match", `default_provider == "claude" || provider == "agy"`, acmeWeb, true, false},
+		{"default_branch match", `default_branch == "develop"`, acmeAPI, true, false},
+		{"agent_name match", `agent_name == "devbox-1" && agent_id == "agent-1"`, acmeWeb, true, false},
+		{"has_repo_url true", `has_repo_url && has(project.repo_url)`, acmeWeb, true, false},
+		{"has_repo_url false", `has_repo_url`, legacyOps, false, false},
+		{"exclude legacy", `!name.contains("legacy") && repo.startsWith("acme/")`, acmeWeb, true, false},
+		{"import_source match", `import_source == "antigravity"`, acmeWeb, true, false},
+		{"invalid syntax", `name ==`, acmeWeb, false, true},
+		{"unknown identifier", `unknown_field == "x"`, acmeWeb, false, true},
+		{"unknown nested field", `project.nonexistent == "x"`, acmeWeb, false, true},
+		{"non-boolean result", `name`, acmeWeb, false, true},
+		{"oversized expression rejected", oversized, acmeWeb, false, true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := EvalProjectCEL(tc.expr, tc.ctx)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("expected error for expr %q, got nil (val=%v)", tc.expr, got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error for expr %q: %v", tc.expr, err)
+			}
+			if got != tc.want {
+				t.Fatalf("EvalProjectCEL(%q) = %v, want %v", tc.expr, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestGenerateProjectCEL(t *testing.T) {
+	available := []string{"acme-web", "acme-api", "legacy-ops"}
+
+	t.Run("structured include and exclude projects", func(t *testing.T) {
+		res := GenerateProjectCEL(ProjectCELGenerateRequest{
+			IncludeProjects: []string{"acme-web", "acme-api"},
+			ExcludeProjects: []string{"legacy-ops"},
+		})
+		if err := ValidateProjectCEL(res.CEL); err != nil {
+			t.Fatalf("generated Project CEL %q is invalid: %v", res.CEL, err)
+		}
+		okWeb, err := EvalProjectCEL(res.CEL, ProjectContext{Name: "acme-web"})
+		if err != nil || !okWeb {
+			t.Fatalf("expected %q to match acme-web, got %v err=%v", res.CEL, okWeb, err)
+		}
+		okOps, err := EvalProjectCEL(res.CEL, ProjectContext{Name: "legacy-ops"})
+		if err != nil || okOps {
+			t.Fatalf("expected %q to reject legacy-ops, got %v err=%v", res.CEL, okOps, err)
+		}
+	})
+
+	t.Run("natural language name prefix", func(t *testing.T) {
+		res := GenerateProjectCEL(ProjectCELGenerateRequest{
+			Prompt:            "acme- で始まるプロジェクト",
+			AvailableProjects: available,
+		})
+		if err := ValidateProjectCEL(res.CEL); err != nil {
+			t.Fatalf("generated Project CEL %q is invalid: %v", res.CEL, err)
+		}
+		okWeb, _ := EvalProjectCEL(res.CEL, ProjectContext{Name: "acme-web"})
+		okOps, _ := EvalProjectCEL(res.CEL, ProjectContext{Name: "legacy-ops"})
+		if !okWeb || okOps {
+			t.Fatalf("expected %q to match acme-web and reject legacy-ops", res.CEL)
+		}
+	})
+
+	t.Run("natural language repo org and exclusion", func(t *testing.T) {
+		res := GenerateProjectCEL(ProjectCELGenerateRequest{
+			Prompt:            "acme/ のリポジトリで legacy-ops を除外",
+			AvailableProjects: available,
+		})
+		if err := ValidateProjectCEL(res.CEL); err != nil {
+			t.Fatalf("generated Project CEL %q is invalid: %v", res.CEL, err)
+		}
+		okWeb, _ := EvalProjectCEL(res.CEL, ProjectContext{Name: "acme-web", RepoURL: "https://github.com/acme/web"})
+		okLegacy, _ := EvalProjectCEL(res.CEL, ProjectContext{Name: "legacy-ops", RepoURL: "https://github.com/acme/legacy"})
+		if !okWeb || okLegacy {
+			t.Fatalf("expected %q to match acme-web and exclude legacy-ops", res.CEL)
+		}
+	})
+}

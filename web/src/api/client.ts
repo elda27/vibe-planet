@@ -97,6 +97,43 @@ export interface AgentModelsResponse {
   warning?: string;
 }
 
+export interface QuotaBucket {
+  id: string;
+  name: string;
+  window?: string;
+  window_mins?: number;
+  remaining_percent: number;
+  used_percent: number;
+  reset_at?: string;
+  description?: string;
+}
+
+export interface QuotaGroup {
+  id: string;
+  name: string;
+  description?: string;
+  buckets: QuotaBucket[];
+}
+
+export interface QuotaCredits {
+  has_credits: boolean;
+  unlimited: boolean;
+  balance?: string;
+}
+
+export interface AgentQuotaResponse {
+  provider: string;
+  supported: boolean;
+  available: boolean;
+  source?: 'live' | 'cache' | 'offline' | 'unsupported' | 'error';
+  plan?: string;
+  description?: string;
+  groups: QuotaGroup[];
+  credits?: QuotaCredits;
+  fetched_at?: string;
+  warning?: string;
+}
+
 export interface Project {
   id: string;
   agent_id?: string;
@@ -222,6 +259,22 @@ export interface LiveEvent {
   payload: any;
 }
 
+export interface TerminalSession {
+  terminal_id: string;
+  agent_id: string;
+  agent_name?: string;
+  workspace_id?: string;
+  workspace_name?: string;
+  work_dir?: string;
+  label?: string;
+  cols: number;
+  rows: number;
+  attached: boolean;
+  created_at: string;
+  last_activity_at: string;
+  detached_at?: string;
+}
+
 export type TaskStatus = 'backlog' | 'todo' | 'in_progress' | 'in_review' | 'done' | 'cancelled';
 export type TaskPriority = 'low' | 'medium' | 'high' | 'urgent';
 
@@ -251,14 +304,18 @@ export interface Task {
 }
 
 export interface KanbanColumnConfig {
-  id: TaskStatus;
+  id: string;
   label: string;
+  cel?: string;
   hidden?: boolean;
 }
 
 export interface KanbanWorkspace {
   id: string;
   project_id?: string;
+  project_ids?: string[];
+  project_cel: string;
+  matched_project_ids?: string[];
   name: string;
   description: string;
   github_repo?: string;
@@ -268,6 +325,20 @@ export interface KanbanWorkspace {
   position: number;
   created_at: string;
   updated_at: string;
+}
+
+export interface ProjectRemoteInfo {
+  project_id: string;
+  project_name: string;
+  remote_name?: string;
+  repo_url?: string;
+  github_repo?: string;
+  default_branch?: string;
+  source: 'project' | 'git_remote' | 'none';
+}
+
+export interface ResolveProjectRemotesResponse {
+  remotes: Record<string, ProjectRemoteInfo>;
 }
 
 export interface CELGenerateResponse {
@@ -378,6 +449,7 @@ export interface GitReviewChangesResult {
   repo_root?: string;
   branch?: string;
   files: GitReviewFile[];
+  repos?: GitReviewChangesResult[];
 }
 
 export interface GitBlockedFileNotice {

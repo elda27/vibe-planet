@@ -26,9 +26,17 @@ type ServerConfig struct {
 	BootstrapUsername  string         `json:"bootstrap_username"`
 	BootstrapPassword  string         `json:"bootstrap_password"`
 	BootstrapEmail     string         `json:"bootstrap_email"`
-	AllowRegistration  bool           `json:"allow_registration"`
-	SessionTTLHours    int            `json:"session_ttl_hours"`
-	AgentCertTTLDays   int            `json:"agent_cert_ttl_days"`
+	AllowRegistration         bool         `json:"allow_registration"`
+	SessionTTLHours           int          `json:"session_ttl_hours"`
+	SessionIdleTimeoutMinutes int          `json:"session_idle_timeout_minutes,omitempty"`
+	StrictSessionBinding      bool         `json:"strict_session_binding,omitempty"`
+	RequireStepUpAuth         bool         `json:"require_step_up_auth,omitempty"`
+	StepUpWindowMinutes       int          `json:"step_up_window_minutes,omitempty"`
+	RequireMFAForPrivileged   bool         `json:"require_mfa_for_privileged,omitempty"`
+	RequireInteractivePTY     bool         `json:"require_interactive_pty,omitempty"`
+	MaxPTYsPerUser            int          `json:"max_ptys_per_user,omitempty"`
+	PTYIdleTimeoutMinutes     int          `json:"pty_idle_timeout_minutes,omitempty"`
+	AgentCertTTLDays          int          `json:"agent_cert_ttl_days"`
 	OIDC               *OIDCConfig    `json:"oidc,omitempty"`
 	CloudflareAccess   *CFAccessCfg   `json:"cloudflare_access,omitempty"`
 	TrustedProxyCIDRs  []string       `json:"trusted_proxy_cidrs,omitempty"`
@@ -238,19 +246,35 @@ func (c ServerConfig) MasterSecret() string {
 // RuntimeSettings represents server settings that can be modified dynamically via the Settings UI
 // and persisted encrypted in PostgreSQL.
 type RuntimeSettings struct {
-	AllowRegistration bool         `json:"allow_registration"`
-	SessionTTLHours   int          `json:"session_ttl_hours"`
-	AgentCertTTLDays  int          `json:"agent_cert_ttl_days"`
-	OIDC              OIDCConfig   `json:"oidc"`
-	CloudflareAccess  CFAccessCfg  `json:"cloudflare_access"`
+	AllowRegistration         bool        `json:"allow_registration"`
+	SessionTTLHours           int         `json:"session_ttl_hours"`
+	SessionIdleTimeoutMinutes int         `json:"session_idle_timeout_minutes,omitempty"`
+	StrictSessionBinding      bool        `json:"strict_session_binding,omitempty"`
+	RequireStepUpAuth         bool        `json:"require_step_up_auth,omitempty"`
+	StepUpWindowMinutes       int         `json:"step_up_window_minutes,omitempty"`
+	RequireMFAForPrivileged   bool        `json:"require_mfa_for_privileged,omitempty"`
+	RequireInteractivePTY     bool        `json:"require_interactive_pty,omitempty"`
+	MaxPTYsPerUser            int         `json:"max_ptys_per_user,omitempty"`
+	PTYIdleTimeoutMinutes     int         `json:"pty_idle_timeout_minutes,omitempty"`
+	AgentCertTTLDays          int         `json:"agent_cert_ttl_days"`
+	OIDC                      OIDCConfig  `json:"oidc"`
+	CloudflareAccess          CFAccessCfg `json:"cloudflare_access"`
 }
 
 // RuntimeSettingsFromConfig extracts editable runtime settings from a ServerConfig.
 func (c ServerConfig) RuntimeSettings() RuntimeSettings {
 	rs := RuntimeSettings{
-		AllowRegistration: c.AllowRegistration,
-		SessionTTLHours:   c.SessionTTLHours,
-		AgentCertTTLDays:  c.AgentCertTTLDays,
+		AllowRegistration:         c.AllowRegistration,
+		SessionTTLHours:           c.SessionTTLHours,
+		SessionIdleTimeoutMinutes: c.SessionIdleTimeoutMinutes,
+		StrictSessionBinding:      c.StrictSessionBinding,
+		RequireStepUpAuth:         c.RequireStepUpAuth,
+		StepUpWindowMinutes:       c.StepUpWindowMinutes,
+		RequireMFAForPrivileged:   c.RequireMFAForPrivileged,
+		RequireInteractivePTY:     c.RequireInteractivePTY,
+		MaxPTYsPerUser:            c.MaxPTYsPerUser,
+		PTYIdleTimeoutMinutes:     c.PTYIdleTimeoutMinutes,
+		AgentCertTTLDays:          c.AgentCertTTLDays,
 		OIDC: OIDCConfig{
 			Enabled:     false,
 			DisplayName: "SSO (OIDC)",

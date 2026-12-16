@@ -9,6 +9,9 @@ import (
 	"unicode"
 )
 
+// MaxCELExprLength bounds CEL expressions to prevent pathological inputs / DoS.
+const MaxCELExprLength = 2048
+
 // IssueContext represents the fields of a Kanban task / GitHub issue exposed to CEL expressions.
 type IssueContext struct {
 	Title             string
@@ -23,23 +26,63 @@ type IssueContext struct {
 	ParentTaskID      string
 	ParentIssueNumber int
 	ParentIssueTitle  string
+	ProjectID         string
+	ProjectName       string
+	ProjectRepoPath   string
+	ProjectRepoURL    string
+}
+
+// ProjectContext represents the fields of a Project exposed to Workspace Project CEL expressions.
+type ProjectContext struct {
+	ID              string
+	Name            string
+	Description     string
+	RepoPath        string
+	RepoURL         string
+	GitHubRepo      string
+	DefaultBranch   string
+	DefaultProvider string
+	AgentID         string
+	AgentName       string
+	ImportSource    string
+}
+
+// ProjectCELGenerateRequest carries structured filters and/or a natural language prompt for Project CEL synthesis.
+type ProjectCELGenerateRequest struct {
+	Prompt            string   `json:"prompt"`
+	AvailableProjects []string `json:"available_projects"`
+	IncludeProjects   []string `json:"include_projects"`
+	ExcludeProjects   []string `json:"exclude_projects"`
+	NamePrefixes      []string `json:"name_prefixes"`
+	PathPrefixes      []string `json:"path_prefixes"`
+	RepoPrefixes      []string `json:"repo_prefixes"`
+	Providers         []string `json:"providers"`
+	MatchMode         string   `json:"match_mode"` // "any" (OR, default) | "all" (AND)
 }
 
 // CELGenerateRequest carries structured filters and/or a natural language prompt for CEL synthesis.
 type CELGenerateRequest struct {
-	Prompt          string   `json:"prompt"`
-	AvailableLabels []string `json:"available_labels"`
-	IncludeLabels   []string `json:"include_labels"`
-	ExcludeLabels   []string `json:"exclude_labels"`
-	LabelPrefixes   []string `json:"label_prefixes"`
-	MatchMode       string   `json:"match_mode"` // "all" (AND) | "any" (OR)
-	Priorities      []string `json:"priorities"`
-	Statuses        []string `json:"statuses"`
-	OnlyOpen        bool     `json:"only_open"`
-	OnlyGitHub      bool     `json:"only_github"`
-	OnlyWithParent  bool     `json:"only_with_parent"`
-	ParentIssue     int      `json:"parent_issue"`
-	Repo            string   `json:"repo"`
+	Target            string   `json:"target"` // "task" (default) | "project"
+	Prompt            string   `json:"prompt"`
+	AvailableLabels   []string `json:"available_labels"`
+	IncludeLabels     []string `json:"include_labels"`
+	ExcludeLabels     []string `json:"exclude_labels"`
+	LabelPrefixes     []string `json:"label_prefixes"`
+	MatchMode         string   `json:"match_mode"` // "all" (AND) | "any" (OR)
+	Priorities        []string `json:"priorities"`
+	Statuses          []string `json:"statuses"`
+	OnlyOpen          bool     `json:"only_open"`
+	OnlyGitHub        bool     `json:"only_github"`
+	OnlyWithParent    bool     `json:"only_with_parent"`
+	ParentIssue       int      `json:"parent_issue"`
+	Repo              string   `json:"repo"`
+	AvailableProjects []string `json:"available_projects"`
+	IncludeProjects   []string `json:"include_projects"`
+	ExcludeProjects   []string `json:"exclude_projects"`
+	NamePrefixes      []string `json:"name_prefixes"`
+	PathPrefixes      []string `json:"path_prefixes"`
+	RepoPrefixes      []string `json:"repo_prefixes"`
+	Providers         []string `json:"providers"`
 }
 
 // CELGenerateResult returns the auto-generated CEL expression and human-readable explanation.
@@ -55,6 +98,9 @@ func ValidateCEL(expr string) error {
 	if trimmed == "" {
 		return nil
 	}
+	if len(trimmed) > MaxCELExprLength {
+		return fmt.Errorf("CEL expression exceeds maximum length of %d characters", MaxCELExprLength)
+	}
 	_, err := EvalCEL(trimmed, IssueContext{
 		Title:             "sample",
 		Description:       "sample",
@@ -65,15 +111,56 @@ func ValidateCEL(expr string) error {
 		GitHubRepo:        "owner/repo",
 		GitHubIssueNumber: 1,
 		GitHubIssueState:  "open",
+		ProjectID:         "proj-sample",
+		ProjectName:       "sample-project",
+		ProjectRepoPath:   "/workspace/sample",
+		ProjectRepoURL:    "https://github.com/owner/repo.git",
+	})
+	return err
+}
+
+// ValidateProjectCEL checks whether expr is a valid boolean CEL expression for ProjectContext.
+func ValidateProjectCEL(expr string) error {
+	trimmed := strings.TrimSpace(expr)
+	if trimmed == "" {
+		return nil
+	}
+	if len(trimmed) > MaxCELExprLength {
+		return fmt.Errorf("CEL expression exceeds maximum length of %d characters", MaxCELExprLength)
+	}
+	_, err := EvalProjectCEL(trimmed, ProjectContext{
+		ID:              "proj-sample",
+		Name:            "sample-project",
+		Description:     "sample",
+		RepoPath:        "/workspace/sample",
+		RepoURL:         "https://github.com/owner/repo.git",
+		GitHubRepo:      "owner/repo",
+		DefaultBranch:   "main",
+		DefaultProvider: "shell",
+		AgentID:         "agent-sample",
+		AgentName:       "devbox",
+		ImportSource:    "manual",
 	})
 	return err
 }
 
 // EvalCEL parses and evaluates a CEL expression against an IssueContext.
 func EvalCEL(expr string, ctx IssueContext) (bool, error) {
+	return evalCELExpr(expr, buildCELEnv(ctx))
+}
+
+// EvalProjectCEL parses and evaluates a CEL expression against a ProjectContext.
+func EvalProjectCEL(expr string, ctx ProjectContext) (bool, error) {
+	return evalCELExpr(expr, buildProjectCELEnv(ctx))
+}
+
+func evalCELExpr(expr string, env map[string]any) (bool, error) {
 	trimmed := strings.TrimSpace(expr)
 	if trimmed == "" {
 		return true, nil
+	}
+	if len(trimmed) > MaxCELExprLength {
+		return false, fmt.Errorf("CEL expression exceeds maximum length of %d characters", MaxCELExprLength)
 	}
 	tokens, err := tokenizeCEL(trimmed)
 	if err != nil {
@@ -87,7 +174,6 @@ func EvalCEL(expr string, ctx IssueContext) (bool, error) {
 	if p.cur().kind != tokEOF {
 		return false, fmt.Errorf("unexpected token %q at position %d", p.cur().text, p.cur().pos)
 	}
-	env := buildCELEnv(ctx)
 	val, err := evalCELNode(node, env)
 	if err != nil {
 		return false, err
@@ -99,6 +185,56 @@ func EvalCEL(expr string, ctx IssueContext) (bool, error) {
 	return b, nil
 }
 
+func extractProjectGitHubRepo(explicit, repoURL string) string {
+	if s := strings.TrimSpace(explicit); s != "" {
+		if norm, err := ParseGitHubRepo(s); err == nil {
+			return norm
+		}
+		return s
+	}
+	if s := strings.TrimSpace(repoURL); s != "" {
+		if norm, err := ParseGitHubRepo(s); err == nil {
+			return norm
+		}
+	}
+	return ""
+}
+
+func buildProjectCELEnv(ctx ProjectContext) map[string]any {
+	repo := extractProjectGitHubRepo(ctx.GitHubRepo, ctx.RepoURL)
+	hasRepoURL := strings.TrimSpace(ctx.RepoURL) != ""
+	hasAgent := strings.TrimSpace(ctx.AgentID) != ""
+	projMap := map[string]any{
+		"id":               ctx.ID,
+		"project_id":       ctx.ID,
+		"name":             ctx.Name,
+		"project_name":     ctx.Name,
+		"description":      ctx.Description,
+		"repo_path":        ctx.RepoPath,
+		"path":             ctx.RepoPath,
+		"repo_url":         ctx.RepoURL,
+		"url":              ctx.RepoURL,
+		"repo":             repo,
+		"github_repo":      repo,
+		"default_branch":   ctx.DefaultBranch,
+		"branch":           ctx.DefaultBranch,
+		"default_provider": ctx.DefaultProvider,
+		"provider":         ctx.DefaultProvider,
+		"agent_id":         ctx.AgentID,
+		"agent_name":       ctx.AgentName,
+		"agent":            ctx.AgentName,
+		"import_source":    ctx.ImportSource,
+		"has_repo_url":     hasRepoURL,
+		"has_agent":        hasAgent,
+	}
+	env := make(map[string]any, len(projMap)+1)
+	for k, v := range projMap {
+		env[k] = v
+	}
+	env["project"] = projMap
+	return env
+}
+
 func buildCELEnv(ctx IssueContext) map[string]any {
 	labels := ctx.Labels
 	if labels == nil {
@@ -106,6 +242,14 @@ func buildCELEnv(ctx IssueContext) map[string]any {
 	}
 	hasParent := ctx.ParentIssueNumber > 0 || strings.TrimSpace(ctx.ParentTaskID) != ""
 	isGitHub := ctx.GitHubIssueNumber > 0 || strings.TrimSpace(ctx.GitHubRepo) != ""
+	projRepo := extractProjectGitHubRepo("", ctx.ProjectRepoURL)
+	projMap := map[string]any{
+		"id":        ctx.ProjectID,
+		"name":      ctx.ProjectName,
+		"repo_path": ctx.ProjectRepoPath,
+		"repo_url":  ctx.ProjectRepoURL,
+		"repo":      projRepo,
+	}
 	return map[string]any{
 		"labels":              labels,
 		"tags":                labels,
@@ -126,6 +270,11 @@ func buildCELEnv(ctx IssueContext) map[string]any {
 		"has_parent":          hasParent,
 		"provider":            ctx.Provider,
 		"is_github":           isGitHub,
+		"project_id":          ctx.ProjectID,
+		"project_name":        ctx.ProjectName,
+		"project_repo_path":   ctx.ProjectRepoPath,
+		"project_repo_url":    ctx.ProjectRepoURL,
+		"project":             projMap,
 	}
 }
 
@@ -315,6 +464,10 @@ type celMethod struct {
 	name   string
 	args   []celNode
 }
+type celField struct {
+	target celNode
+	name   string
+}
 
 type celParser struct {
 	tokens []celToken
@@ -409,17 +562,18 @@ func (p *celParser) parsePostfix() (celNode, error) {
 	for p.cur().kind == tokDot {
 		p.advance()
 		if p.cur().kind != tokIdent {
-			return nil, fmt.Errorf("expected method name after '.' at position %d", p.cur().pos)
+			return nil, fmt.Errorf("expected field or method name after '.' at position %d", p.cur().pos)
 		}
-		methodName := p.advance().text
-		if p.cur().kind != tokLParen {
-			return nil, fmt.Errorf("expected '(' after .%s at position %d", methodName, p.cur().pos)
+		memberName := p.advance().text
+		if p.cur().kind == tokLParen {
+			args, err := p.parseArgList()
+			if err != nil {
+				return nil, err
+			}
+			node = celMethod{target: node, name: memberName, args: args}
+		} else {
+			node = celField{target: node, name: memberName}
 		}
-		args, err := p.parseArgList()
-		if err != nil {
-			return nil, err
-		}
-		node = celMethod{target: node, name: methodName, args: args}
 	}
 	return node, nil
 }
@@ -663,15 +817,28 @@ func evalCELNode(node celNode, env map[string]any) (any, error) {
 			if len(n.args) != 1 {
 				return nil, fmt.Errorf("has() expects 1 argument")
 			}
-			id, ok := n.args[0].(celIdent)
-			if !ok {
-				return nil, fmt.Errorf("has() expects an identifier")
+			var v any
+			var exists bool
+			switch arg := n.args[0].(type) {
+			case celIdent:
+				if arg.name == "parent_issue" || arg.name == "parent_issue_number" || arg.name == "parent" {
+					hp, _ := env["has_parent"].(bool)
+					return hp, nil
+				}
+				v, exists = env[arg.name]
+			case celField:
+				targetVal, err := evalCELNode(arg.target, env)
+				if err != nil {
+					return false, nil
+				}
+				m, ok := targetVal.(map[string]any)
+				if !ok {
+					return false, nil
+				}
+				v, exists = m[arg.name]
+			default:
+				return nil, fmt.Errorf("has() expects an identifier or field access")
 			}
-			if id.name == "parent_issue" || id.name == "parent_issue_number" || id.name == "parent" {
-				hp, _ := env["has_parent"].(bool)
-				return hp, nil
-			}
-			v, exists := env[id.name]
 			if !exists {
 				return false, nil
 			}
@@ -690,6 +857,20 @@ func evalCELNode(node celNode, env map[string]any) (any, error) {
 		default:
 			return nil, fmt.Errorf("unknown function %q", n.name)
 		}
+	case celField:
+		targetVal, err := evalCELNode(n.target, env)
+		if err != nil {
+			return nil, err
+		}
+		m, ok := targetVal.(map[string]any)
+		if !ok {
+			return nil, fmt.Errorf("cannot access field .%s on %T", n.name, targetVal)
+		}
+		v, exists := m[n.name]
+		if !exists {
+			return nil, fmt.Errorf("unknown field %q", n.name)
+		}
+		return v, nil
 	case celMethod:
 		if n.name == "exists" || n.name == "all" {
 			return evalListMacro(n.target, n.name, n.args, env)
@@ -1231,4 +1412,257 @@ func splitLabelTokens(prompt string) []string {
 	}
 	flush()
 	return out
+}
+
+// --- Project CEL Auto-Generator ---
+
+var (
+	reProjPrefixJP = regexp.MustCompile(`([A-Za-z0-9_./-]+)\s*(?:で始まる|始まりの|系|プレフィックス|\*)`)
+	reProjPrefixEN = regexp.MustCompile(`(?i)(?:starts?\s*with|prefix)\s+["']?([A-Za-z0-9_./-]+)["']?`)
+	reProjPathJP   = regexp.MustCompile(`(/[A-Za-z0-9_./-]+)\s*(?:配下|以下|の中|の下)?`)
+	reProjOrgSlash = regexp.MustCompile(`([A-Za-z0-9_.-]+/)\s*(?:の|リポジトリ|配下|\*)?`)
+)
+
+// GenerateProjectCEL synthesizes a clean, validated Project CEL expression for Workspace project containment.
+func GenerateProjectCEL(req ProjectCELGenerateRequest) CELGenerateResult {
+	includeSet := make(map[string]bool)
+	excludeSet := make(map[string]bool)
+	namePrefixSet := make(map[string]bool)
+	pathPrefixSet := make(map[string]bool)
+	repoPrefixSet := make(map[string]bool)
+	providerSet := make(map[string]bool)
+	var includeOrder, excludeOrder, namePrefixOrder, pathPrefixOrder, repoPrefixOrder, providerOrder []string
+
+	addUnique := func(set map[string]bool, order *[]string, v string) {
+		v = strings.TrimSpace(v)
+		if v == "" || set[v] {
+			return
+		}
+		set[v] = true
+		*order = append(*order, v)
+	}
+
+	for _, p := range req.IncludeProjects {
+		addUnique(includeSet, &includeOrder, p)
+	}
+	for _, p := range req.ExcludeProjects {
+		addUnique(excludeSet, &excludeOrder, p)
+	}
+	for _, pref := range req.NamePrefixes {
+		addUnique(namePrefixSet, &namePrefixOrder, pref)
+	}
+	for _, pref := range req.PathPrefixes {
+		addUnique(pathPrefixSet, &pathPrefixOrder, pref)
+	}
+	for _, pref := range req.RepoPrefixes {
+		addUnique(repoPrefixSet, &repoPrefixOrder, pref)
+	}
+	for _, prov := range req.Providers {
+		addUnique(providerSet, &providerOrder, strings.ToLower(prov))
+	}
+
+	prompt := strings.TrimSpace(req.Prompt)
+	if prompt != "" {
+		lower := strings.ToLower(prompt)
+
+		// Detect filesystem path prefixes like "/workspace/acme"
+		for _, m := range reProjPathJP.FindAllStringSubmatch(prompt, -1) {
+			if len(m) >= 2 && strings.HasPrefix(m[1], "/") {
+				addUnique(pathPrefixSet, &pathPrefixOrder, m[1])
+			}
+		}
+
+		// Detect GitHub org/repo prefixes like "acme/"
+		for _, m := range reProjOrgSlash.FindAllStringSubmatch(prompt, -1) {
+			if len(m) >= 2 && !strings.HasPrefix(m[1], "/") {
+				candidate := m[1]
+				// Ignore if it's part of a filesystem path already matched
+				partOfPath := false
+				for _, pp := range pathPrefixOrder {
+					if strings.Contains(pp, candidate) {
+						partOfPath = true
+						break
+					}
+				}
+				if !partOfPath {
+					addUnique(repoPrefixSet, &repoPrefixOrder, candidate)
+				}
+			}
+		}
+
+		// Detect name prefixes like "acme- で始まる" or "prefix acme-"
+		for _, re := range []*regexp.Regexp{reProjPrefixJP, reProjPrefixEN} {
+			for _, m := range re.FindAllStringSubmatch(prompt, -1) {
+				if len(m) >= 2 {
+					cand := m[1]
+					if strings.HasPrefix(cand, "/") {
+						addUnique(pathPrefixSet, &pathPrefixOrder, cand)
+					} else if strings.HasSuffix(cand, "/") {
+						addUnique(repoPrefixSet, &repoPrefixOrder, cand)
+					} else {
+						addUnique(namePrefixSet, &namePrefixOrder, cand)
+					}
+				}
+			}
+		}
+
+		// Detect known providers
+		for _, prov := range []string{"claude", "codex", "opencode", "agy", "copilot", "shell"} {
+			if regexp.MustCompile(`(?i)(?:^|[\s、,・/])` + prov + `(?:$|[\s、,・/の])`).MatchString(prompt) {
+				addUnique(providerSet, &providerOrder, prov)
+			}
+		}
+
+		// Match available project names longest-first
+		avail := make([]string, 0, len(req.AvailableProjects))
+		for _, name := range req.AvailableProjects {
+			if trimmed := strings.TrimSpace(name); trimmed != "" {
+				avail = append(avail, trimmed)
+			}
+		}
+		sort.Slice(avail, func(i, j int) bool { return len(avail[i]) > len(avail[j]) })
+
+		excludeKeywords := []string{"除外", "以外", "を含まない", "なし", "exclude", "without", "not "}
+		isExcludedAt := func(idx int, tokenLen int) bool {
+			afterEnd := idx + tokenLen + 24
+			if afterEnd > len(lower) {
+				afterEnd = len(lower)
+			}
+			after := lower[idx+tokenLen : afterEnd]
+			for _, kw := range []string{"を除外", "以外", "を含まない", "なし", "除外"} {
+				if strings.Contains(after, kw) {
+					return true
+				}
+			}
+			beforeStart := idx - 24
+			if beforeStart < 0 {
+				beforeStart = 0
+			}
+			before := lower[beforeStart:idx]
+			for _, kw := range excludeKeywords {
+				if strings.HasSuffix(strings.TrimSpace(before), strings.TrimSpace(kw)) ||
+					strings.Contains(before, "除外:") || strings.Contains(before, "exclude:") ||
+					strings.Contains(before, "without ") || strings.HasSuffix(before, "!") || strings.HasSuffix(before, "-") {
+					return true
+				}
+			}
+			return false
+		}
+
+		for _, projName := range avail {
+			nameLower := strings.ToLower(projName)
+			if idx := strings.Index(lower, nameLower); idx >= 0 {
+				if namePrefixSet[projName] {
+					continue
+				}
+				if isExcludedAt(idx, len(nameLower)) {
+					addUnique(excludeSet, &excludeOrder, projName)
+				} else {
+					addUnique(includeSet, &includeOrder, projName)
+				}
+			}
+		}
+	}
+
+	var positiveClauses []string
+	var negativeClauses []string
+	var explanations []string
+	var matched []string
+
+	// Include projects
+	var activeIncludes []string
+	for _, p := range includeOrder {
+		if !excludeSet[p] {
+			activeIncludes = append(activeIncludes, p)
+			matched = append(matched, p)
+		}
+	}
+	if len(activeIncludes) == 1 {
+		positiveClauses = append(positiveClauses, fmt.Sprintf("name == %q", activeIncludes[0]))
+		explanations = append(explanations, fmt.Sprintf("プロジェクト %q を包含", activeIncludes[0]))
+	} else if len(activeIncludes) > 1 {
+		quoted := make([]string, len(activeIncludes))
+		for i, p := range activeIncludes {
+			quoted[i] = fmt.Sprintf("%q", p)
+		}
+		positiveClauses = append(positiveClauses, fmt.Sprintf("name in [%s]", strings.Join(quoted, ", ")))
+		explanations = append(explanations, fmt.Sprintf("プロジェクト [%s] を包含", strings.Join(activeIncludes, ", ")))
+	}
+
+	// Name prefixes
+	for _, pref := range namePrefixOrder {
+		positiveClauses = append(positiveClauses, fmt.Sprintf("name.startsWith(%q)", pref))
+		explanations = append(explanations, fmt.Sprintf("名前が %q で始まるプロジェクト", pref))
+	}
+
+	// Repo prefixes
+	for _, pref := range repoPrefixOrder {
+		positiveClauses = append(positiveClauses, fmt.Sprintf("repo.startsWith(%q)", pref))
+		explanations = append(explanations, fmt.Sprintf("リポジトリが %q で始まるプロジェクト", pref))
+	}
+
+	// Path prefixes
+	for _, pref := range pathPrefixOrder {
+		positiveClauses = append(positiveClauses, fmt.Sprintf("repo_path.startsWith(%q)", pref))
+		explanations = append(explanations, fmt.Sprintf("パス %q 配下のプロジェクト", pref))
+	}
+
+	// Providers
+	if len(providerOrder) == 1 {
+		positiveClauses = append(positiveClauses, fmt.Sprintf("default_provider == %q", providerOrder[0]))
+		explanations = append(explanations, fmt.Sprintf("Provider %s", providerOrder[0]))
+	} else if len(providerOrder) > 1 {
+		quoted := make([]string, len(providerOrder))
+		for i, prov := range providerOrder {
+			quoted[i] = fmt.Sprintf("%q", prov)
+		}
+		positiveClauses = append(positiveClauses, fmt.Sprintf("default_provider in [%s]", strings.Join(quoted, ", ")))
+		explanations = append(explanations, fmt.Sprintf("Provider [%s]", strings.Join(providerOrder, ", ")))
+	}
+
+	// Exclude projects
+	if len(excludeOrder) == 1 {
+		negativeClauses = append(negativeClauses, fmt.Sprintf("name != %q", excludeOrder[0]))
+		explanations = append(explanations, fmt.Sprintf("プロジェクト %q を除外", excludeOrder[0]))
+		matched = append(matched, excludeOrder[0])
+	} else if len(excludeOrder) > 1 {
+		quoted := make([]string, len(excludeOrder))
+		for i, p := range excludeOrder {
+			quoted[i] = fmt.Sprintf("%q", p)
+		}
+		negativeClauses = append(negativeClauses, fmt.Sprintf("!(name in [%s])", strings.Join(quoted, ", ")))
+		explanations = append(explanations, fmt.Sprintf("プロジェクト [%s] を除外", strings.Join(excludeOrder, ", ")))
+		matched = append(matched, excludeOrder...)
+	}
+
+	matchMode := strings.ToLower(strings.TrimSpace(req.MatchMode))
+	var finalClauses []string
+	if len(positiveClauses) == 1 {
+		finalClauses = append(finalClauses, positiveClauses[0])
+	} else if len(positiveClauses) > 1 {
+		if matchMode == "all" {
+			finalClauses = append(finalClauses, strings.Join(positiveClauses, " && "))
+		} else {
+			joined := strings.Join(positiveClauses, " || ")
+			if len(negativeClauses) > 0 {
+				joined = "(" + joined + ")"
+			}
+			finalClauses = append(finalClauses, joined)
+		}
+	}
+	finalClauses = append(finalClauses, negativeClauses...)
+
+	celExpr := strings.Join(finalClauses, " && ")
+	explanation := "すべてのプロジェクトを包含"
+	if len(explanations) > 0 {
+		explanation = strings.Join(explanations, " / ")
+	}
+	if matched == nil {
+		matched = []string{}
+	}
+	return CELGenerateResult{
+		CEL:           celExpr,
+		Explanation:   explanation,
+		MatchedLabels: matched,
+	}
 }
