@@ -515,6 +515,7 @@ export function ChatReviewPanel({
           }),
         }
       );
+      await loadChanges(true);
       setNotice({
         tone: 'success',
         message:
@@ -522,7 +523,6 @@ export function ChatReviewPanel({
             ? `${prefix}${res.reverted_paths[0]} の変更を Revert しました`
             : `${prefix}${res.reverted_paths.length} 件の変更を Revert しました`,
       });
-      await loadChanges(true);
     } catch (e: any) {
       setNotice({
         tone: 'error',

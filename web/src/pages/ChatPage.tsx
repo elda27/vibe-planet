@@ -238,7 +238,7 @@ function ActiveTurnElapsed({ startedAt }: { startedAt?: string }) {
   const seconds = Math.max(0, Math.floor((now - (start > 0 ? start : openedAt)) / 1000));
   return (
     <span className="text-[11px] font-mono text-indigo-300/75 shrink-0 tabular-nums">
-      {Math.floor(seconds / 60)}:{String(seconds % 60).padStart(2, '0')}
+      経過時間 {Math.floor(seconds / 60)}:{String(seconds % 60).padStart(2, '0')}
     </span>
   );
 }
