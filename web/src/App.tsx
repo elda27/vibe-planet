@@ -1376,6 +1376,7 @@ export function App() {
               agents={agents}
               tasks={tasks}
               workspaces={workspaces}
+              sessions={sessions}
               kanbanWorkspaces={kanbanWorkspaces}
               onKanbanWorkspacesChange={setKanbanWorkspaces}
               selectedKanbanWorkspaceId={selectedKanbanWorkspaceId}

@@ -275,7 +275,9 @@ export interface TerminalSession {
   detached_at?: string;
 }
 
-export type TaskStatus = 'backlog' | 'todo' | 'in_progress' | 'in_review' | 'done' | 'cancelled';
+export type BuiltinTaskStatus = 'backlog' | 'todo' | 'in_progress' | 'needs_attention' | 'in_review' | 'done' | 'cancelled';
+export type TaskStatus = BuiltinTaskStatus | (string & {});
+export type AgentAutomationStatus = '' | 'idle' | 'running' | 'waiting_permission' | 'completed' | 'failed' | 'cancelled';
 export type TaskPriority = 'low' | 'medium' | 'high' | 'urgent';
 
 export interface Task {
@@ -291,6 +293,8 @@ export interface Task {
   target_provider: string;
   active_workspace_id?: string;
   active_session_id?: string;
+  agent_status?: AgentAutomationStatus;
+  automation_note?: string;
   github_repo?: string;
   github_issue_number?: number;
   github_issue_url?: string;
@@ -307,6 +311,7 @@ export interface KanbanColumnConfig {
   id: string;
   label: string;
   cel?: string;
+  color?: string;
   hidden?: boolean;
 }
 

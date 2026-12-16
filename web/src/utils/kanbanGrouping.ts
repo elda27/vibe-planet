@@ -1,4 +1,4 @@
-import { Task, TaskStatus } from '../api/client';
+import { Task } from '../api/client';
 
 export interface ParentIssueGroup {
   key: string;
@@ -12,14 +12,15 @@ export interface ParentIssueGroup {
   totalCount: number;
   doneCount: number;
   progressPercent: number;
-  countsByStatus: Record<TaskStatus, number>;
+  countsByStatus: Record<string, number>;
 }
 
-function emptyCounts(): Record<TaskStatus, number> {
+function emptyCounts(): Record<string, number> {
   return {
     backlog: 0,
     todo: 0,
     in_progress: 0,
+    needs_attention: 0,
     in_review: 0,
     done: 0,
     cancelled: 0,
@@ -157,6 +158,6 @@ function finalizeGroupMetrics(g: ParentIssueGroup) {
   }
   g.countsByStatus = counts;
   g.totalCount = g.children.length;
-  g.doneCount = counts.done || 0;
+  g.doneCount = (counts.done || 0) + (counts.completed || 0) + (counts.resolved || 0);
   g.progressPercent = g.totalCount > 0 ? Math.round((g.doneCount / g.totalCount) * 100) : 0;
 }

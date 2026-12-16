@@ -2,6 +2,7 @@ package hub
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/coder/websocket"
 	vpcrypto "github.com/elda27/vibe-planet/internal/crypto"
+	"github.com/elda27/vibe-planet/internal/store"
 )
 
 // @owasp OWASP-A01-03, ASVS-V08-07
@@ -397,4 +399,115 @@ func TestTerminalBrokerPersistentDetachReattachIsolationAndRevocation(t *testing
 	case <-time.After(2 * time.Second):
 		t.Fatal("expected detached persistent terminal to terminate on idle timeout")
 	}
+}
+
+type fakeTaskAutomationStore struct {
+	mu       sync.Mutex
+	tasks    map[string]store.Task
+	finished []struct {
+		sessionID string
+		status    string
+		summary   string
+	}
+}
+
+func (f *fakeTaskAutomationStore) GetTask(_ context.Context, userID, taskID string) (store.Task, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	t, ok := f.tasks[taskID]
+	if !ok || t.OwnerUserID != userID {
+		return store.Task{}, store.ErrNotFound
+	}
+	return t, nil
+}
+
+func (f *fakeTaskAutomationStore) UpdateTask(_ context.Context, userID string, t store.Task) (store.Task, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	cur, ok := f.tasks[t.ID]
+	if !ok || cur.OwnerUserID != userID {
+		return store.Task{}, store.ErrNotFound
+	}
+	t.OwnerUserID = userID
+	f.tasks[t.ID] = t
+	return t, nil
+}
+
+func (f *fakeTaskAutomationStore) FinishTaskAttemptBySession(_ context.Context, _, sessionID, status, summary string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.finished = append(f.finished, struct {
+		sessionID string
+		status    string
+		summary   string
+	}{sessionID: sessionID, status: status, summary: summary})
+	return nil
+}
+
+func TestHubTaskAutomationStateTransitions(t *testing.T) {
+	h := NewHub(nil)
+	ch, unsub := h.Events().Subscribe("user-alice")
+	defer unsub()
+
+	fs := &fakeTaskAutomationStore{
+		tasks: map[string]store.Task{
+			"task-1": {
+				ID:          "task-1",
+				OwnerUserID: "user-alice",
+				ProjectID:   "proj-1",
+				Title:       "Apply Terraform changes",
+				Status:      "in_progress",
+				AgentStatus: "running",
+			},
+		},
+	}
+
+	// 1. waiting_permission -> moves to needs_attention with extracted reason
+	h.applyTaskAutomationTransition(context.Background(), fs, "user-alice", "task-1", "sess-1", "waiting_permission", json.RawMessage(`{"tool":"bash","command":"terraform apply"}`))
+	got := fs.tasks["task-1"]
+	if got.Status != "needs_attention" || got.AgentStatus != "waiting_permission" || !strings.Contains(got.AutomationNote, "terraform apply") {
+		t.Fatalf("after waiting_permission: got %+v", got)
+	}
+	ev1 := <-ch
+	if ev1.Type != "task.updated" {
+		t.Fatalf("expected task.updated event, got %+v", ev1)
+	}
+
+	// 2. running (resumed after approval) -> moves back to in_progress & clears blocking note
+	h.applyTaskAutomationTransition(context.Background(), fs, "user-alice", "task-1", "sess-1", "running", nil)
+	got = fs.tasks["task-1"]
+	if got.Status != "in_progress" || got.AgentStatus != "running" || got.AutomationNote != "" {
+		t.Fatalf("after resume running: got %+v", got)
+	}
+	<-ch
+
+	// 3. failed -> moves to needs_attention with error note & finishes attempt as failed
+	h.applyTaskAutomationTransition(context.Background(), fs, "user-alice", "task-1", "sess-1", "failed", json.RawMessage(`{"error":"exit status 1: VPC limit exceeded"}`))
+	got = fs.tasks["task-1"]
+	if got.Status != "needs_attention" || got.AgentStatus != "failed" || !strings.Contains(got.AutomationNote, "VPC limit exceeded") {
+		t.Fatalf("after failed: got %+v", got)
+	}
+	if len(fs.finished) != 1 || fs.finished[0].status != "failed" {
+		t.Fatalf("expected attempt finished as failed, got %+v", fs.finished)
+	}
+	<-ch
+
+	// 4. completed (retry succeeded) -> moves to in_review & finishes attempt as review
+	fs.tasks["task-1"] = store.Task{
+		ID:          "task-1",
+		OwnerUserID: "user-alice",
+		ProjectID:   "proj-1",
+		Title:       "Apply Terraform changes",
+		Status:      "in_progress",
+		AgentStatus: "running",
+	}
+	h.applyTaskAutomationTransition(context.Background(), fs, "user-alice", "task-1", "sess-2", "completed", nil)
+	got = fs.tasks["task-1"]
+	if got.Status != "in_review" || got.AgentStatus != "completed" {
+		t.Fatalf("after completed: got %+v", got)
+	}
+	if len(fs.finished) != 2 || fs.finished[1].status != "review" {
+		t.Fatalf("expected attempt finished as review, got %+v", fs.finished)
+	}
+	<-ch
 }

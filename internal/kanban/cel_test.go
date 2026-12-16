@@ -164,6 +164,102 @@ func TestGenerateCEL(t *testing.T) {
 			t.Fatalf("expected %q to match parent_issue == 42", res.CEL)
 		}
 	})
+
+	t.Run("natural language agent automation states", func(t *testing.T) {
+		resAttn := GenerateCEL(CELGenerateRequest{
+			Prompt: "未処理で要対応のタスク",
+		})
+		if err := ValidateCEL(resAttn.CEL); err != nil {
+			t.Fatalf("generated CEL %q invalid: %v", resAttn.CEL, err)
+		}
+		ok, _ := EvalCEL(resAttn.CEL, IssueContext{Status: "needs_attention", AgentStatus: "failed"})
+		if !ok {
+			t.Fatalf("expected %q to match needs_attention failed task", resAttn.CEL)
+		}
+		no, _ := EvalCEL(resAttn.CEL, IssueContext{Status: "done", AgentStatus: "completed"})
+		if no {
+			t.Fatalf("expected %q not to match done task", resAttn.CEL)
+		}
+
+		resPerm := GenerateCEL(CELGenerateRequest{
+			Prompt: "承認待ちのエージェントタスク",
+		})
+		if err := ValidateCEL(resPerm.CEL); err != nil {
+			t.Fatalf("generated CEL %q invalid: %v", resPerm.CEL, err)
+		}
+		okPerm, _ := EvalCEL(resPerm.CEL, IssueContext{Status: "needs_attention", AgentStatus: "waiting_permission"})
+		if !okPerm {
+			t.Fatalf("expected %q to match waiting_permission task", resPerm.CEL)
+		}
+	})
+}
+
+func TestEvalCELAgentAutomationFields(t *testing.T) {
+	runningTask := IssueContext{
+		Title:           "Deploy staging cluster",
+		Status:          "in_progress",
+		AgentStatus:     "running",
+		AgentID:         "agent-ops-1",
+		ActiveSessionID: "sess-1",
+		AutomationNote:  "Running terraform plan",
+	}
+	failedTask := IssueContext{
+		Title:           "Rotate ingress TLS cert",
+		Status:          "needs_attention",
+		AgentStatus:     "failed",
+		AgentID:         "agent-ops-1",
+		ActiveSessionID: "sess-2",
+		AutomationNote:  "terraform apply failed: quota exceeded",
+	}
+	waitingApproval := IssueContext{
+		Title:           "Apply DB migration",
+		Status:          "plan_review",
+		AgentStatus:     "waiting_permission",
+		ActiveSessionID: "sess-3",
+		AutomationNote:  "Approval needed for kubectl apply",
+	}
+	resolvedFailed := IssueContext{
+		Title:           "Old failed task fixed manually",
+		Status:          "done",
+		AgentStatus:     "failed",
+		ActiveSessionID: "sess-4",
+	}
+	inProgressFailed := IssueContext{
+		Title:           "Failed before status sync",
+		Status:          "in_progress",
+		AgentStatus:     "failed",
+		ActiveSessionID: "sess-5",
+	}
+
+	cases := []struct {
+		name string
+		expr string
+		ctx  IssueContext
+		want bool
+	}{
+		{"agent_status running", `agent_status == "running" && has_session`, runningTask, true},
+		{"session_status alias", `session_status == "waiting_permission"`, waitingApproval, true},
+		{"running task does not need attention", `status == "in_progress" && !needs_attention`, runningTask, true},
+		{"failed needs_attention task", `needs_attention && agent_status == "failed"`, failedTask, true},
+		{"is_unhandled alias", `is_unhandled && automation_note.contains("quota")`, failedTask, true},
+		{"waiting_permission needs attention in custom non-terminal state", `needs_attention && is_blocked`, waitingApproval, true},
+		{"terminal done task does not need attention even with failed history", `needs_attention`, resolvedFailed, false},
+		{"in_progress task with failed agent_status needs attention", `needs_attention`, inProgressFailed, true},
+		{"in_progress healthy column excludes failed task", `status == "in_progress" && !needs_attention`, inProgressFailed, false},
+		{"agent_id match", `agent_id == "agent-ops-1" && has_active_session`, runningTask, true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := EvalCEL(tc.expr, tc.ctx)
+			if err != nil {
+				t.Fatalf("EvalCEL(%q) unexpected error: %v", tc.expr, err)
+			}
+			if got != tc.want {
+				t.Fatalf("EvalCEL(%q) = %v, want %v", tc.expr, got, tc.want)
+			}
+		})
+	}
 }
 
 func TestParseParentIssueFromBodyAndTaskLists(t *testing.T) {

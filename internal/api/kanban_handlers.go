@@ -17,6 +17,20 @@ import (
 
 var reKanbanColumnID = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,64}$`)
 
+var validKanbanColumnColors = map[string]bool{
+	"":        true,
+	"slate":   true,
+	"sky":     true,
+	"indigo":  true,
+	"rose":    true,
+	"amber":   true,
+	"emerald": true,
+	"violet":  true,
+	"cyan":    true,
+	"teal":    true,
+	"orange":  true,
+}
+
 func (s *Server) handleListTasks(w http.ResponseWriter, r *http.Request) {
 	p, _ := auth.PrincipalFrom(r.Context())
 	q := r.URL.Query()
@@ -86,6 +100,11 @@ func buildTaskIssueContext(t store.Task, proj store.Project) kanban.IssueContext
 		Priority:          t.Priority,
 		Labels:            t.Labels,
 		Provider:          t.TargetProvider,
+		AgentID:           t.TargetAgentID,
+		AgentStatus:       t.AgentStatus,
+		AutomationNote:    t.AutomationNote,
+		ActiveWorkspaceID: t.ActiveWorkspaceID,
+		ActiveSessionID:   t.ActiveSessionID,
 		GitHubRepo:        t.GitHubRepo,
 		GitHubIssueNumber: t.GitHubIssueNumber,
 		GitHubIssueState:  t.GitHubIssueState,
@@ -228,8 +247,19 @@ func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 	}
 	req.Title = strings.TrimSpace(req.Title)
 	req.ProjectID = strings.TrimSpace(req.ProjectID)
+	req.Status = strings.TrimSpace(req.Status)
+	req.AgentStatus = strings.TrimSpace(req.AgentStatus)
+	req.AutomationNote = store.SanitizeAutomationNote(req.AutomationNote)
 	if req.Title == "" || req.ProjectID == "" {
 		writeError(w, http.StatusBadRequest, "project_id and title are required")
+		return
+	}
+	if req.Status != "" && !store.IsValidTaskStatus(req.Status) {
+		writeError(w, http.StatusBadRequest, "invalid status")
+		return
+	}
+	if !store.IsValidAgentStatus(req.AgentStatus) {
+		writeError(w, http.StatusBadRequest, "invalid agent_status")
 		return
 	}
 	if _, err := s.resources.GetProject(r.Context(), p.User.ID, req.ProjectID); err != nil {
@@ -286,6 +316,8 @@ func (s *Server) handleUpdateTask(w http.ResponseWriter, r *http.Request) {
 		TargetProvider    *string   `json:"target_provider"`
 		ActiveWorkspaceID *string   `json:"active_workspace_id"`
 		ActiveSessionID   *string   `json:"active_session_id"`
+		AgentStatus       *string   `json:"agent_status"`
+		AutomationNote    *string   `json:"automation_note"`
 		GitHubRepo        *string   `json:"github_repo"`
 		GitHubIssueNumber *int      `json:"github_issue_number"`
 		GitHubIssueURL    *string   `json:"github_issue_url"`
@@ -307,8 +339,24 @@ func (s *Server) handleUpdateTask(w http.ResponseWriter, r *http.Request) {
 	if patch.Description != nil {
 		req.Description = *patch.Description
 	}
-	if patch.Status != nil && store.ValidTaskStatuses[*patch.Status] {
-		req.Status = *patch.Status
+	if patch.Status != nil {
+		nextStatus := strings.TrimSpace(*patch.Status)
+		if !store.IsValidTaskStatus(nextStatus) {
+			writeError(w, http.StatusBadRequest, "invalid status")
+			return
+		}
+		req.Status = nextStatus
+	}
+	if patch.AgentStatus != nil {
+		nextAgentStatus := strings.TrimSpace(*patch.AgentStatus)
+		if !store.IsValidAgentStatus(nextAgentStatus) {
+			writeError(w, http.StatusBadRequest, "invalid agent_status")
+			return
+		}
+		req.AgentStatus = nextAgentStatus
+	}
+	if patch.AutomationNote != nil {
+		req.AutomationNote = store.SanitizeAutomationNote(*patch.AutomationNote)
 	}
 	if patch.Priority != nil && store.ValidTaskPriorities[*patch.Priority] {
 		req.Priority = *patch.Priority
@@ -384,11 +432,12 @@ func (s *Server) handleMoveTask(w http.ResponseWriter, r *http.Request) {
 	if !readJSON(w, r, &req) {
 		return
 	}
-	if !store.ValidTaskStatuses[req.Status] {
+	req.Status = strings.TrimSpace(req.Status)
+	if !store.IsValidTaskStatus(req.Status) {
 		writeError(w, http.StatusBadRequest, "invalid status")
 		return
 	}
-	updated, err := s.store.MoveTask(r.Context(), p.User.ID, r.PathValue("id"), req.Status, req.Position)
+	updated, err := s.resources.MoveTask(r.Context(), p.User.ID, r.PathValue("id"), req.Status, req.Position)
 	if err != nil {
 		handleStoreErr(w, err)
 		return
@@ -471,6 +520,12 @@ func (s *Server) handleStartTaskAttempt(w http.ResponseWriter, r *http.Request) 
 
 	sess, err := s.startCodingSession(r.Context(), p.User.ID, ws, task.ID, provider, req.Model, hub.NormalizeEffortValue(req.ReasoningEffort), task.Title, prompt, req.RequirePermission)
 	if err != nil {
+		task.Status = "needs_attention"
+		task.AgentStatus = "failed"
+		task.AutomationNote = store.SanitizeAutomationNote("エージェント起動に失敗: " + err.Error())
+		if updatedTask, uerr := s.store.UpdateTask(r.Context(), p.User.ID, task); uerr == nil {
+			s.hub.Events().Publish(p.User.ID, "task.updated", updatedTask)
+		}
 		handleStoreErr(w, err)
 		return
 	}
@@ -494,6 +549,8 @@ func (s *Server) handleStartTaskAttempt(w http.ResponseWriter, r *http.Request) 
 	task.ActiveSessionID = sess.ID
 	task.TargetAgentID = ws.AgentID
 	task.TargetProvider = provider
+	task.AgentStatus = "running"
+	task.AutomationNote = ""
 	updatedTask, _ := s.store.UpdateTask(r.Context(), p.User.ID, task)
 	s.hub.Events().Publish(p.User.ID, "task.updated", updatedTask)
 	s.store.RecordAudit(r.Context(), p.User.ID, "user", "task.attempt.start", "task", task.ID, s.clientIP(r), map[string]any{
@@ -667,10 +724,15 @@ func sanitizeKanbanColumns(cols []store.KanbanColumnConfig) ([]store.KanbanColum
 		if err := kanban.ValidateCEL(celExpr); err != nil {
 			return nil, fmt.Errorf("invalid column CEL for %q: %w", label, err)
 		}
+		color := strings.ToLower(strings.TrimSpace(c.Color))
+		if !validKanbanColumnColors[color] {
+			color = ""
+		}
 		out = append(out, store.KanbanColumnConfig{
 			ID:     id,
 			Label:  label,
 			CEL:    celExpr,
+			Color:  color,
 			Hidden: c.Hidden,
 		})
 	}

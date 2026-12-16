@@ -1,6 +1,10 @@
 import { Fragment, useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  AlertCircle,
+  AlertTriangle,
   BookOpen,
+  Bot,
+  CheckCircle2,
   ChevronDown,
   ChevronRight,
   ChevronsDownUp,
@@ -9,6 +13,7 @@ import {
   Cpu,
   Download,
   ExternalLink,
+  Eye,
   Filter,
   FolderKanban,
   FolderPlus,
@@ -16,12 +21,14 @@ import {
   Layers,
   LayoutGrid,
   List,
+  Loader2,
   Pencil,
   Play,
   Plus,
   RefreshCw,
   Save,
   Search,
+  ShieldAlert,
   SlidersHorizontal,
   Sparkles,
   Trash2,
@@ -29,6 +36,8 @@ import {
 } from 'lucide-react';
 import {
   Agent,
+  AgentAutomationStatus,
+  AgentSession,
   GitHubSyncResponse,
   KanbanColumnConfig,
   KanbanWorkspace,
@@ -49,6 +58,7 @@ import {
   DEFAULT_KANBAN_COLUMNS,
   KanbanWorkspaceModal,
   ResolvedKanbanColumn,
+  dotClassForColor,
   resolveWorkspaceColumns,
 } from '../components/KanbanWorkspaceModal';
 import { LocalPathPicker } from '../components/LocalPathPicker';
@@ -57,10 +67,12 @@ import { WorkspaceStudio } from '../components/WorkspaceStudio';
 import {
   CompiledCEL,
   compileTaskCEL,
+  computeTaskNeedsAttention,
   evalCompiledCEL,
   extractRemoteDisplay,
   inferStatusFromColumn,
-  isTaskStatus,
+  isTerminalTaskStatus,
+  isValidTaskStatus,
   resolveWorkspaceProjects,
 } from '../utils/cel';
 import { groupTasksByParent } from '../utils/kanbanGrouping';
@@ -70,6 +82,7 @@ interface Props {
   agents: Agent[];
   tasks: Task[];
   workspaces: Workspace[];
+  sessions?: AgentSession[];
   kanbanWorkspaces?: KanbanWorkspace[];
   onKanbanWorkspacesChange?: (updater: KanbanWorkspace[] | ((prev: KanbanWorkspace[]) => KanbanWorkspace[])) => void;
   selectedKanbanWorkspaceId?: string;
@@ -114,6 +127,7 @@ export function KanbanPage({
   agents,
   tasks,
   workspaces,
+  sessions = [],
   kanbanWorkspaces = [],
   onKanbanWorkspacesChange,
   selectedKanbanWorkspaceId,
@@ -191,6 +205,7 @@ export function KanbanPage({
   const [editProvider, setEditProvider] = useState('shell');
   const [editAgentId, setEditAgentId] = useState('');
   const [editLabels, setEditLabels] = useState('');
+  const [editAutomationNote, setEditAutomationNote] = useState('');
   const [editParentTaskId, setEditParentTaskId] = useState('');
   const [editParentIssueNum, setEditParentIssueNum] = useState('');
   const [editParentIssueTitle, setEditParentIssueTitle] = useState('');
@@ -231,6 +246,28 @@ export function KanbanPage({
     [setActiveKanbanWorkspaceId]
   );
 
+  const sessionById = useMemo(() => {
+    const map = new Map<string, AgentSession>();
+    for (const s of sessions) map.set(s.id, s);
+    return map;
+  }, [sessions]);
+
+  const enrichedTasks = useMemo<Task[]>(() => {
+    if (sessions.length === 0) return tasks;
+    return tasks.map((t) => {
+      if (!t.active_session_id) return t;
+      const liveSess = sessionById.get(t.active_session_id);
+      if (!liveSess?.status) return t;
+      const liveStatus = liveSess.status as AgentAutomationStatus;
+      if (!t.agent_status || liveStatus === 'running' || liveStatus === 'waiting_permission') {
+        if (t.agent_status !== liveStatus) {
+          return { ...t, agent_status: liveStatus };
+        }
+      }
+      return t;
+    });
+  }, [tasks, sessions, sessionById]);
+
   const projectById = useMemo(() => {
     const map = new Map<string, Project>();
     for (const p of projects) map.set(p.id, p);
@@ -259,7 +296,7 @@ export function KanbanPage({
         if (!compiled || compiled.error) return false;
         return evalCompiledCEL(compiled, task, projectById.get(task.project_id));
       }
-      if (isTaskStatus(col.id)) {
+      if (isValidTaskStatus(col.id)) {
         return task.status === col.id;
       }
       return true;
@@ -268,17 +305,37 @@ export function KanbanPage({
   );
 
   const statusSelectOptions = useMemo(() => {
-    const labelOverrides = new Map<string, string>();
+    const opts: Array<{ id: string; label: string }> = [];
+    const seen = new Set<string>();
     for (const col of activeColumns) {
-      if (isTaskStatus(col.id)) {
-        labelOverrides.set(col.id, col.label);
+      const inferred = inferStatusFromColumn(col) || (isValidTaskStatus(col.id) ? col.id : null);
+      if (inferred && !seen.has(inferred)) {
+        seen.add(inferred);
+        opts.push({ id: inferred, label: col.label });
       }
     }
-    return DEFAULT_KANBAN_COLUMNS.map((c) => ({
-      id: c.id,
-      label: labelOverrides.get(c.id) || c.label,
-    }));
+    for (const def of DEFAULT_KANBAN_COLUMNS) {
+      if (!seen.has(def.id)) {
+        seen.add(def.id);
+        opts.push({ id: def.id, label: def.label });
+      }
+    }
+    if (!seen.has('cancelled')) {
+      opts.push({ id: 'cancelled', label: 'Cancelled' });
+    }
+    return opts;
   }, [activeColumns]);
+
+  const statusOptionsWithCurrent = useCallback(
+    (currentStatus?: string) => {
+      const cur = (currentStatus || '').trim();
+      if (!cur || statusSelectOptions.some((o) => o.id === cur)) {
+        return statusSelectOptions;
+      }
+      return [{ id: cur, label: cur }, ...statusSelectOptions];
+    },
+    [statusSelectOptions]
+  );
 
   const compiledCEL = useMemo(() => compileTaskCEL(celFilter), [celFilter]);
 
@@ -294,9 +351,30 @@ export function KanbanPage({
   );
 
   const workspaceScopedTasks = useMemo(
-    () => tasks.filter((t) => workspaceScopedProjectIds.has(t.project_id)),
-    [tasks, workspaceScopedProjectIds]
+    () => enrichedTasks.filter((t) => workspaceScopedProjectIds.has(t.project_id)),
+    [enrichedTasks, workspaceScopedProjectIds]
   );
+
+  const automationStats = useMemo(() => {
+    let working = 0;
+    let needsAttention = 0;
+    let waitingPermission = 0;
+    let inReview = 0;
+    for (const t of workspaceScopedTasks) {
+      const st = (t.status || '').toLowerCase();
+      const as = (t.agent_status || '').toLowerCase();
+      const attn = computeTaskNeedsAttention(st, as);
+      if (attn) needsAttention++;
+      if (!isTerminalTaskStatus(st) && as === 'waiting_permission') waitingPermission++;
+      if (!attn && (as === 'running' || st === 'in_progress' || st === 'applying' || st === 'investigating')) {
+        working++;
+      }
+      if (st === 'in_review' || st === 'verifying' || st === 'mitigated') {
+        inReview++;
+      }
+    }
+    return { working, needsAttention, waitingPermission, inReview };
+  }, [workspaceScopedTasks]);
 
   const filteredTasks = useMemo(() => {
     return workspaceScopedTasks.filter((t) => {
@@ -338,7 +416,7 @@ export function KanbanPage({
       const matchedIds = new Set(matchedProjects.map((p) => p.id));
       const comp = compileTaskCEL(kw.filter_cel || '');
       let taskCount = 0;
-      for (const t of tasks) {
+      for (const t of enrichedTasks) {
         if (!matchedIds.has(t.project_id)) continue;
         if (kw.filter_cel?.trim() && !comp.error && !evalCompiledCEL(comp, t, projectById.get(t.project_id))) continue;
         taskCount++;
@@ -346,7 +424,7 @@ export function KanbanPage({
       map[kw.id] = { projectCount: matchedProjects.length, taskCount };
     }
     return map;
-  }, [kanbanWorkspaces, projects, agents, tasks, projectById]);
+  }, [kanbanWorkspaces, projects, agents, enrichedTasks, projectById]);
 
   useEffect(() => {
     if (!selectedTask) {
@@ -364,6 +442,7 @@ export function KanbanPage({
     setEditProvider(selectedTask.target_provider || 'shell');
     setEditAgentId(selectedTask.target_agent_id || '');
     setEditLabels((selectedTask.labels || []).join(', '));
+    setEditAutomationNote(selectedTask.automation_note || '');
     setEditParentTaskId(selectedTask.parent_task_id || '');
     setEditParentIssueNum(selectedTask.parent_issue_number ? String(selectedTask.parent_issue_number) : '');
     setEditParentIssueTitle(selectedTask.parent_issue_title || '');
@@ -381,6 +460,7 @@ export function KanbanPage({
     setEditProvider(task.target_provider || 'shell');
     setEditAgentId(task.target_agent_id || '');
     setEditLabels((task.labels || []).join(', '));
+    setEditAutomationNote(task.automation_note || '');
     setEditParentTaskId(task.parent_task_id || '');
     setEditParentIssueNum(task.parent_issue_number ? String(task.parent_issue_number) : '');
     setEditParentIssueTitle(task.parent_issue_title || '');
@@ -407,6 +487,7 @@ export function KanbanPage({
             .split(',')
             .map((s) => s.trim())
             .filter(Boolean),
+          automation_note: editAutomationNote.trim(),
           parent_task_id: editParentTaskId,
           parent_issue_number: Number.isFinite(parsedParentNum) && parsedParentNum > 0 ? parsedParentNum : 0,
           parent_issue_title: editParentIssueTitle.trim(),
@@ -537,6 +618,7 @@ export function KanbanPage({
     setTaskTitle('');
     setTaskDesc('');
     setTaskLabels('');
+    setTaskStatus(statusSelectOptions[0]?.id || 'todo');
     setTaskParentTaskId(prefillParent?.taskId || '');
     setTaskParentIssueNum(prefillParent?.issueNum ? String(prefillParent.issueNum) : '');
     setTaskParentIssueTitle(prefillParent?.issueTitle || '');
@@ -674,8 +756,58 @@ export function KanbanPage({
     ((activeKanbanWorkspace?.filter_cel || '').trim() !== celFilter.trim() ||
       Boolean(activeKanbanWorkspace?.group_by_parent) !== groupByParent);
 
+  const renderAutomationBadge = (t: Task) => {
+    const as = (t.agent_status || '').toLowerCase();
+    const needsAttn = computeTaskNeedsAttention(t.status, as);
+    if (as === 'waiting_permission' && !isTerminalTaskStatus(t.status)) {
+      return (
+        <span className="inline-flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded bg-amber-500/20 border border-amber-500/40 text-amber-200 font-medium">
+          <ShieldAlert className="w-3 h-3 shrink-0" /> 承認 / 回答待ち
+        </span>
+      );
+    }
+    if (as === 'failed' && needsAttn) {
+      return (
+        <span className="inline-flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded bg-rose-500/20 border border-rose-500/40 text-rose-200 font-medium">
+          <AlertCircle className="w-3 h-3 shrink-0" /> 未処理 (失敗)
+        </span>
+      );
+    }
+    if (as === 'cancelled' && needsAttn) {
+      return (
+        <span className="inline-flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded bg-amber-500/15 border border-amber-500/35 text-amber-200">
+          <AlertTriangle className="w-3 h-3 shrink-0" /> 未処理 (中断)
+        </span>
+      );
+    }
+    if (needsAttn) {
+      return (
+        <span className="inline-flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded bg-rose-500/20 border border-rose-500/40 text-rose-200 font-medium">
+          <AlertTriangle className="w-3 h-3 shrink-0" /> 要対応
+        </span>
+      );
+    }
+    if (as === 'running') {
+      return (
+        <span className="inline-flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded bg-indigo-500/20 border border-indigo-500/40 text-indigo-200 font-medium">
+          <Loader2 className="w-3 h-3 shrink-0 animate-spin" /> 作業中
+        </span>
+      );
+    }
+    if (as === 'completed' && (t.status === 'in_review' || t.status === 'verifying' || t.status === 'mitigated')) {
+      return (
+        <span className="inline-flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/35 text-emerald-300">
+          <CheckCircle2 className="w-3 h-3 shrink-0" /> 完了・レビュー待ち
+        </span>
+      );
+    }
+    return null;
+  };
+
   const renderTaskCard = (t: Task) => {
     const taskProject = projectById.get(t.project_id);
+    const automationBadge = renderAutomationBadge(t);
+    const needsAttn = computeTaskNeedsAttention(t.status, t.agent_status);
     return (
       <div
         key={t.id}
@@ -687,7 +819,11 @@ export function KanbanPage({
         }}
         onClick={() => onSelectTask(t)}
         className={`p-3 rounded-lg bg-slate-900 border cursor-pointer transition hover:border-indigo-500/60 space-y-2 ${
-          selectedTask?.id === t.id ? 'border-indigo-500 ring-1 ring-indigo-500/40' : 'border-slate-800'
+          selectedTask?.id === t.id
+            ? 'border-indigo-500 ring-1 ring-indigo-500/40'
+            : needsAttn
+            ? 'border-rose-500/45'
+            : 'border-slate-800'
         }`}
       >
         <div className="flex items-start justify-between gap-2">
@@ -731,6 +867,23 @@ export function KanbanPage({
             </span>
           </div>
         </div>
+
+        {(automationBadge || t.automation_note) && (
+          <div className="space-y-1">
+            {automationBadge && <div className="flex flex-wrap items-center gap-1">{automationBadge}</div>}
+            {t.automation_note && (
+              <div
+                className={`text-[11px] px-2 py-1 rounded-md border leading-snug line-clamp-2 ${
+                  needsAttn
+                    ? 'bg-rose-500/10 border-rose-500/30 text-rose-200'
+                    : 'bg-slate-950/70 border-slate-800 text-slate-300'
+                }`}
+              >
+                {t.automation_note}
+              </div>
+            )}
+          </div>
+        )}
 
         {!groupByParent && (t.parent_issue_number || t.parent_issue_title) ? (
           <div className="inline-flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded bg-slate-800/80 text-indigo-300 max-w-full">
@@ -918,6 +1071,102 @@ export function KanbanPage({
             >
               <span>Project CEL:</span>
               <span className="truncate">{activeKanbanWorkspace.project_cel}</span>
+            </button>
+          )}
+        </div>
+      )}
+
+      {/* AGENT AUTOMATION STATE SUMMARY STRIP */}
+      {projects.length > 0 && (
+        <div
+          data-testid="kanban-automation-summary"
+          className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-xl bg-slate-900/70 border border-slate-800/90 text-xs"
+        >
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-slate-300">
+              <Bot className="w-3.5 h-3.5 text-indigo-400" />
+              エージェント状態:
+            </span>
+            <button
+              type="button"
+              data-testid="kanban-summary-working"
+              onClick={() =>
+                setCelFilter((prev) =>
+                  prev.trim() === '(status in ["in_progress", "applying", "investigating"] || agent_status == "running") && !needs_attention'
+                    ? ''
+                    : '(status in ["in_progress", "applying", "investigating"] || agent_status == "running") && !needs_attention'
+                )
+              }
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-indigo-500/15 hover:bg-indigo-500/25 border border-indigo-500/35 text-indigo-200 transition"
+              title="エージェント作業中のタスクのみ表示"
+            >
+              <Loader2 className={`w-3 h-3 ${automationStats.working > 0 ? 'animate-spin' : ''}`} />
+              <span>作業中</span>
+              <span className="font-mono font-semibold">{automationStats.working}</span>
+            </button>
+            <button
+              type="button"
+              data-testid="kanban-summary-needs-attention"
+              onClick={() =>
+                setCelFilter((prev) =>
+                  prev.trim() === 'needs_attention' ? '' : 'needs_attention'
+                )
+              }
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border transition ${
+                automationStats.needsAttention > 0
+                  ? 'bg-rose-500/20 hover:bg-rose-500/30 border-rose-500/50 text-rose-200 font-medium'
+                  : 'bg-slate-950/80 hover:bg-slate-800 border-slate-800 text-slate-400'
+              }`}
+              title="エージェントが処理できなかった・承認待ち・要対応タスクのみ表示"
+            >
+              <AlertTriangle className="w-3 h-3" />
+              <span>未処理・要対応</span>
+              <span className="font-mono font-semibold">{automationStats.needsAttention}</span>
+            </button>
+            {automationStats.waitingPermission > 0 && (
+              <button
+                type="button"
+                data-testid="kanban-summary-waiting-permission"
+                onClick={() =>
+                  setCelFilter((prev) =>
+                    prev.trim() === 'agent_status == "waiting_permission"'
+                      ? ''
+                      : 'agent_status == "waiting_permission"'
+                  )
+                }
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/50 text-amber-200 font-medium transition"
+                title="承認・回答待ちのエージェントタスクのみ表示"
+              >
+                <ShieldAlert className="w-3 h-3" />
+                <span>承認待ち</span>
+                <span className="font-mono font-semibold">{automationStats.waitingPermission}</span>
+              </button>
+            )}
+            <button
+              type="button"
+              data-testid="kanban-summary-in-review"
+              onClick={() =>
+                setCelFilter((prev) =>
+                  prev.trim() === 'status in ["in_review", "verifying", "mitigated"]'
+                    ? ''
+                    : 'status in ["in_review", "verifying", "mitigated"]'
+                )
+              }
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-amber-500/10 hover:bg-amber-500/20 border border-amber-500/35 text-amber-200 transition"
+              title="レビュー・検証待ちタスクのみ表示"
+            >
+              <Eye className="w-3 h-3" />
+              <span>レビュー待ち</span>
+              <span className="font-mono font-semibold">{automationStats.inReview}</span>
+            </button>
+          </div>
+          {celFilter.trim() && (
+            <button
+              type="button"
+              onClick={() => setCelFilter('')}
+              className="text-[11px] text-slate-400 hover:text-white"
+            >
+              絞り込み解除
             </button>
           )}
         </div>
@@ -1232,6 +1481,7 @@ export function KanbanPage({
                         className="flex items-center gap-1.5 min-w-0 flex-1 text-left group py-0.5 rounded hover:text-white focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
                       >
                         <ChevronDown className="w-3.5 h-3.5 text-slate-400 group-hover:text-slate-200 shrink-0 transition-colors" />
+                        <span className={`w-2 h-2 rounded-full shrink-0 ${dotClassForColor(col.color)}`} />
                         <span className="text-xs font-semibold text-slate-200 group-hover:text-white truncate">
                           {col.label}
                         </span>
@@ -1460,7 +1710,7 @@ export function KanbanPage({
                                 onChange={(e) => handleMove(t.id, e.target.value as TaskStatus)}
                                 className="bg-slate-950 border border-slate-700 rounded px-2 py-1 text-xs"
                               >
-                                {statusSelectOptions.map((c) => (
+                                {statusOptionsWithCurrent(t.status).map((c) => (
                                   <option key={c.id} value={c.id}>
                                     {c.label}
                                   </option>
@@ -1526,7 +1776,7 @@ export function KanbanPage({
                             onChange={(e) => handleMove(t.id, e.target.value as TaskStatus)}
                             className="bg-slate-950 border border-slate-700 rounded px-2 py-1 text-xs"
                           >
-                            {statusSelectOptions.map((c) => (
+                            {statusOptionsWithCurrent(t.status).map((c) => (
                               <option key={c.id} value={c.id}>
                                 {c.label}
                               </option>
@@ -1594,16 +1844,18 @@ export function KanbanPage({
                     {selectedTask.priority}
                   </span>
                   <select
+                    data-testid="task-drawer-status-select"
                     value={selectedTask.status}
                     onChange={(e) => handleMove(selectedTask.id, e.target.value as TaskStatus)}
                     className="bg-slate-900 border border-slate-700 rounded px-2 py-0.5 text-xs"
                   >
-                    {DEFAULT_KANBAN_COLUMNS.map((c) => (
+                    {statusOptionsWithCurrent(selectedTask.status).map((c) => (
                       <option key={c.id} value={c.id}>
                         {c.label}
                       </option>
                     ))}
                   </select>
+                  {renderAutomationBadge(selectedTask)}
                   {selectedTask.github_issue_number ? (
                     <a
                       href={selectedTask.github_issue_url || '#'}
@@ -1626,6 +1878,21 @@ export function KanbanPage({
                   ) : null}
                 </div>
                 <h2 className="text-lg font-semibold text-white">{selectedTask.title}</h2>
+                {selectedTask.automation_note && !isEditingTask && (
+                  <div
+                    data-testid="task-drawer-automation-note"
+                    className={`text-xs px-3 py-2 rounded-lg border ${
+                      computeTaskNeedsAttention(selectedTask.status, selectedTask.agent_status)
+                        ? 'bg-rose-500/10 border-rose-500/35 text-rose-200'
+                        : 'bg-slate-900 border-slate-800 text-slate-300'
+                    }`}
+                  >
+                    <div className="text-[10px] font-semibold uppercase tracking-wide opacity-75 mb-0.5">
+                      エージェント実行メモ / 未処理詳細
+                    </div>
+                    <div className="whitespace-pre-wrap">{selectedTask.automation_note}</div>
+                  </div>
+                )}
                 {selectedTask.description && !isEditingTask && (
                   <p className="text-xs text-slate-400 whitespace-pre-wrap">{selectedTask.description}</p>
                 )}
@@ -1698,14 +1965,14 @@ export function KanbanPage({
                 </div>
                 <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
                   <div>
-                    <label className="block text-xs text-slate-400 mb-1">カラム</label>
+                    <label className="block text-xs text-slate-400 mb-1">状態</label>
                     <select
                       data-testid="task-edit-status"
                       value={editStatus}
                       onChange={(e) => setEditStatus(e.target.value as TaskStatus)}
                       className="w-full bg-slate-950 border border-slate-700 rounded-lg px-2 py-1.5 text-xs"
                     >
-                      {DEFAULT_KANBAN_COLUMNS.map((c) => (
+                      {statusOptionsWithCurrent(editStatus).map((c) => (
                         <option key={c.id} value={c.id}>
                           {c.label}
                         </option>
@@ -1766,6 +2033,16 @@ export function KanbanPage({
                     value={editLabels}
                     onChange={(e) => setEditLabels(e.target.value)}
                     placeholder="bug, area:frontend"
+                    className="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-1.5 text-xs"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs text-slate-400 mb-1">エージェント状況メモ / 未処理理由</label>
+                  <input
+                    data-testid="task-edit-automation-note"
+                    value={editAutomationNote}
+                    onChange={(e) => setEditAutomationNote(e.target.value)}
+                    placeholder="例: Terraform apply で権限不足エラー、手動確認が必要"
                     className="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-1.5 text-xs"
                   />
                 </div>
@@ -2086,13 +2363,14 @@ export function KanbanPage({
             </div>
             <div className="grid grid-cols-3 gap-2">
               <div>
-                <label className="block text-xs text-slate-400 mb-1">Column</label>
+                <label className="block text-xs text-slate-400 mb-1">State / Column</label>
                 <select
+                  data-testid="new-task-status-select"
                   value={taskStatus}
                   onChange={(e) => setTaskStatus(e.target.value as TaskStatus)}
                   className="w-full bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-2 text-xs"
                 >
-                  {DEFAULT_KANBAN_COLUMNS.map((c) => (
+                  {statusOptionsWithCurrent(taskStatus).map((c) => (
                     <option key={c.id} value={c.id}>
                       {c.label}
                     </option>
@@ -2197,7 +2475,7 @@ export function KanbanPage({
         workspace={editingWorkspace}
         projects={projects}
         agents={agents}
-        tasks={workspaceScopedTasks}
+        tasks={enrichedTasks}
         initialProjectCEL={activeKanbanWorkspace?.project_cel || ''}
         initialFilterCEL={celFilter}
         initialGroupByParent={groupByParent}

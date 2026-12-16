@@ -392,19 +392,123 @@ func (h *Hub) handleSessionEvent(ident vpcrypto.AgentIdentity, raw json.RawMessa
 			"task_id":    sess.TaskID,
 			"status":     f.Status,
 		})
-		// Vibe Kanban auto-transition: when a task attempt finishes, move card to in_review!
+		// Agent automation state management: automatically track running, waiting_permission, failed, cancelled, and completed transitions on the Kanban task.
 		if sess.TaskID != "" {
-			switch f.Status {
-			case "completed":
-				_ = h.store.FinishTaskAttemptBySession(ctx, ident.UserID, f.SessionID, "review", "Agent completed attempt and is ready for review")
-				if t, err := h.store.GetTask(ctx, ident.UserID, sess.TaskID); err == nil && t.Status == "in_progress" {
-					if updated, err := h.store.MoveTask(ctx, ident.UserID, sess.TaskID, "in_review", t.Position); err == nil {
-						h.events.Publish(ident.UserID, "task.updated", updated)
-					}
+			h.applyTaskAutomationTransition(ctx, h.store, ident.UserID, sess.TaskID, f.SessionID, f.Status, f.Payload)
+		}
+	}
+}
+
+type taskAutomationStore interface {
+	GetTask(ctx context.Context, userID, taskID string) (store.Task, error)
+	UpdateTask(ctx context.Context, userID string, t store.Task) (store.Task, error)
+	FinishTaskAttemptBySession(ctx context.Context, userID, sessionID, status, summary string) error
+}
+
+func isTerminalAutomationTaskStatus(status string) bool {
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case "done", "completed", "resolved", "cancelled":
+		return true
+	default:
+		return false
+	}
+}
+
+func isActiveAutomationTaskStatus(status string) bool {
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case "in_progress", "applying", "investigating", "running":
+		return true
+	default:
+		return false
+	}
+}
+
+func extractSessionPayloadNote(payload json.RawMessage, fallback string) string {
+	if len(payload) > 0 {
+		var m map[string]any
+		if err := json.Unmarshal(payload, &m); err == nil {
+			for _, key := range []string{"error", "reason", "message", "question", "summary", "stderr"} {
+				if v, ok := m[key].(string); ok && strings.TrimSpace(v) != "" {
+					return store.SanitizeAutomationNote(v)
 				}
-			case "failed", "cancelled":
-				_ = h.store.FinishTaskAttemptBySession(ctx, ident.UserID, f.SessionID, f.Status, "")
 			}
+			tool, _ := m["tool"].(string)
+			cmd, _ := m["command"].(string)
+			if strings.TrimSpace(tool) != "" && strings.TrimSpace(cmd) != "" {
+				return store.SanitizeAutomationNote(fmt.Sprintf("%s: %s", strings.TrimSpace(tool), strings.TrimSpace(cmd)))
+			}
+			if strings.TrimSpace(cmd) != "" {
+				return store.SanitizeAutomationNote(cmd)
+			}
+			if strings.TrimSpace(tool) != "" {
+				return store.SanitizeAutomationNote("Approval requested for " + strings.TrimSpace(tool))
+			}
+		}
+	}
+	return store.SanitizeAutomationNote(fallback)
+}
+
+func (h *Hub) applyTaskAutomationTransition(ctx context.Context, ts taskAutomationStore, userID, taskID, sessionID, sessionStatus string, payload json.RawMessage) {
+	if ts == nil || strings.TrimSpace(taskID) == "" {
+		return
+	}
+	t, err := ts.GetTask(ctx, userID, taskID)
+	if err != nil {
+		return
+	}
+
+	switch sessionStatus {
+	case "running":
+		t.AgentStatus = "running"
+		if t.Status == "needs_attention" {
+			t.Status = "in_progress"
+		}
+		t.AutomationNote = ""
+		if updated, err := ts.UpdateTask(ctx, userID, t); err == nil {
+			h.events.Publish(userID, "task.updated", updated)
+		}
+	case "waiting_permission":
+		note := extractSessionPayloadNote(payload, "エージェントが承認・回答待ちです")
+		t.AgentStatus = "waiting_permission"
+		t.AutomationNote = note
+		if !isTerminalAutomationTaskStatus(t.Status) {
+			t.Status = "needs_attention"
+		}
+		if updated, err := ts.UpdateTask(ctx, userID, t); err == nil {
+			h.events.Publish(userID, "task.updated", updated)
+		}
+	case "completed":
+		summary := extractSessionPayloadNote(payload, "Agent completed attempt and is ready for review")
+		_ = ts.FinishTaskAttemptBySession(ctx, userID, sessionID, "review", summary)
+		t.AgentStatus = "completed"
+		t.AutomationNote = summary
+		if isActiveAutomationTaskStatus(t.Status) || t.Status == "needs_attention" {
+			t.Status = "in_review"
+		}
+		if updated, err := ts.UpdateTask(ctx, userID, t); err == nil {
+			h.events.Publish(userID, "task.updated", updated)
+		}
+	case "failed":
+		note := extractSessionPayloadNote(payload, "エージェント実行が失敗しました（未処理）")
+		_ = ts.FinishTaskAttemptBySession(ctx, userID, sessionID, "failed", note)
+		t.AgentStatus = "failed"
+		t.AutomationNote = note
+		if !isTerminalAutomationTaskStatus(t.Status) {
+			t.Status = "needs_attention"
+		}
+		if updated, err := ts.UpdateTask(ctx, userID, t); err == nil {
+			h.events.Publish(userID, "task.updated", updated)
+		}
+	case "cancelled":
+		note := extractSessionPayloadNote(payload, "エージェント実行が中断されました（未処理）")
+		_ = ts.FinishTaskAttemptBySession(ctx, userID, sessionID, "cancelled", note)
+		t.AgentStatus = "cancelled"
+		t.AutomationNote = note
+		if isActiveAutomationTaskStatus(t.Status) {
+			t.Status = "needs_attention"
+		}
+		if updated, err := ts.UpdateTask(ctx, userID, t); err == nil {
+			h.events.Publish(userID, "task.updated", updated)
 		}
 	}
 }

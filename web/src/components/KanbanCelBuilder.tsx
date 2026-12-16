@@ -149,7 +149,7 @@ export function KanbanCelBuilder({ tasks, value, onChange, compact = false }: Pr
               }
             }}
             data-testid="cel-autogen-prompt"
-            placeholder="例: bug と area:frontend を含み wontfix を除外 / area: で始まるタグで open な issue"
+            placeholder="例: 未処理で要対応 / 承認待ち / 作業中 / bug と area:frontend を含み wontfix を除外"
             className="flex-1 bg-slate-950 border border-slate-700 rounded-lg px-3 py-1.5 text-xs text-slate-100 focus:outline-none focus:border-indigo-500"
           />
           <button

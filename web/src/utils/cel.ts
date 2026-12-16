@@ -337,20 +337,44 @@ export function extractRemoteDisplay(raw?: string): string {
   }
 }
 
-const VALID_TASK_STATUSES = new Set<string>(['backlog', 'todo', 'in_progress', 'in_review', 'done', 'cancelled']);
+const RE_VALID_TASK_STATUS = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+const TERMINAL_TASK_STATUSES = new Set<string>(['done', 'completed', 'resolved', 'cancelled']);
+const ACTIVE_WORKING_STATUSES = new Set<string>(['in_progress', 'applying', 'investigating', 'running']);
 
-export function isTaskStatus(val?: string): val is 'backlog' | 'todo' | 'in_progress' | 'in_review' | 'done' | 'cancelled' {
-  return Boolean(val && VALID_TASK_STATUSES.has(val));
+export function isValidTaskStatus(val?: string): boolean {
+  return Boolean(val && RE_VALID_TASK_STATUS.test(val.trim()));
 }
 
-export function inferStatusFromColumn(col: { id: string; cel?: string }): 'backlog' | 'todo' | 'in_progress' | 'in_review' | 'done' | 'cancelled' | null {
+export function isTaskStatus(val?: string): val is string {
+  return isValidTaskStatus(val);
+}
+
+export function isTerminalTaskStatus(status?: string): boolean {
+  return TERMINAL_TASK_STATUSES.has((status || '').trim().toLowerCase());
+}
+
+export function computeTaskNeedsAttention(status?: string, agentStatus?: string): boolean {
+  const st = (status || '').trim().toLowerCase();
+  const as = (agentStatus || '').trim().toLowerCase();
+  if (st === 'needs_attention') return true;
+  if (TERMINAL_TASK_STATUSES.has(st)) return false;
+  if (as === 'waiting_permission') return true;
+  if (ACTIVE_WORKING_STATUSES.has(st) && (as === 'failed' || as === 'cancelled')) return true;
+  return false;
+}
+
+export function inferStatusFromColumn(col: { id: string; cel?: string }): string | null {
   const cel = (col.cel || '').trim();
-  const statusMatch = cel.match(/\bstatus\s*==\s*["']([a-z_]+)["']/);
-  if (statusMatch && isTaskStatus(statusMatch[1])) {
-    return statusMatch[1];
+  const eqMatch = cel.match(/\bstatus\s*==\s*["']([a-z0-9][a-z0-9_-]{0,63})["']/);
+  if (eqMatch && isValidTaskStatus(eqMatch[1])) {
+    return eqMatch[1];
   }
-  if (isTaskStatus(col.id)) {
-    return col.id;
+  const inMatch = cel.match(/\bstatus\s+in\s*\[\s*["']([a-z0-9][a-z0-9_-]{0,63})["']/);
+  if (inMatch && isValidTaskStatus(inMatch[1])) {
+    return inMatch[1];
+  }
+  if (!cel && isValidTaskStatus(col.id)) {
+    return col.id.trim();
   }
   return null;
 }
@@ -395,6 +419,10 @@ function buildEnv(task: Task, project?: Project): Record<string, any> {
   const repo = task.github_repo || '';
   const hasParent = parentNum > 0 || Boolean(task.parent_task_id);
   const isGitHub = issueNum > 0 || Boolean(repo);
+  const agentStatus = (task.agent_status || '').trim();
+  const automationNote = task.automation_note || '';
+  const hasSession = Boolean((task.active_session_id || '').trim() || (task.active_workspace_id || '').trim());
+  const needsAttention = computeTaskNeedsAttention(task.status, agentStatus);
   const projRepo = extractGitHubRepoFromURL(project?.repo_url);
   const projObj = {
     id: project?.id || task.project_id || '',
@@ -423,6 +451,16 @@ function buildEnv(task: Task, project?: Project): Record<string, any> {
     parent_issue_title: task.parent_issue_title || '',
     has_parent: hasParent,
     provider: task.target_provider || '',
+    agent_id: task.target_agent_id || '',
+    agent_status: agentStatus,
+    session_status: agentStatus,
+    automation_note: automationNote,
+    agent_note: automationNote,
+    has_session: hasSession,
+    has_active_session: hasSession,
+    needs_attention: needsAttention,
+    is_unhandled: needsAttention,
+    is_blocked: needsAttention,
     is_github: isGitHub,
     project_id: projObj.id,
     project_name: projObj.name,
@@ -608,7 +646,12 @@ const SAMPLE_TASK: Task = {
   priority: 'medium',
   position: 0,
   labels: ['sample'],
+  target_agent_id: 'agent-sample',
   target_provider: 'shell',
+  active_workspace_id: 'ws-sample',
+  active_session_id: 'sess-sample',
+  agent_status: 'idle',
+  automation_note: '',
   github_repo: 'owner/repo',
   github_issue_number: 1,
   github_issue_state: 'open',
@@ -886,7 +929,28 @@ export interface SmartCELPreset {
 }
 
 export function suggestCELPresetsFromTasks(tasks: Task[]): SmartCELPreset[] {
-  const presets: SmartCELPreset[] = [];
+  const presets: SmartCELPreset[] = [
+    {
+      id: 'needs-attention',
+      label: '未処理・要対応',
+      cel: 'status == "needs_attention" || needs_attention',
+    },
+    {
+      id: 'agent-running',
+      label: 'エージェント作業中',
+      cel: '(status == "in_progress" || agent_status == "running") && !needs_attention',
+    },
+    {
+      id: 'waiting-approval',
+      label: '承認・回答待ち',
+      cel: 'agent_status == "waiting_permission"',
+    },
+    {
+      id: 'in-review',
+      label: 'レビュー待ち',
+      cel: 'status == "in_review"',
+    },
+  ];
   const labelCounts = new Map<string, number>();
   const prefixCounts = new Map<string, number>();
   let hasParentIssues = false;

@@ -61,8 +61,8 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 				{"name": "list_kanban_workspaces", "description": "List Kanban Workspaces (project-aggregating workspaces scoped by Project CEL)", "inputSchema": map[string]any{"type": "object", "properties": map[string]any{}}},
 				{"name": "list_agents", "description": "List the authenticated user's enrolled mTLS agents and online status", "inputSchema": map[string]any{"type": "object", "properties": map[string]any{}}},
 				{"name": "list_tasks", "description": "List Kanban tasks (optionally aggregated by kanban_workspace_id or filtered by project_id/status)", "inputSchema": map[string]any{"type": "object", "properties": map[string]any{"kanban_workspace_id": map[string]any{"type": "string"}, "project_id": map[string]any{"type": "string"}, "status": map[string]any{"type": "string"}}}},
-				{"name": "create_task", "description": "Create a new Kanban task in a project", "inputSchema": map[string]any{"type": "object", "required": []string{"project_id", "title"}, "properties": map[string]any{"project_id": map[string]any{"type": "string"}, "title": map[string]any{"type": "string"}, "description": map[string]any{"type": "string"}, "priority": map[string]any{"type": "string"}}}},
-				{"name": "move_task", "description": "Move a Kanban task to another status column", "inputSchema": map[string]any{"type": "object", "required": []string{"task_id", "status"}, "properties": map[string]any{"task_id": map[string]any{"type": "string"}, "status": map[string]any{"type": "string"}}}},
+				{"name": "create_task", "description": "Create a new Kanban task in a project (supports any workflow state key and automation note)", "inputSchema": map[string]any{"type": "object", "required": []string{"project_id", "title"}, "properties": map[string]any{"project_id": map[string]any{"type": "string"}, "title": map[string]any{"type": "string"}, "description": map[string]any{"type": "string"}, "priority": map[string]any{"type": "string"}, "status": map[string]any{"type": "string"}, "automation_note": map[string]any{"type": "string"}}}},
+				{"name": "move_task", "description": "Move a Kanban task to another workflow state column (e.g. in_progress, needs_attention, in_review, plan_review, done)", "inputSchema": map[string]any{"type": "object", "required": []string{"task_id", "status"}, "properties": map[string]any{"task_id": map[string]any{"type": "string"}, "status": map[string]any{"type": "string"}}}},
 			},
 		})
 
@@ -158,19 +158,32 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 				}
 				return
 			}
+			taskStatus := strings.TrimSpace(strArg("status"))
+			if taskStatus == "" {
+				taskStatus = "todo"
+			} else if !store.IsValidTaskStatus(taskStatus) {
+				replyErr(-32602, "invalid status")
+				return
+			}
 			data, err = s.resources.CreateTask(r.Context(), p.User.ID, store.Task{
-				ProjectID:   projectID,
-				Title:       title,
-				Description: strArg("description"),
-				Priority:    strArg("priority"),
-				Status:      "todo",
+				ProjectID:      projectID,
+				Title:          title,
+				Description:    strArg("description"),
+				Priority:       strArg("priority"),
+				Status:         taskStatus,
+				AutomationNote: store.SanitizeAutomationNote(strArg("automation_note")),
 			})
 		case "move_task":
 			if !p.HasScope("tasks:write") {
 				replyErr(-32001, "token lacks tasks:write scope")
 				return
 			}
-			data, err = s.resources.MoveTask(r.Context(), p.User.ID, strArg("task_id"), strArg("status"), 0)
+			nextStatus := strings.TrimSpace(strArg("status"))
+			if !store.IsValidTaskStatus(nextStatus) {
+				replyErr(-32602, "invalid status")
+				return
+			}
+			data, err = s.resources.MoveTask(r.Context(), p.User.ID, strArg("task_id"), nextStatus, 0)
 		default:
 			replyErr(-32601, "unknown tool: "+call.Name)
 			return

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"regexp"
 	"strings"
 	"time"
 
@@ -25,6 +26,8 @@ type Task struct {
 	TargetProvider    string    `json:"target_provider"`
 	ActiveWorkspaceID string    `json:"active_workspace_id,omitempty"`
 	ActiveSessionID   string    `json:"active_session_id,omitempty"`
+	AgentStatus       string    `json:"agent_status,omitempty"`
+	AutomationNote    string    `json:"automation_note,omitempty"`
 	GitHubRepo        string    `json:"github_repo,omitempty"`
 	GitHubIssueNumber int       `json:"github_issue_number,omitempty"`
 	GitHubIssueURL    string    `json:"github_issue_url,omitempty"`
@@ -41,6 +44,7 @@ type KanbanColumnConfig struct {
 	ID     string `json:"id"`
 	Label  string `json:"label"`
 	CEL    string `json:"cel,omitempty"`
+	Color  string `json:"color,omitempty"`
 	Hidden bool   `json:"hidden,omitempty"`
 }
 
@@ -89,13 +93,45 @@ type ReviewComment struct {
 	CreatedAt   time.Time `json:"created_at"`
 }
 
+var reTaskStatusKey = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}$`)
+
 var ValidTaskStatuses = map[string]bool{
-	"backlog":     true,
-	"todo":        true,
-	"in_progress": true,
-	"in_review":   true,
-	"done":        true,
-	"cancelled":   true,
+	"backlog":         true,
+	"todo":            true,
+	"in_progress":     true,
+	"needs_attention": true,
+	"in_review":       true,
+	"done":            true,
+	"cancelled":       true,
+}
+
+var ValidAgentStatuses = map[string]bool{
+	"":                   true,
+	"idle":               true,
+	"running":            true,
+	"waiting_permission": true,
+	"completed":          true,
+	"failed":             true,
+	"cancelled":          true,
+}
+
+// IsValidTaskStatus validates built-in and domain-defined workflow state keys
+// (e.g. "in_progress", "needs_attention", "plan_review", "applying", "verifying").
+func IsValidTaskStatus(status string) bool {
+	s := strings.TrimSpace(status)
+	return reTaskStatusKey.MatchString(s)
+}
+
+func IsValidAgentStatus(status string) bool {
+	return ValidAgentStatuses[strings.TrimSpace(status)]
+}
+
+func SanitizeAutomationNote(note string) string {
+	s := strings.TrimSpace(note)
+	if len(s) > 1000 {
+		return s[:1000]
+	}
+	return s
 }
 
 var ValidTaskPriorities = map[string]bool{
@@ -105,12 +141,13 @@ var ValidTaskPriorities = map[string]bool{
 	"urgent": true,
 }
 
-const taskSelectCols = `id, owner_user_id, project_id, title, description, status, priority, position, labels, target_agent_id, target_provider, active_workspace_id, active_session_id, github_repo, github_issue_number, github_issue_url, github_issue_state, parent_task_id, parent_issue_number, parent_issue_title, parent_issue_url, created_at, updated_at`
+const taskSelectCols = `id, owner_user_id, project_id, title, description, status, priority, position, labels, target_agent_id, target_provider, active_workspace_id, active_session_id, agent_status, automation_note, github_repo, github_issue_number, github_issue_url, github_issue_state, parent_task_id, parent_issue_number, parent_issue_title, parent_issue_url, created_at, updated_at`
 
 func scanTask(row pgx.Row, t *Task) error {
 	return row.Scan(
 		&t.ID, &t.OwnerUserID, &t.ProjectID, &t.Title, &t.Description, &t.Status, &t.Priority, &t.Position,
 		&t.Labels, &t.TargetAgentID, &t.TargetProvider, &t.ActiveWorkspaceID, &t.ActiveSessionID,
+		&t.AgentStatus, &t.AutomationNote,
 		&t.GitHubRepo, &t.GitHubIssueNumber, &t.GitHubIssueURL, &t.GitHubIssueState,
 		&t.ParentTaskID, &t.ParentIssueNumber, &t.ParentIssueTitle, &t.ParentIssueURL,
 		&t.CreatedAt, &t.UpdatedAt,
@@ -120,7 +157,8 @@ func scanTask(row pgx.Row, t *Task) error {
 func (s *Store) CreateTask(ctx context.Context, userID string, t Task) (Task, error) {
 	t.ID = uuid.NewString()
 	t.OwnerUserID = userID
-	if !ValidTaskStatuses[t.Status] {
+	t.Status = strings.TrimSpace(t.Status)
+	if !IsValidTaskStatus(t.Status) {
 		t.Status = "todo"
 	}
 	if !ValidTaskPriorities[t.Priority] {
@@ -132,6 +170,11 @@ func (s *Store) CreateTask(ctx context.Context, userID string, t Task) (Task, er
 	if t.Labels == nil {
 		t.Labels = []string{}
 	}
+	t.AgentStatus = strings.TrimSpace(t.AgentStatus)
+	if !IsValidAgentStatus(t.AgentStatus) {
+		t.AgentStatus = ""
+	}
+	t.AutomationNote = SanitizeAutomationNote(t.AutomationNote)
 	err := s.WithUserTx(ctx, userID, func(tx pgx.Tx) error {
 		if err := ensureOwnedProject(ctx, tx, t.ProjectID, userID); err != nil {
 			return err
@@ -153,13 +196,15 @@ func (s *Store) CreateTask(ctx context.Context, userID string, t Task) (Task, er
 			INSERT INTO tasks (
 				id, owner_user_id, project_id, title, description, status, priority, position, labels,
 				target_agent_id, target_provider, active_workspace_id, active_session_id,
+				agent_status, automation_note,
 				github_repo, github_issue_number, github_issue_url, github_issue_state,
 				parent_task_id, parent_issue_number, parent_issue_title, parent_issue_url
 			)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23)
 			RETURNING created_at, updated_at
 		`, t.ID, userID, t.ProjectID, t.Title, t.Description, t.Status, t.Priority, t.Position, t.Labels,
 			t.TargetAgentID, t.TargetProvider, t.ActiveWorkspaceID, t.ActiveSessionID,
+			t.AgentStatus, t.AutomationNote,
 			t.GitHubRepo, t.GitHubIssueNumber, t.GitHubIssueURL, t.GitHubIssueState,
 			t.ParentTaskID, t.ParentIssueNumber, t.ParentIssueTitle, t.ParentIssueURL).
 			Scan(&t.CreatedAt, &t.UpdatedAt)
@@ -213,6 +258,11 @@ func (s *Store) UpdateTask(ctx context.Context, userID string, t Task) (Task, er
 	if t.Labels == nil {
 		t.Labels = []string{}
 	}
+	t.AgentStatus = strings.TrimSpace(t.AgentStatus)
+	if !IsValidAgentStatus(t.AgentStatus) {
+		t.AgentStatus = ""
+	}
+	t.AutomationNote = SanitizeAutomationNote(t.AutomationNote)
 	err := s.WithUserTx(ctx, userID, func(tx pgx.Tx) error {
 		if t.ParentTaskID != "" {
 			if err := ensureOwnedTask(ctx, tx, t.ParentTaskID, userID); err != nil {
@@ -224,13 +274,15 @@ func (s *Store) UpdateTask(ctx context.Context, userID string, t Task) (Task, er
 			SET title = $3, description = $4, status = $5, priority = $6, position = $7,
 			    labels = $8, target_agent_id = $9, target_provider = $10,
 			    active_workspace_id = $11, active_session_id = $12,
-			    github_repo = $13, github_issue_number = $14, github_issue_url = $15, github_issue_state = $16,
-			    parent_task_id = $17, parent_issue_number = $18, parent_issue_title = $19, parent_issue_url = $20,
+			    agent_status = $13, automation_note = $14,
+			    github_repo = $15, github_issue_number = $16, github_issue_url = $17, github_issue_state = $18,
+			    parent_task_id = $19, parent_issue_number = $20, parent_issue_title = $21, parent_issue_url = $22,
 			    updated_at = NOW()
 			WHERE id = $1 AND owner_user_id = $2
 			RETURNING created_at, updated_at
 		`, t.ID, userID, t.Title, t.Description, t.Status, t.Priority, t.Position,
 			t.Labels, t.TargetAgentID, t.TargetProvider, t.ActiveWorkspaceID, t.ActiveSessionID,
+			t.AgentStatus, t.AutomationNote,
 			t.GitHubRepo, t.GitHubIssueNumber, t.GitHubIssueURL, t.GitHubIssueState,
 			t.ParentTaskID, t.ParentIssueNumber, t.ParentIssueTitle, t.ParentIssueURL).
 			Scan(&t.CreatedAt, &t.UpdatedAt)
@@ -244,7 +296,8 @@ func (s *Store) UpdateTask(ctx context.Context, userID string, t Task) (Task, er
 }
 
 func (s *Store) MoveTask(ctx context.Context, userID, taskID, status string, position int) (Task, error) {
-	if !ValidTaskStatuses[status] {
+	status = strings.TrimSpace(status)
+	if !IsValidTaskStatus(status) {
 		return Task{}, errors.New("invalid task status")
 	}
 	var t Task

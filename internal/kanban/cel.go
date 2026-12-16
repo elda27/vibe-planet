@@ -20,6 +20,11 @@ type IssueContext struct {
 	Priority          string
 	Labels            []string
 	Provider          string
+	AgentID           string
+	AgentStatus       string
+	AutomationNote    string
+	ActiveWorkspaceID string
+	ActiveSessionID   string
 	GitHubRepo        string
 	GitHubIssueNumber int
 	GitHubIssueState  string
@@ -108,6 +113,11 @@ func ValidateCEL(expr string) error {
 		Priority:          "medium",
 		Labels:            []string{"sample"},
 		Provider:          "shell",
+		AgentID:           "agent-sample",
+		AgentStatus:       "idle",
+		AutomationNote:    "",
+		ActiveWorkspaceID: "ws-sample",
+		ActiveSessionID:   "sess-sample",
 		GitHubRepo:        "owner/repo",
 		GitHubIssueNumber: 1,
 		GitHubIssueState:  "open",
@@ -235,6 +245,42 @@ func buildProjectCELEnv(ctx ProjectContext) map[string]any {
 	return env
 }
 
+func isTerminalTaskStatus(status string) bool {
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case "done", "completed", "resolved", "cancelled":
+		return true
+	default:
+		return false
+	}
+}
+
+func isActiveWorkingStatus(status string) bool {
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case "in_progress", "applying", "investigating", "running":
+		return true
+	default:
+		return false
+	}
+}
+
+func computeNeedsAttention(status, agentStatus string) bool {
+	st := strings.ToLower(strings.TrimSpace(status))
+	as := strings.ToLower(strings.TrimSpace(agentStatus))
+	if st == "needs_attention" {
+		return true
+	}
+	if isTerminalTaskStatus(st) {
+		return false
+	}
+	if as == "waiting_permission" {
+		return true
+	}
+	if isActiveWorkingStatus(st) && (as == "failed" || as == "cancelled") {
+		return true
+	}
+	return false
+}
+
 func buildCELEnv(ctx IssueContext) map[string]any {
 	labels := ctx.Labels
 	if labels == nil {
@@ -242,6 +288,9 @@ func buildCELEnv(ctx IssueContext) map[string]any {
 	}
 	hasParent := ctx.ParentIssueNumber > 0 || strings.TrimSpace(ctx.ParentTaskID) != ""
 	isGitHub := ctx.GitHubIssueNumber > 0 || strings.TrimSpace(ctx.GitHubRepo) != ""
+	hasSession := strings.TrimSpace(ctx.ActiveSessionID) != "" || strings.TrimSpace(ctx.ActiveWorkspaceID) != ""
+	agentStatus := strings.TrimSpace(ctx.AgentStatus)
+	needsAttention := computeNeedsAttention(ctx.Status, agentStatus)
 	projRepo := extractProjectGitHubRepo("", ctx.ProjectRepoURL)
 	projMap := map[string]any{
 		"id":        ctx.ProjectID,
@@ -269,6 +318,16 @@ func buildCELEnv(ctx IssueContext) map[string]any {
 		"parent_issue_title":  ctx.ParentIssueTitle,
 		"has_parent":          hasParent,
 		"provider":            ctx.Provider,
+		"agent_id":            ctx.AgentID,
+		"agent_status":        agentStatus,
+		"session_status":      agentStatus,
+		"automation_note":     ctx.AutomationNote,
+		"agent_note":          ctx.AutomationNote,
+		"has_session":         hasSession,
+		"has_active_session":  hasSession,
+		"needs_attention":     needsAttention,
+		"is_unhandled":        needsAttention,
+		"is_blocked":          needsAttention,
 		"is_github":           isGitHub,
 		"project_id":          ctx.ProjectID,
 		"project_name":        ctx.ProjectName,
@@ -1105,6 +1164,8 @@ func GenerateCEL(req CELGenerateRequest) CELGenerateResult {
 	parentIssue := req.ParentIssue
 	repo := strings.TrimSpace(req.Repo)
 	var excludeStatuses []string
+	var automationClauses []string
+	var automationExplanations []string
 
 	prompt := strings.TrimSpace(req.Prompt)
 	if prompt != "" {
@@ -1114,6 +1175,27 @@ func GenerateCEL(req CELGenerateRequest) CELGenerateResult {
 		if strings.Contains(prompt, "または") || strings.Contains(prompt, "もしくは") || strings.Contains(prompt, "いずれか") ||
 			regexp.MustCompile(`(?i)\bor\b`).MatchString(prompt) {
 			matchMode = "any"
+		}
+
+		// Detect agent automation state intents
+		if strings.Contains(prompt, "承認待ち") || strings.Contains(prompt, "回答待ち") || strings.Contains(lower, "waiting_permission") || strings.Contains(lower, "approval") {
+			automationClauses = append(automationClauses, `agent_status == "waiting_permission"`)
+			automationExplanations = append(automationExplanations, "承認・回答待ち")
+		} else if strings.Contains(prompt, "未処理") || strings.Contains(prompt, "要対応") || strings.Contains(prompt, "処理できてない") ||
+			strings.Contains(prompt, "処理できなかった") || strings.Contains(lower, "needs_attention") || strings.Contains(lower, "unhandled") || strings.Contains(lower, "blocked") {
+			automationClauses = append(automationClauses, `needs_attention`)
+			automationExplanations = append(automationExplanations, "未処理・要対応")
+		}
+		if strings.Contains(prompt, "失敗") || strings.Contains(lower, "failed") {
+			automationClauses = append(automationClauses, `agent_status == "failed"`)
+			automationExplanations = append(automationExplanations, "エージェント失敗")
+		}
+		if strings.Contains(prompt, "作業中") || strings.Contains(prompt, "実行中") || strings.Contains(lower, "running") {
+			automationClauses = append(automationClauses, `(status == "in_progress" || agent_status == "running") && !needs_attention`)
+			automationExplanations = append(automationExplanations, "エージェント作業中")
+		}
+		if strings.Contains(prompt, "レビュー待ち") || strings.Contains(prompt, "review待ち") || strings.Contains(lower, "in_review") {
+			addUnique(statusSet, &statusOrder, "in_review")
 		}
 
 		// Detect prefixes like "area: で始まる", "area:*", "startsWith area:"
@@ -1254,7 +1336,7 @@ func GenerateCEL(req CELGenerateRequest) CELGenerateResult {
 		}
 
 		// If user typed raw label tokens like "bug, frontend" without available_labels populated
-		if !matchedAnyAvail && len(prefixOrder) == 0 && len(priorityOrder) == 0 && parentIssue == 0 && !onlyOpen && !onlyClosed && !onlyWithParent && len(excludeStatuses) == 0 {
+		if !matchedAnyAvail && len(prefixOrder) == 0 && len(priorityOrder) == 0 && len(statusOrder) == 0 && len(automationClauses) == 0 && parentIssue == 0 && !onlyOpen && !onlyClosed && !onlyWithParent && len(excludeStatuses) == 0 {
 			for _, raw := range splitLabelTokens(prompt) {
 				if strings.HasPrefix(raw, "!") || strings.HasPrefix(raw, "-") {
 					addUnique(excludeSet, &excludeOrder, strings.TrimLeft(raw, "!-"))
@@ -1268,6 +1350,11 @@ func GenerateCEL(req CELGenerateRequest) CELGenerateResult {
 	var clauses []string
 	var explanations []string
 	var matchedLabels []string
+
+	for i, c := range automationClauses {
+		clauses = append(clauses, c)
+		explanations = append(explanations, automationExplanations[i])
+	}
 
 	// Include labels
 	if len(includeOrder) > 0 {

@@ -54,6 +54,10 @@ interface MockTask {
   target_provider: string;
   labels: string[];
   position: number;
+  active_workspace_id?: string;
+  active_session_id?: string;
+  agent_status?: string;
+  automation_note?: string;
   github_repo?: string;
   github_issue_number?: number;
   github_issue_url?: string;
@@ -76,7 +80,7 @@ interface MockKanbanWorkspace {
   github_repo?: string;
   filter_cel: string;
   group_by_parent: boolean;
-  columns: Array<{ id: string; label: string; cel?: string; hidden?: boolean }>;
+  columns: Array<{ id: string; label: string; cel?: string; color?: string; hidden?: boolean }>;
   position: number;
   created_at: string;
   updated_at: string;
@@ -414,10 +418,11 @@ test.describe('Kanban Workspaces, CEL Filtering, Editing & Parent Issue Grouping
     await expect(page.getByText('Legacy IE11 styling bug')).toHaveCount(0);
     await expect(page.getByText('Add Passkey login handler')).toHaveCount(0);
 
-    // Create a new Kanban Workspace with custom column label and CEL filter
+    // Create a new Kanban Workspace using Dev Flow template with custom column label and CEL filter
     await page.getByTestId('kanban-new-workspace-btn').click();
     await expect(page.getByTestId('kanban-workspace-modal')).toBeVisible();
     await page.getByTestId('workspace-name-input').fill('Backend Sprint');
+    await page.getByTestId('workspace-template-dev_flow').click();
     if (!(await page.getByTestId('workspace-cel-input').isVisible())) {
       await page.getByTestId('workspace-toggle-board-cel').click();
     }
@@ -685,6 +690,9 @@ test.describe('Kanban Workspaces, CEL Filtering, Editing & Parent Issue Grouping
     await page.route('**/api/v1/projects', (route) =>
       route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ projects: multiProjects }) })
     );
+    await page.route('**/api/v1/agents/*/models**', (route) =>
+      route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ provider: 'claude', models: [] }) })
+    );
     await page.route('**/api/v1/agents', (route) =>
       route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ agents: [mockAgent], releases: [] }) })
     );
@@ -930,6 +938,9 @@ test.describe('Kanban Workspaces, CEL Filtering, Editing & Parent Issue Grouping
     await page.route('**/api/v1/projects', (route) =>
       route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ projects: multiProjects }) })
     );
+    await page.route('**/api/v1/agents/*/models**', (route) =>
+      route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ provider: 'claude', models: [] }) })
+    );
     await page.route('**/api/v1/agents', (route) =>
       route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ agents: [mockAgent], releases: [] }) })
     );
@@ -983,10 +994,10 @@ test.describe('Kanban Workspaces, CEL Filtering, Editing & Parent Issue Grouping
     expect(docsResp.status()).toBe(200);
     expect(await docsResp.text()).toContain('CEL 式リファレンス');
 
-    // 2. Verify default columns have pre-filled CEL expressions
-    await expect(page.getByTestId('workspace-col-cel-backlog')).toHaveValue('status == "backlog"');
-    await expect(page.getByTestId('workspace-col-cel-todo')).toHaveValue('status == "todo"');
-    await expect(page.getByTestId('workspace-col-cel-in_progress')).toHaveValue('status == "in_progress"');
+    // 2. Verify default new workspace uses Agent Automation template (includes needs_attention, no legacy-only backlog requirement)
+    await expect(page.getByTestId('workspace-col-cel-todo')).toHaveValue('status in ["backlog", "todo"]');
+    await expect(page.getByTestId('workspace-col-cel-in_progress')).toHaveValue('status == "in_progress" && !needs_attention');
+    await expect(page.getByTestId('workspace-col-cel-needs_attention')).toHaveValue('status == "needs_attention" || needs_attention');
     await expect(page.getByTestId('workspace-col-cel-in_review')).toHaveValue('status == "in_review"');
     await expect(page.getByTestId('workspace-col-cel-done')).toHaveValue('status == "done"');
 
@@ -1001,23 +1012,25 @@ test.describe('Kanban Workspaces, CEL Filtering, Editing & Parent Issue Grouping
     await expect(remotesBox).toContainText('elda27/vibe-agent');
     await expect(remotesBox).not.toContainText('other/repo');
 
-    // 5. Delete default columns (backlog, todo, in_review, done) leaving in_progress, then add custom CEL column
-    await page.getByTestId('workspace-col-delete-backlog').click();
+    // 5. Delete unused columns leaving in_progress, then add a first-class state column (editable ID, NOT custom_1)
     await page.getByTestId('workspace-col-delete-todo').click();
+    await page.getByTestId('workspace-col-delete-needs_attention').click();
     await page.getByTestId('workspace-col-delete-in_review').click();
     await page.getByTestId('workspace-col-delete-done').click();
-    await expect(page.getByTestId('workspace-col-row-backlog')).toHaveCount(0);
+    await expect(page.getByTestId('workspace-col-row-todo')).toHaveCount(0);
     await expect(page.getByTestId('workspace-col-row-done')).toHaveCount(0);
 
-    // Add a custom column with CEL validation test
+    // Add a new state column and verify it is NOT named custom_1 and its state ID is directly editable
     await page.getByTestId('workspace-add-col-btn').click();
-    await page.getByTestId('workspace-col-label-custom_1').fill('Urgent Bugs');
-    await page.getByTestId('workspace-col-cel-custom_1').fill('priority ==');
-    await expect(page.getByTestId('workspace-col-cel-error-custom_1')).toBeVisible();
+    await expect(page.getByTestId('workspace-col-row-custom_1')).toHaveCount(0);
+    await page.getByTestId('workspace-col-id-state_1').fill('urgent_bugs');
+    await page.getByTestId('workspace-col-label-urgent_bugs').fill('Urgent Bugs');
+    await page.getByTestId('workspace-col-cel-urgent_bugs').fill('priority ==');
+    await expect(page.getByTestId('workspace-col-cel-error-urgent_bugs')).toBeVisible();
     await expect(page.getByTestId('workspace-save-btn')).toBeDisabled();
 
-    await page.getByTestId('workspace-col-cel-custom_1').fill('priority == "urgent" && "bug" in labels');
-    await expect(page.getByTestId('workspace-col-cel-error-custom_1')).toHaveCount(0);
+    await page.getByTestId('workspace-col-cel-urgent_bugs').fill('priority == "urgent" && "bug" in labels');
+    await expect(page.getByTestId('workspace-col-cel-error-urgent_bugs')).toHaveCount(0);
     await expect(page.getByTestId('workspace-save-btn')).toBeEnabled();
 
     await page.getByTestId('workspace-save-btn').click();
@@ -1028,17 +1041,222 @@ test.describe('Kanban Workspaces, CEL Filtering, Editing & Parent Issue Grouping
     expect(createdPayloads[0].project_ids).toEqual(['proj-planet', 'proj-agent']);
     expect(createdPayloads[0].github_repo).toBe('elda27/vibe-planet');
     expect(createdPayloads[0].columns).toEqual([
-      { id: 'in_progress', label: 'In Progress', cel: 'status == "in_progress"', hidden: false },
-      { id: 'custom_1', label: 'Urgent Bugs', cel: 'priority == "urgent" && "bug" in labels', hidden: false },
+      { id: 'in_progress', label: '作業中', cel: 'status == "in_progress" && !needs_attention', color: 'indigo', hidden: false },
+      { id: 'urgent_bugs', label: 'Urgent Bugs', cel: 'priority == "urgent" && "bug" in labels', color: 'cyan', hidden: false },
     ]);
 
     // 7. Verify board renders ONLY those 2 columns and routes tasks by each column's CEL
     await expect(page.getByTestId('kanban-col-backlog')).toHaveCount(0);
     await expect(page.getByTestId('kanban-col-done')).toHaveCount(0);
     await expect(page.getByTestId('kanban-col-in_progress')).toContainText('Stream PTY resize');
-    await expect(page.getByTestId('kanban-col-custom_1')).toContainText('Urgent Bugs');
-    await expect(page.getByTestId('kanban-col-custom_1')).toContainText('Critical auth crash');
+    await expect(page.getByTestId('kanban-col-urgent_bugs')).toContainText('Urgent Bugs');
+    await expect(page.getByTestId('kanban-col-urgent_bugs')).toContainText('Critical auth crash');
     // Unselected project's task must not appear even though it matches urgent + bug
     await expect(page.getByText('Unrelated other task')).toHaveCount(0);
+  });
+
+  test('manages agent automation states (running, needs_attention/unhandled, review) and Infra Ops workspace template', async ({ page }) => {
+    await page.setViewportSize({ width: 1280, height: 800 });
+
+    const infraProject = {
+      id: 'proj-infra',
+      name: 'prod-infra',
+      description: 'Terraform & Kubernetes clusters',
+      repo_path: '/workspace/prod-infra',
+      repo_url: 'https://github.com/acme/prod-infra.git',
+      default_branch: 'main',
+      setup_script: '',
+      agent_id: 'agent-1',
+      default_provider: 'claude',
+      created_at: '2026-01-01T00:00:00Z',
+      updated_at: '2026-01-01T00:00:00Z',
+    };
+
+    const automationTasks: MockTask[] = [
+      {
+        id: 't-running',
+        project_id: 'proj-infra',
+        title: 'Upgrade ingress controller',
+        description: 'Rolling update via helm',
+        status: 'in_progress',
+        priority: 'high',
+        target_provider: 'claude',
+        labels: ['k8s'],
+        position: 0,
+        active_session_id: 'sess-run-1',
+        agent_status: 'running',
+        automation_note: 'Running helm diff',
+        created_at: '2026-01-01T00:00:00Z',
+        updated_at: '2026-01-01T00:00:00Z',
+      },
+      {
+        id: 't-unhandled-fail',
+        project_id: 'proj-infra',
+        title: 'Rotate RDS root certificate',
+        description: 'Agent attempted cert rotation',
+        status: 'needs_attention',
+        priority: 'urgent',
+        target_provider: 'claude',
+        labels: ['rds', 'security'],
+        position: 0,
+        active_session_id: 'sess-fail-1',
+        agent_status: 'failed',
+        automation_note: 'terraform apply failed: maintenance window locked',
+        created_at: '2026-01-01T00:00:00Z',
+        updated_at: '2026-01-01T00:00:00Z',
+      },
+      {
+        id: 't-waiting-perm',
+        project_id: 'proj-infra',
+        title: 'Expand production VPC subnet',
+        description: 'Needs human approval before apply',
+        status: 'plan_review',
+        priority: 'high',
+        target_provider: 'claude',
+        labels: ['terraform'],
+        position: 0,
+        active_session_id: 'sess-perm-1',
+        agent_status: 'waiting_permission',
+        automation_note: 'Approval needed: terraform apply -auto-approve',
+        created_at: '2026-01-01T00:00:00Z',
+        updated_at: '2026-01-01T00:00:00Z',
+      },
+      {
+        id: 't-review',
+        project_id: 'proj-infra',
+        title: 'Tune Prometheus alert rules',
+        description: 'Ready for SRE review',
+        status: 'in_review',
+        priority: 'medium',
+        target_provider: 'claude',
+        labels: ['monitoring'],
+        position: 0,
+        agent_status: 'completed',
+        automation_note: 'Agent completed attempt and is ready for review',
+        created_at: '2026-01-01T00:00:00Z',
+        updated_at: '2026-01-01T00:00:00Z',
+      },
+    ];
+
+    const savedWorkspaces: MockKanbanWorkspace[] = [];
+    const movedRequests: Array<{ taskId: string; status: string }> = [];
+
+    await page.route('**/api/v1/auth/config', (route) =>
+      route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(mockAuthConfig) })
+    );
+    await page.route('**/api/v1/auth/me', (route) =>
+      route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ user: mockUser, has_password: true }) })
+    );
+    await page.routeWebSocket('**/api/v1/ws**', () => {});
+    await page.route('**/api/v1/projects/remotes', (route) =>
+      route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ remotes: {} }) })
+    );
+    await page.route('**/api/v1/projects', (route) =>
+      route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ projects: [infraProject] }) })
+    );
+    await page.route('**/api/v1/agents/*/models**', (route) =>
+      route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ provider: 'claude', models: [] }) })
+    );
+    await page.route('**/api/v1/agents', (route) =>
+      route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ agents: [mockAgent], releases: [] }) })
+    );
+    await page.route('**/api/v1/workspaces', (route) =>
+      route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ workspaces: [] }) })
+    );
+    await page.route('**/api/v1/sessions', (route) =>
+      route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ sessions: [] }) })
+    );
+    await page.route('**/api/v1/local-history**', (route) =>
+      route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ sessions: [], errors: [] }) })
+    );
+    await page.route('**/api/v1/tasks/*/attempts', (route) =>
+      route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ attempts: [] }) })
+    );
+    await page.route('**/api/v1/tasks/*/move', async (route) => {
+      const match = route.request().url().match(/\/api\/v1\/tasks\/([^/]+)\/move/);
+      const taskId = match?.[1] || '';
+      const body = route.request().postDataJSON() as { status: string };
+      movedRequests.push({ taskId, status: body.status });
+      const target = automationTasks.find((t) => t.id === taskId);
+      if (target) target.status = body.status;
+      await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(target) });
+    });
+    await page.route('**/api/v1/tasks', (route) =>
+      route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ tasks: automationTasks }) })
+    );
+    await page.route('**/api/v1/kanban/workspaces', async (route) => {
+      if (route.request().method() === 'POST') {
+        const body = route.request().postDataJSON();
+        const created: MockKanbanWorkspace = {
+          id: 'kw-infra-ops',
+          project_id: '',
+          project_ids: body.project_ids || [],
+          project_cel: body.project_cel || '',
+          name: body.name,
+          description: body.description || '',
+          github_repo: body.github_repo || '',
+          filter_cel: body.filter_cel || '',
+          group_by_parent: Boolean(body.group_by_parent),
+          columns: body.columns || [],
+          position: 0,
+          created_at: '2026-01-02T00:00:00Z',
+          updated_at: '2026-01-02T00:00:00Z',
+        };
+        savedWorkspaces.push(created);
+        await route.fulfill({ status: 201, contentType: 'application/json', body: JSON.stringify(created) });
+        return;
+      }
+      await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ workspaces: savedWorkspaces }) });
+    });
+
+    await page.goto('/#kanban');
+
+    // 1. Default board shows Automation Summary Strip & surfaces unhandled/needs_attention tasks with failure notes
+    const summary = page.getByTestId('kanban-automation-summary');
+    await expect(summary).toBeVisible();
+    await expect(summary).toContainText('作業中');
+    await expect(summary).toContainText('未処理・要対応');
+    await expect(summary).toContainText('レビュー待ち');
+
+    const needsAttentionCol = page.getByTestId('kanban-col-needs_attention');
+    await expect(needsAttentionCol).toBeVisible();
+    await expect(needsAttentionCol).toContainText('Rotate RDS root certificate');
+    await expect(needsAttentionCol).toContainText('terraform apply failed: maintenance window locked');
+    await expect(needsAttentionCol).toContainText('Expand production VPC subnet');
+
+    // 2. Create an Infra / SRE Ops workspace using the built-in template
+    await page.getByTestId('kanban-new-workspace-btn').click();
+    await expect(page.getByTestId('kanban-workspace-modal')).toBeVisible();
+    await page.getByTestId('workspace-name-input').fill('Infra Ops Control');
+    await page.getByTestId('workspace-template-infra_ops').click();
+
+    // Verify Infra Ops template populates semantic state columns (plan_review, applying, needs_attention, verifying, completed)
+    await expect(page.getByTestId('workspace-col-row-plan_review')).toBeVisible();
+    await expect(page.getByTestId('workspace-col-row-applying')).toBeVisible();
+    await expect(page.getByTestId('workspace-col-row-needs_attention')).toBeVisible();
+    await expect(page.getByTestId('workspace-col-row-verifying')).toBeVisible();
+    await expect(page.getByTestId('workspace-col-row-completed')).toBeVisible();
+
+    await page.getByTestId('workspace-save-btn').click();
+    await expect(page.getByTestId('kanban-workspace-modal')).toHaveCount(0);
+
+    // 3. Infra Ops board routes tasks accurately into domain-specific lanes
+    await expect(page.getByTestId('kanban-col-plan_review')).toContainText('Expand production VPC subnet');
+    await expect(page.getByTestId('kanban-col-applying')).toContainText('Upgrade ingress controller');
+    await expect(page.getByTestId('kanban-col-needs_attention')).toContainText('Rotate RDS root certificate');
+    await expect(page.getByTestId('kanban-col-verifying')).toContainText('Tune Prometheus alert rules');
+
+    // 4. Dragging a card onto a domain state column (verifying) moves it to status="verifying"
+    const runningCard = page.getByTestId('kanban-col-applying').getByText('Upgrade ingress controller');
+    await runningCard.dragTo(page.getByTestId('kanban-col-verifying'));
+    await expect.poll(() => movedRequests.length).toBe(1);
+    expect(movedRequests[0]).toEqual({ taskId: 't-running', status: 'verifying' });
+
+    // 5. Task drawer status selector includes the active Infra Ops states (e.g. plan_review, applying, verifying)
+    await page.getByText('Rotate RDS root certificate').click();
+    const drawerStatusSelect = page.getByTestId('task-drawer-status-select');
+    await expect(drawerStatusSelect).toBeVisible();
+    await expect(drawerStatusSelect.locator('option[value="plan_review"]')).toHaveCount(1);
+    await expect(drawerStatusSelect.locator('option[value="verifying"]')).toHaveCount(1);
   });
 });

@@ -675,3 +675,100 @@ func TestKanbanWorkspaceMultiProjectPerColumnCELAndAutoRemotes(t *testing.T) {
 		t.Fatalf("expected resolved repo_url persisted on project, got %q", fs.projects["proj-alice-2"].RepoURL)
 	}
 }
+
+// @owasp OWASP-A05-04, ASVS-V02-03, ASVS-V02-05
+func TestKanbanAutomationStatesAndCustomWorkflowColumns(t *testing.T) {
+	srv := newTestServer(t)
+	fs := newFakeTenantResourceStore()
+	srv.resources = fs
+	authed := srv.authedMux()
+
+	doReq := func(method, path, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, path, bytes.NewBufferString(body))
+		req = req.WithContext(auth.WithPrincipal(req.Context(), alicePrincipal()))
+		rec := httptest.NewRecorder()
+		authed.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. Create a task directly in a domain-specific infra workflow state (not limited to backlog/todo/in_progress/done)
+	recCreate := doReq(http.MethodPost, "/api/v1/tasks", `{
+		"project_id": "proj-alice",
+		"title": "Upgrade EKS node group",
+		"status": "plan_review",
+		"priority": "high",
+		"agent_status": "waiting_permission",
+		"automation_note": "Terraform plan ready: 2 to add, 1 to destroy"
+	}`)
+	if recCreate.Code != http.StatusCreated {
+		t.Fatalf("expected 201 creating task in plan_review state, got %d body=%s", recCreate.Code, recCreate.Body.String())
+	}
+	var createdTask store.Task
+	if err := json.Unmarshal(recCreate.Body.Bytes(), &createdTask); err != nil {
+		t.Fatalf("decode task: %v", err)
+	}
+	if createdTask.Status != "plan_review" || createdTask.AgentStatus != "waiting_permission" || createdTask.AutomationNote == "" {
+		t.Fatalf("unexpected task automation fields: %+v", createdTask)
+	}
+
+	// 2. Move task into another first-class state (applying -> needs_attention)
+	recMove := doReq(http.MethodPost, "/api/v1/tasks/"+createdTask.ID+"/move", `{"status":"applying","position":0}`)
+	if recMove.Code != http.StatusOK {
+		t.Fatalf("expected 200 moving task to applying, got %d body=%s", recMove.Code, recMove.Body.String())
+	}
+	var moved store.Task
+	_ = json.Unmarshal(recMove.Body.Bytes(), &moved)
+	if moved.Status != "applying" {
+		t.Fatalf("expected moved status applying, got %q", moved.Status)
+	}
+
+	// 3. Reject invalid/malicious status keys and invalid agent_status
+	for _, badStatus := range []string{"../etc/passwd", "in progress", "DONE;DROP TABLE", ""} {
+		recBad := doReq(http.MethodPost, "/api/v1/tasks/"+createdTask.ID+"/move", `{"status":`+jsonString(badStatus)+`,"position":0}`)
+		if recBad.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 for invalid status %q, got %d body=%s", badStatus, recBad.Code, recBad.Body.String())
+		}
+	}
+	recBadAgentStatus := doReq(http.MethodPut, "/api/v1/tasks/"+createdTask.ID, `{"agent_status":"arbitrary_injection"}`)
+	if recBadAgentStatus.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid agent_status, got %d body=%s", recBadAgentStatus.Code, recBadAgentStatus.Body.String())
+	}
+
+	// 4. Create an Infra Ops Workspace with semantic state columns (no custom_1) + color + automation CEL filter
+	recWS := doReq(http.MethodPost, "/api/v1/kanban/workspaces", `{
+		"name": "Infra Operations",
+		"project_ids": ["proj-alice"],
+		"filter_cel": "needs_attention || status == \"applying\"",
+		"columns": [
+			{"id": "plan_review", "label": "Plan / 承認待ち", "cel": "status == \"plan_review\" || agent_status == \"waiting_permission\"", "color": "amber"},
+			{"id": "applying", "label": "適用中", "cel": "status == \"applying\" && !needs_attention", "color": "indigo"},
+			{"id": "needs_attention", "label": "未処理・障害対応", "cel": "status == \"needs_attention\" || needs_attention", "color": "rose"}
+		]
+	}`)
+	if recWS.Code != http.StatusCreated {
+		t.Fatalf("expected 201 creating infra workspace, got %d body=%s", recWS.Code, recWS.Body.String())
+	}
+	var ws store.KanbanWorkspace
+	_ = json.Unmarshal(recWS.Body.Bytes(), &ws)
+	if len(ws.Columns) != 3 || ws.Columns[0].Color != "amber" || ws.Columns[2].ID != "needs_attention" {
+		t.Fatalf("expected semantic infra columns with colors preserved, got %+v", ws.Columns)
+	}
+
+	// 5. Filtering tasks by workspace CEL evaluates automation fields (needs_attention)
+	recList := doReq(http.MethodGet, "/api/v1/tasks?kanban_workspace_id="+ws.ID, "")
+	if recList.Code != http.StatusOK {
+		t.Fatalf("expected 200 listing tasks for infra workspace, got %d body=%s", recList.Code, recList.Body.String())
+	}
+	var listResp struct {
+		Tasks []store.Task `json:"tasks"`
+	}
+	_ = json.Unmarshal(recList.Body.Bytes(), &listResp)
+	if len(listResp.Tasks) != 1 || listResp.Tasks[0].ID != createdTask.ID {
+		t.Fatalf("expected only the applying/waiting_permission task, got %+v", listResp.Tasks)
+	}
+}
+
+func jsonString(s string) string {
+	b, _ := json.Marshal(s)
+	return string(b)
+}

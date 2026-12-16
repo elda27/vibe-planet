@@ -169,22 +169,25 @@
         </p>
       </header>
 
-      <h2>1. デフォルトカラムの CEL 式</h2>
+      <h2>1. エージェント自動化デフォルトカラムの CEL 式</h2>
       <div class="card">
-        <p>新規 Kanban Workspace 作成時、各デフォルトカラムには対応する <code>status</code> 条件が最初から設定されます。自由に編集・削除・追加できます。</p>
+        <p>
+          Kanban Workspace はエージェント自動化の状態管理（作業中・未処理/要対応・レビュー待ち）やインフラ運用（<code>plan_review</code>, <code>applying</code>, <code>verifying</code> 等）に合わせて自由に状態IDと CEL 条件を構成できます。
+        </p>
         <table>
           <thead>
             <tr>
               <th>カラム</th>
+              <th>状態ID</th>
               <th>デフォルト CEL</th>
             </tr>
           </thead>
           <tbody>
-            <tr><td>Backlog</td><td><code>status == "backlog"</code></td></tr>
-            <tr><td>Todo</td><td><code>status == "todo"</code></td></tr>
-            <tr><td>In Progress</td><td><code>status == "in_progress"</code></td></tr>
-            <tr><td>In Review</td><td><code>status == "in_review"</code></td></tr>
-            <tr><td>Done</td><td><code>status == "done"</code></td></tr>
+            <tr><td>待機中</td><td><code>todo</code></td><td><code>status in ["backlog", "todo"]</code></td></tr>
+            <tr><td>作業中</td><td><code>in_progress</code></td><td><code>status == "in_progress" &amp;&amp; !needs_attention</code></td></tr>
+            <tr><td>未処理・要対応</td><td><code>needs_attention</code></td><td><code>status == "needs_attention" || needs_attention</code></td></tr>
+            <tr><td>レビュー待ち</td><td><code>in_review</code></td><td><code>status == "in_review"</code></td></tr>
+            <tr><td>完了</td><td><code>done</code></td><td><code>status == "done"</code></td></tr>
           </tbody>
         </table>
       </div>
@@ -203,7 +206,32 @@
             <tr>
               <td><code>status</code></td>
               <td><span class="type">string</span></td>
-              <td>タスク状態: <code>"backlog"</code>, <code>"todo"</code>, <code>"in_progress"</code>, <code>"in_review"</code>, <code>"done"</code>, <code>"cancelled"</code></td>
+              <td>状態ID: <code>"backlog"</code>, <code>"todo"</code>, <code>"in_progress"</code>, <code>"needs_attention"</code>, <code>"in_review"</code>, <code>"done"</code>, <code>"cancelled"</code> および任意のドメイン状態ID（例: <code>"plan_review"</code>, <code>"applying"</code>, <code>"verifying"</code>）</td>
+            </tr>
+            <tr>
+              <td><code>agent_status</code> / <code>session_status</code></td>
+              <td><span class="type">string</span></td>
+              <td>エージェント実行状態: <code>""</code>, <code>"idle"</code>, <code>"running"</code>, <code>"waiting_permission"</code>, <code>"completed"</code>, <code>"failed"</code>, <code>"cancelled"</code></td>
+            </tr>
+            <tr>
+              <td><code>needs_attention</code> / <code>is_unhandled</code> / <code>is_blocked</code></td>
+              <td><span class="type">bool</span></td>
+              <td>未処理（失敗・中断）・承認待ち・<code>needs_attention</code> 状態のとき <code>true</code>（完了状態では <code>false</code>）</td>
+            </tr>
+            <tr>
+              <td><code>automation_note</code> / <code>agent_note</code></td>
+              <td><span class="type">string</span></td>
+              <td>エージェントの実行メモ・失敗理由・承認待ち詳細</td>
+            </tr>
+            <tr>
+              <td><code>has_session</code> / <code>has_active_session</code></td>
+              <td><span class="type">bool</span></td>
+              <td>エージェントセッションまたはワークスペースが紐づいているか</td>
+            </tr>
+            <tr>
+              <td><code>agent_id</code></td>
+              <td><span class="type">string</span></td>
+              <td>対象エージェント ID</td>
             </tr>
             <tr>
               <td><code>labels</code> / <code>tags</code></td>

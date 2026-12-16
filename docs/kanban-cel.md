@@ -4,15 +4,17 @@ Vibe Planet の Kanban Workspace では、**各カラムの条件 (Column CEL)**
 
 ---
 
-## 1. デフォルトカラムの CEL 式
+## 1. エージェント自動化デフォルトカラムの CEL 式
 
-| カラム | デフォルト CEL |
-| --- | --- |
-| Backlog | `status == "backlog"` |
-| Todo | `status == "todo"` |
-| In Progress | `status == "in_progress"` |
-| In Review | `status == "in_review"` |
-| Done | `status == "done"` |
+新規 Kanban Workspace は、エージェント自動化の状態管理（待機中・作業中・未処理/要対応・レビュー待ち・完了）を初期構成として作成でき、インフラ運用・機能開発・障害トリアージ等のテンプレートや任意のドメイン状態ID（`plan_review`, `applying`, `verifying` 等）を標準と同等に扱えます。
+
+| カラム | 状態ID | デフォルト CEL |
+| --- | --- | --- |
+| 待機中 | `todo` | `status in ["backlog", "todo"]` |
+| 作業中 | `in_progress` | `status == "in_progress" && !needs_attention` |
+| 未処理・要対応 | `needs_attention` | `status == "needs_attention" || needs_attention` |
+| レビュー待ち | `in_review` | `status == "in_review"` |
+| 完了 | `done` | `status == "done"` |
 
 ---
 
@@ -20,7 +22,12 @@ Vibe Planet の Kanban Workspace では、**各カラムの条件 (Column CEL)**
 
 | フィールド名（別名） | 型 | 説明 |
 | --- | --- | --- |
-| `status` | `string` | `"backlog"`, `"todo"`, `"in_progress"`, `"in_review"`, `"done"`, `"cancelled"` |
+| `status` | `string` | 状態ID（標準: `"backlog"`, `"todo"`, `"in_progress"`, `"needs_attention"`, `"in_review"`, `"done"`, `"cancelled"` および任意のワークフロー状態ID 例: `"plan_review"`, `"applying"`, `"verifying"`） |
+| `agent_status` / `session_status` | `string` | エージェント実行状態（`""` / `"idle"`, `"running"`, `"waiting_permission"`, `"completed"`, `"failed"`, `"cancelled"`） |
+| `needs_attention` / `is_unhandled` / `is_blocked` | `bool` | エージェントが処理できなかった（失敗・中断）・承認待ち・`needs_attention` 状態なら `true`（完了状態では `false`） |
+| `automation_note` / `agent_note` | `string` | エージェントの実行メモ・失敗理由・承認待ち詳細 |
+| `has_session` / `has_active_session` | `bool` | エージェントセッションまたはワークスペースが紐づいているか |
+| `agent_id` | `string` | 実行対象エージェント ID |
 | `labels` / `tags` | `list<string>` | ラベル配列（`in` 演算子は大文字・小文字を区別しません） |
 | `priority` | `string` | `"low"`, `"medium"`, `"high"`, `"urgent"` |
 | `title` | `string` | タスク / Issue タイトル |
@@ -60,6 +67,15 @@ Vibe Planet の Kanban Workspace では、**各カラムの条件 (Column CEL)**
 ## 4. カラム設定の実践例
 
 ```cel
+// エージェントが処理できなかった・承認待ちの要対応カラム
+status == "needs_attention" || needs_attention
+
+// インフラ運用: Plan確認・承認待ちカラム
+status == "plan_review" || agent_status == "waiting_permission"
+
+// 正常にエージェント作業中のタスクのみ
+status in ["applying", "in_progress"] && !needs_attention
+
 // 緊急バグ専用カラム
 priority == "urgent" && "bug" in labels && status != "done"
 

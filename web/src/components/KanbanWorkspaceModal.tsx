@@ -1,17 +1,21 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   ArrowDown,
   ArrowUp,
   BookOpen,
+  Bot,
   Check,
   ChevronDown,
   ChevronRight,
+  Code2,
   ExternalLink,
   FolderKanban,
   GitBranch,
   Plus,
   RefreshCw,
   RotateCcw,
+  Server,
   Sparkles,
   Trash2,
   Wand2,
@@ -26,81 +30,284 @@ import {
   ProjectRemoteInfo,
   ResolveProjectRemotesResponse,
   Task,
-  TaskStatus,
   apiFetch,
 } from '../api/client';
 import {
   buildProjectCELFromSelections,
   compileProjectCEL,
   compileTaskCEL,
+  evalCompiledCEL,
   evalCompiledProjectCEL,
   extractGitHubRepoFromURL,
   extractRemoteDisplay,
-  isTaskStatus,
+  isValidTaskStatus,
   suggestProjectCELPresets,
 } from '../utils/cel';
 import { KanbanCelBuilder } from './KanbanCelBuilder';
 
 export const CEL_DOCS_URL = '/docs/cel.html';
 
+export type ColumnColorName =
+  | 'slate'
+  | 'sky'
+  | 'indigo'
+  | 'rose'
+  | 'amber'
+  | 'emerald'
+  | 'violet'
+  | 'cyan'
+  | 'teal'
+  | 'orange';
+
 export interface ResolvedKanbanColumn {
   id: string;
   label: string;
   cel: string;
+  color: ColumnColorName;
   accent: string;
   hidden: boolean;
 }
 
-export const DEFAULT_KANBAN_COLUMNS: { id: TaskStatus; label: string; cel: string; accent: string }[] = [
-  { id: 'backlog', label: 'Backlog', cel: 'status == "backlog"', accent: 'border-slate-700' },
-  { id: 'todo', label: 'Todo', cel: 'status == "todo"', accent: 'border-sky-500/40' },
-  { id: 'in_progress', label: 'In Progress', cel: 'status == "in_progress"', accent: 'border-indigo-500/60' },
-  { id: 'in_review', label: 'In Review', cel: 'status == "in_review"', accent: 'border-amber-500/60' },
-  { id: 'done', label: 'Done', cel: 'status == "done"', accent: 'border-emerald-500/60' },
+export const COLUMN_COLOR_OPTIONS: { id: ColumnColorName; label: string; border: string; dot: string }[] = [
+  { id: 'slate', label: 'Slate', border: 'border-slate-700', dot: 'bg-slate-400' },
+  { id: 'sky', label: 'Sky', border: 'border-sky-500/45', dot: 'bg-sky-400' },
+  { id: 'indigo', label: 'Indigo', border: 'border-indigo-500/60', dot: 'bg-indigo-400' },
+  { id: 'rose', label: 'Rose', border: 'border-rose-500/60', dot: 'bg-rose-400' },
+  { id: 'amber', label: 'Amber', border: 'border-amber-500/60', dot: 'bg-amber-400' },
+  { id: 'emerald', label: 'Emerald', border: 'border-emerald-500/60', dot: 'bg-emerald-400' },
+  { id: 'violet', label: 'Violet', border: 'border-violet-500/55', dot: 'bg-violet-400' },
+  { id: 'cyan', label: 'Cyan', border: 'border-cyan-500/55', dot: 'bg-cyan-400' },
+  { id: 'teal', label: 'Teal', border: 'border-teal-500/55', dot: 'bg-teal-400' },
+  { id: 'orange', label: 'Orange', border: 'border-orange-500/55', dot: 'bg-orange-400' },
 ];
 
-const CUSTOM_COLUMN_ACCENTS = [
-  'border-cyan-500/50',
-  'border-violet-500/50',
-  'border-rose-500/50',
-  'border-teal-500/50',
-  'border-orange-500/50',
+const COLOR_BORDER_MAP = new Map<string, string>(COLUMN_COLOR_OPTIONS.map((c) => [c.id, c.border]));
+const COLOR_DOT_MAP = new Map<string, string>(COLUMN_COLOR_OPTIONS.map((c) => [c.id, c.dot]));
+
+const SEMANTIC_STATE_COLORS: Record<string, ColumnColorName> = {
+  backlog: 'slate',
+  detected: 'slate',
+  todo: 'sky',
+  queued: 'sky',
+  triage: 'sky',
+  in_progress: 'indigo',
+  applying: 'indigo',
+  investigating: 'indigo',
+  needs_attention: 'rose',
+  blocked: 'rose',
+  failed: 'rose',
+  in_review: 'amber',
+  plan_review: 'amber',
+  waiting_approval: 'amber',
+  mitigated: 'amber',
+  verifying: 'violet',
+  done: 'emerald',
+  completed: 'emerald',
+  resolved: 'emerald',
+  cancelled: 'slate',
+};
+
+const NEW_STATE_COLOR_ROTATION: ColumnColorName[] = [
+  'cyan',
+  'violet',
+  'teal',
+  'orange',
+  'sky',
+  'amber',
+  'rose',
+  'emerald',
+  'indigo',
+  'slate',
+];
+
+export function resolveColumnColor(id: string, explicitColor?: string, fallbackIdx = 0): ColumnColorName {
+  const norm = (explicitColor || '').trim().toLowerCase() as ColumnColorName;
+  if (norm && COLOR_BORDER_MAP.has(norm)) return norm;
+  const semantic = SEMANTIC_STATE_COLORS[id.trim().toLowerCase()];
+  if (semantic) return semantic;
+  return NEW_STATE_COLOR_ROTATION[fallbackIdx % NEW_STATE_COLOR_ROTATION.length];
+}
+
+export function borderClassForColor(color: ColumnColorName): string {
+  return COLOR_BORDER_MAP.get(color) || 'border-slate-700';
+}
+
+export function dotClassForColor(color?: string): string {
+  return COLOR_DOT_MAP.get((color || '').toLowerCase()) || 'bg-slate-400';
+}
+
+// Default board columns used for the All Workspaces view
+export const DEFAULT_KANBAN_COLUMNS: {
+  id: string;
+  label: string;
+  cel: string;
+  color: ColumnColorName;
+  accent: string;
+}[] = [
+  { id: 'backlog', label: 'Backlog', cel: 'status == "backlog"', color: 'slate', accent: 'border-slate-700' },
+  { id: 'todo', label: 'Todo', cel: 'status == "todo"', color: 'sky', accent: 'border-sky-500/45' },
+  {
+    id: 'in_progress',
+    label: 'In Progress',
+    cel: 'status == "in_progress" && !needs_attention',
+    color: 'indigo',
+    accent: 'border-indigo-500/60',
+  },
+  {
+    id: 'needs_attention',
+    label: '未処理・要対応',
+    cel: 'status == "needs_attention" || needs_attention',
+    color: 'rose',
+    accent: 'border-rose-500/60',
+  },
+  { id: 'in_review', label: 'In Review', cel: 'status == "in_review"', color: 'amber', accent: 'border-amber-500/60' },
+  { id: 'done', label: 'Done', cel: 'status == "done"', color: 'emerald', accent: 'border-emerald-500/60' },
+];
+
+export interface WorkspaceTemplate {
+  id: 'agent_automation' | 'infra_ops' | 'dev_flow' | 'incident_triage';
+  name: string;
+  subtitle: string;
+  columns: Array<{ id: string; label: string; cel: string; color: ColumnColorName }>;
+}
+
+export const WORKSPACE_TEMPLATES: WorkspaceTemplate[] = [
+  {
+    id: 'agent_automation',
+    name: 'エージェント自動化',
+    subtitle: '作業中・未処理/要対応・レビュー待ちを軸に状態管理',
+    columns: [
+      { id: 'todo', label: '待機中', cel: 'status in ["backlog", "todo"]', color: 'sky' },
+      { id: 'in_progress', label: '作業中', cel: 'status == "in_progress" && !needs_attention', color: 'indigo' },
+      { id: 'needs_attention', label: '未処理・要対応', cel: 'status == "needs_attention" || needs_attention', color: 'rose' },
+      { id: 'in_review', label: 'レビュー待ち', cel: 'status == "in_review"', color: 'amber' },
+      { id: 'done', label: '完了', cel: 'status == "done"', color: 'emerald' },
+    ],
+  },
+  {
+    id: 'infra_ops',
+    name: 'インフラ運用・変更管理',
+    subtitle: 'Plan承認・適用中・未処理障害・検証を一貫管理',
+    columns: [
+      { id: 'detected', label: '検知・起票', cel: 'status in ["detected", "backlog", "todo"]', color: 'slate' },
+      {
+        id: 'plan_review',
+        label: 'Plan / 承認待ち',
+        cel: 'status == "plan_review" || agent_status == "waiting_permission"',
+        color: 'amber',
+      },
+      {
+        id: 'applying',
+        label: '適用・作業中',
+        cel: 'status in ["applying", "in_progress"] && !needs_attention',
+        color: 'indigo',
+      },
+      {
+        id: 'needs_attention',
+        label: '未処理・障害対応',
+        cel: 'status == "needs_attention" || agent_status in ["failed", "cancelled"]',
+        color: 'rose',
+      },
+      { id: 'verifying', label: '検証・レビュー', cel: 'status in ["verifying", "in_review"]', color: 'violet' },
+      { id: 'completed', label: '反映完了', cel: 'status in ["completed", "done"]', color: 'emerald' },
+    ],
+  },
+  {
+    id: 'dev_flow',
+    name: '機能開発フロー',
+    subtitle: 'Backlog → Todo → In Progress → In Review → Done',
+    columns: [
+      { id: 'backlog', label: 'Backlog', cel: 'status == "backlog"', color: 'slate' },
+      { id: 'todo', label: 'Todo', cel: 'status == "todo"', color: 'sky' },
+      { id: 'in_progress', label: 'In Progress', cel: 'status == "in_progress"', color: 'indigo' },
+      { id: 'in_review', label: 'In Review', cel: 'status == "in_review"', color: 'amber' },
+      { id: 'done', label: 'Done', cel: 'status == "done"', color: 'emerald' },
+    ],
+  },
+  {
+    id: 'incident_triage',
+    name: '障害・トリアージ',
+    subtitle: '初動トリアージ・エージェント調査・エスカレーション管理',
+    columns: [
+      { id: 'triage', label: 'トリアージ', cel: 'status in ["triage", "backlog", "todo"]', color: 'sky' },
+      {
+        id: 'investigating',
+        label: '調査・対応中',
+        cel: 'status in ["investigating", "in_progress"] && !needs_attention',
+        color: 'indigo',
+      },
+      {
+        id: 'needs_attention',
+        label: 'エスカレーション・未処理',
+        cel: 'status == "needs_attention" || needs_attention',
+        color: 'rose',
+      },
+      { id: 'mitigated', label: '緩和済・確認待ち', cel: 'status in ["mitigated", "in_review"]', color: 'amber' },
+      { id: 'resolved', label: '解決済', cel: 'status in ["resolved", "done"]', color: 'emerald' },
+    ],
+  },
+];
+
+const STATE_QUICK_PRESETS: Array<{ id: string; label: string; cel: string; color: ColumnColorName }> = [
+  {
+    id: 'needs_attention',
+    label: '未処理・要対応',
+    cel: 'status == "needs_attention" || needs_attention',
+    color: 'rose',
+  },
+  {
+    id: 'plan_review',
+    label: 'Plan / 承認待ち',
+    cel: 'status == "plan_review" || agent_status == "waiting_permission"',
+    color: 'amber',
+  },
+  {
+    id: 'waiting_approval',
+    label: '承認待ち',
+    cel: 'status == "waiting_approval" || agent_status == "waiting_permission"',
+    color: 'amber',
+  },
+  { id: 'applying', label: '適用・作業中', cel: 'status == "applying"', color: 'indigo' },
+  { id: 'verifying', label: '検証待ち', cel: 'status == "verifying"', color: 'violet' },
+  { id: 'backlog', label: 'Backlog', cel: 'status == "backlog"', color: 'slate' },
+  { id: 'done', label: '完了', cel: 'status == "done"', color: 'emerald' },
 ];
 
 export function defaultColumnCEL(colId: string): string {
   const def = DEFAULT_KANBAN_COLUMNS.find((c) => c.id === colId);
   if (def) return def.cel;
-  if (isTaskStatus(colId)) return `status == "${colId}"`;
+  if (isValidTaskStatus(colId)) return `status == "${colId}"`;
   return '';
 }
 
 export function resolveWorkspaceColumns(configured?: KanbanColumnConfig[]): ResolvedKanbanColumn[] {
-  const defaultMap = new Map(DEFAULT_KANBAN_COLUMNS.map((c) => [c.id as string, c]));
+  const defaultMap = new Map(DEFAULT_KANBAN_COLUMNS.map((c) => [c.id, c]));
   if (!configured || configured.length === 0) {
     return DEFAULT_KANBAN_COLUMNS.map((c) => ({ ...c, hidden: false }));
   }
   const result: ResolvedKanbanColumn[] = [];
   const seen = new Set<string>();
-  let customIdx = 0;
+  let fallbackIdx = 0;
   for (const col of configured) {
     const id = (col.id || '').trim();
     if (!id || seen.has(id)) continue;
     seen.add(id);
     const def = defaultMap.get(id);
-    const accent = def?.accent || CUSTOM_COLUMN_ACCENTS[customIdx++ % CUSTOM_COLUMN_ACCENTS.length];
+    const color = resolveColumnColor(id, col.color, fallbackIdx++);
     const cel =
       typeof col.cel === 'string'
         ? col.cel.trim()
         : def
         ? def.cel
-        : isTaskStatus(id)
+        : isValidTaskStatus(id)
         ? `status == "${id}"`
         : '';
     result.push({
       id,
       label: col.label?.trim() || def?.label || id,
       cel,
-      accent,
+      color,
+      accent: borderClassForColor(color),
       hidden: Boolean(col.hidden),
     });
   }
@@ -110,22 +317,60 @@ export function resolveWorkspaceColumns(configured?: KanbanColumnConfig[]): Reso
   return result;
 }
 
-function makeDefaultEditableColumns(): KanbanColumnConfig[] {
-  return DEFAULT_KANBAN_COLUMNS.map((c) => ({
+interface EditableColumnRow {
+  rowKey: string;
+  id: string;
+  label: string;
+  cel: string;
+  color: ColumnColorName;
+  hidden: boolean;
+}
+
+let rowKeySeq = 1;
+function nextRowKey(): string {
+  return `colrow-${rowKeySeq++}`;
+}
+
+function templateToEditableRows(templateId: WorkspaceTemplate['id']): EditableColumnRow[] {
+  const tpl = WORKSPACE_TEMPLATES.find((t) => t.id === templateId) || WORKSPACE_TEMPLATES[0];
+  return tpl.columns.map((c) => ({
+    rowKey: nextRowKey(),
     id: c.id,
     label: c.label,
     cel: c.cel,
+    color: c.color,
     hidden: false,
   }));
 }
 
-function generateCustomColumnId(existing: KanbanColumnConfig[]): string {
-  const used = new Set(existing.map((c) => c.id));
+function nextNeutralStateId(existing: EditableColumnRow[]): string {
+  const used = new Set(existing.map((c) => c.id.trim()));
   for (let i = 1; i <= 999; i++) {
-    const candidate = `custom_${i}`;
+    const candidate = `state_${i}`;
     if (!used.has(candidate)) return candidate;
   }
-  return `custom_${Date.now()}`;
+  return `state_${Date.now()}`;
+}
+
+function pickNextAccentColor(existing: EditableColumnRow[]): ColumnColorName {
+  const used = new Set(existing.map((c) => c.color));
+  for (const color of NEW_STATE_COLOR_ROTATION) {
+    if (!used.has(color)) return color;
+  }
+  return NEW_STATE_COLOR_ROTATION[existing.length % NEW_STATE_COLOR_ROTATION.length];
+}
+
+function templateIcon(id: WorkspaceTemplate['id']) {
+  switch (id) {
+    case 'agent_automation':
+      return <Bot className="w-3.5 h-3.5 text-indigo-400 shrink-0" />;
+    case 'infra_ops':
+      return <Server className="w-3.5 h-3.5 text-amber-400 shrink-0" />;
+    case 'dev_flow':
+      return <Code2 className="w-3.5 h-3.5 text-sky-400 shrink-0" />;
+    case 'incident_triage':
+      return <AlertTriangle className="w-3.5 h-3.5 text-rose-400 shrink-0" />;
+  }
 }
 
 interface Props {
@@ -177,8 +422,9 @@ export function KanbanWorkspaceModal({
   const [showBoardCelAdvanced, setShowBoardCelAdvanced] = useState(false);
   const [showBoardCelHelper, setShowBoardCelHelper] = useState(false);
   const [groupByParent, setGroupByParent] = useState(false);
-  const [columns, setColumns] = useState<KanbanColumnConfig[]>([]);
-  const [activeColHelperId, setActiveColHelperId] = useState<string | null>(null);
+  const [columns, setColumns] = useState<EditableColumnRow[]>([]);
+  const [activeTemplateId, setActiveTemplateId] = useState<WorkspaceTemplate['id'] | ''>('agent_automation');
+  const [activeColHelperKey, setActiveColHelperKey] = useState<string | null>(null);
   const [projectPrompt, setProjectPrompt] = useState('');
   const [projectCelNotice, setProjectCelNotice] = useState('');
   const [generatingProjectCel, setGeneratingProjectCel] = useState(false);
@@ -227,11 +473,14 @@ export function KanbanWorkspaceModal({
       setFilterCEL(bCel);
       setShowBoardCelAdvanced(Boolean(bCel.trim()));
       setGroupByParent(Boolean(workspace.group_by_parent));
+      setActiveTemplateId('');
       setColumns(
         resolveWorkspaceColumns(workspace.columns).map((c) => ({
+          rowKey: nextRowKey(),
           id: c.id,
           label: c.label,
           cel: c.cel,
+          color: c.color,
           hidden: c.hidden,
         }))
       );
@@ -244,9 +493,10 @@ export function KanbanWorkspaceModal({
       setFilterCEL(initialFilterCEL || '');
       setShowBoardCelAdvanced(Boolean(initialFilterCEL?.trim()));
       setGroupByParent(initialGroupByParent);
-      setColumns(makeDefaultEditableColumns());
+      setActiveTemplateId('agent_automation');
+      setColumns(templateToEditableRows('agent_automation'));
     }
-    setActiveColHelperId(null);
+    setActiveColHelperKey(null);
     setShowBoardCelHelper(false);
     setProjectPrompt('');
     setProjectCelNotice('');
@@ -258,9 +508,33 @@ export function KanbanWorkspaceModal({
     () => columns.map((col) => compileTaskCEL(col.cel || '')),
     [columns]
   );
+
+  const columnIdErrors = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const c of columns) {
+      const norm = c.id.trim();
+      if (norm) counts.set(norm, (counts.get(norm) || 0) + 1);
+    }
+    return columns.map((c) => {
+      const norm = c.id.trim();
+      if (!norm) return '状態IDは必須です';
+      if (!isValidTaskStatus(norm)) {
+        return '英小文字・数字・_・- のみ (先頭は英小文字/数字、最大64文字)';
+      }
+      if ((counts.get(norm) || 0) > 1) {
+        return `状態ID "${norm}" が重複しています`;
+      }
+      return '';
+    });
+  }, [columns]);
+
   const hasColumnCELError = useMemo(
     () => compiledColumnCELs.some((c) => Boolean(c.error)),
     [compiledColumnCELs]
+  );
+  const hasColumnIdError = useMemo(
+    () => columnIdErrors.some((e) => Boolean(e)),
+    [columnIdErrors]
   );
 
   const agentNameById = useMemo(() => {
@@ -268,6 +542,12 @@ export function KanbanWorkspaceModal({
     for (const a of agents) map.set(a.id, a.name);
     return map;
   }, [agents]);
+
+  const projectById = useMemo(() => {
+    const map = new Map<string, Project>();
+    for (const p of projects) map.set(p.id, p);
+    return map;
+  }, [projects]);
 
   const targetProjects = useMemo(() => {
     const selectedSet = selectedProjectIds.length > 0 ? new Set(selectedProjectIds) : null;
@@ -280,6 +560,34 @@ export function KanbanWorkspaceModal({
     }
     return scoped;
   }, [projects, selectedProjectIds, projectCEL, compiledProject, agentNameById]);
+
+  const previewTasks = useMemo(() => {
+    const projectIds = new Set(targetProjects.map((p) => p.id));
+    return tasks.filter((t) => {
+      if (!projectIds.has(t.project_id)) return false;
+      if (filterCEL.trim() && !compiledBoardCEL.error) {
+        return evalCompiledCEL(compiledBoardCEL, t, projectById.get(t.project_id));
+      }
+      return true;
+    });
+  }, [tasks, targetProjects, filterCEL, compiledBoardCEL, projectById]);
+
+  const previewCountsByCol = useMemo(() => {
+    return columns.map((col, idx) => {
+      const compiled = compiledColumnCELs[idx];
+      const expr = (col.cel || '').trim();
+      if (expr && compiled?.error) return null;
+      let count = 0;
+      for (const t of previewTasks) {
+        if (expr) {
+          if (evalCompiledCEL(compiled, t, projectById.get(t.project_id))) count++;
+        } else if (col.id.trim() && t.status === col.id.trim()) {
+          count++;
+        }
+      }
+      return count;
+    });
+  }, [columns, compiledColumnCELs, previewTasks, projectById]);
 
   // Automatically read default git remote for any target project missing repo_url
   useEffect(() => {
@@ -319,6 +627,13 @@ export function KanbanWorkspaceModal({
 
   const projectPresets = useMemo(() => suggestProjectCELPresets(projects), [projects]);
 
+  const existingColIds = useMemo(() => new Set(columns.map((c) => c.id.trim())), [columns]);
+
+  const availableQuickPresets = useMemo(
+    () => STATE_QUICK_PRESETS.filter((p) => !existingColIds.has(p.id)),
+    [existingColIds]
+  );
+
   const toggleProjectSelection = (projectId: string) => {
     setSelectedProjectIds((prev) =>
       prev.includes(projectId) ? prev.filter((id) => id !== projectId) : [...prev, projectId]
@@ -353,6 +668,12 @@ export function KanbanWorkspaceModal({
 
   if (!open) return null;
 
+  const applyTemplate = (templateId: WorkspaceTemplate['id']) => {
+    setActiveTemplateId(templateId);
+    setColumns(templateToEditableRows(templateId));
+    setActiveColHelperKey(null);
+  };
+
   const moveCol = (idx: number, dir: -1 | 1) => {
     const nextIdx = idx + dir;
     if (nextIdx < 0 || nextIdx >= columns.length) return;
@@ -367,27 +688,70 @@ export function KanbanWorkspaceModal({
     if (columns.length <= 1) return;
     const target = columns[idx];
     setColumns((prev) => prev.filter((_, i) => i !== idx));
-    if (activeColHelperId === target?.id) {
-      setActiveColHelperId(null);
+    if (activeColHelperKey === target?.rowKey) {
+      setActiveColHelperKey(null);
     }
   };
 
-  const addCustomCol = () => {
-    const id = generateCustomColumnId(columns);
+  const addStateCol = () => {
+    const id = nextNeutralStateId(columns);
+    const color = pickNextAccentColor(columns);
+    setActiveTemplateId('');
     setColumns((prev) => [
       ...prev,
       {
+        rowKey: nextRowKey(),
         id,
-        label: `Column ${prev.length + 1}`,
-        cel: '',
+        label: '',
+        cel: `status == "${id}"`,
+        color,
         hidden: false,
       },
     ]);
   };
 
+  const addQuickPresetCol = (preset: { id: string; label: string; cel: string; color: ColumnColorName }) => {
+    if (existingColIds.has(preset.id)) return;
+    setActiveTemplateId('');
+    setColumns((prev) => [
+      ...prev,
+      {
+        rowKey: nextRowKey(),
+        id: preset.id,
+        label: preset.label,
+        cel: preset.cel,
+        color: preset.color,
+        hidden: false,
+      },
+    ]);
+  };
+
+  const handleColIdChange = (idx: number, rawNextId: string) => {
+    const nextId = rawNextId.toLowerCase().replace(/[^a-z0-9_-]/g, '');
+    setColumns((prev) =>
+      prev.map((c, i) => {
+        if (i !== idx) return c;
+        const oldDefaultCEL = `status == "${c.id.trim()}"`;
+        const shouldSyncCEL = c.cel.trim() === '' || c.cel.trim() === oldDefaultCEL;
+        return {
+          ...c,
+          id: nextId,
+          cel: shouldSyncCEL && nextId ? `status == "${nextId}"` : c.cel,
+        };
+      })
+    );
+  };
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!name.trim() || compiledBoardCEL.error || compiledProject.error || hasColumnCELError || columns.length === 0) {
+    if (
+      !name.trim() ||
+      compiledBoardCEL.error ||
+      compiledProject.error ||
+      hasColumnCELError ||
+      hasColumnIdError ||
+      columns.length === 0
+    ) {
       return;
     }
     await onSave({
@@ -400,12 +764,16 @@ export function KanbanWorkspaceModal({
       github_repo: primaryGitHubRepo,
       filter_cel: filterCEL.trim(),
       group_by_parent: groupByParent,
-      columns: columns.map((c) => ({
-        id: c.id,
-        label: c.label.trim() || c.id,
-        cel: (c.cel || '').trim(),
-        hidden: Boolean(c.hidden),
-      })),
+      columns: columns.map((c) => {
+        const cleanId = c.id.trim();
+        return {
+          id: cleanId,
+          label: c.label.trim() || cleanId,
+          cel: (c.cel || '').trim(),
+          color: c.color,
+          hidden: Boolean(c.hidden),
+        };
+      }),
     });
   };
 
@@ -418,12 +786,17 @@ export function KanbanWorkspaceModal({
         data-testid="kanban-workspace-modal"
         onSubmit={handleSubmit}
         onClick={(e) => e.stopPropagation()}
-        className="w-full max-w-2xl max-h-[92dvh] overflow-y-auto bg-slate-900 border border-slate-700 rounded-xl p-4 sm:p-5 space-y-4"
+        className="w-full max-w-3xl max-h-[92dvh] overflow-y-auto bg-slate-900 border border-slate-700 rounded-xl p-4 sm:p-5 space-y-4"
       >
         <div className="flex items-center justify-between gap-2">
-          <h3 className="text-base font-semibold text-white">
-            {workspace ? 'Kanban Workspace を編集' : '新規 Kanban Workspace を作成'}
-          </h3>
+          <div>
+            <h3 className="text-base font-semibold text-white">
+              {workspace ? 'Kanban Workspace を編集' : '新規 Kanban Workspace を作成'}
+            </h3>
+            <p className="text-[11px] text-slate-400 mt-0.5">
+              エージェント自動化・インフラ運用・開発フローなど用途に合わせた状態管理ボードを構成します
+            </p>
+          </div>
           <button type="button" onClick={onClose} className="p-1 rounded hover:bg-slate-800 text-slate-400">
             <X className="w-4 h-4" />
           </button>
@@ -438,16 +811,16 @@ export function KanbanWorkspaceModal({
               data-testid="workspace-name-input"
               value={name}
               onChange={(e) => setName(e.target.value)}
-              placeholder="例: vibe-agent / Frontend Services"
+              placeholder="例: Production Infra Ops / Agent Automation"
               className="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-sm text-white"
             />
           </div>
           <div>
-            <label className="block text-xs text-slate-400 mb-1">説明（任意）</label>
+            <label className="block text-xs text-slate-400 mb-1">用途・説明（任意）</label>
             <input
               value={description}
               onChange={(e) => setDescription(e.target.value)}
-              placeholder="このボードの用途..."
+              placeholder="例: Terraform適用・承認待ち・未処理エラーの監視ボード"
               className="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-xs text-slate-200"
             />
           </div>
@@ -493,7 +866,7 @@ export function KanbanWorkspaceModal({
 
           <div
             data-testid="workspace-project-list"
-            className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 max-h-44 overflow-y-auto pr-0.5"
+            className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 max-h-40 overflow-y-auto pr-0.5"
           >
             {projects.length === 0 ? (
               <span className="text-xs text-slate-500">プロジェクトがありません</span>
@@ -683,12 +1056,13 @@ export function KanbanWorkspaceModal({
           )}
         </div>
 
-        {/* Column customization with per-column CEL, delete & add */}
-        <div className="space-y-2.5 pt-2 border-t border-slate-800">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex flex-wrap items-center gap-2">
+        {/* Workflow Templates & First-Class State Columns */}
+        <div className="space-y-3 pt-2 border-t border-slate-800">
+          {/* Template Selector */}
+          <div data-testid="workspace-template-selector" className="space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="text-xs font-medium text-slate-200">
-                カラム設定（名前・CEL条件・表示順）
+                運用テンプレート（用途に合わせて初期状態レーンを切替）
               </span>
               <a
                 href={CEL_DOCS_URL}
@@ -702,59 +1076,170 @@ export function KanbanWorkspaceModal({
                 <ExternalLink className="w-2.5 h-2.5" />
               </a>
             </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+              {WORKSPACE_TEMPLATES.map((tpl) => {
+                const selected = activeTemplateId === tpl.id;
+                return (
+                  <button
+                    key={tpl.id}
+                    type="button"
+                    data-testid={`workspace-template-${tpl.id}`}
+                    onClick={() => applyTemplate(tpl.id)}
+                    className={`text-left p-2.5 rounded-xl border transition space-y-1 ${
+                      selected
+                        ? 'bg-indigo-500/15 border-indigo-500/70 text-white'
+                        : 'bg-slate-950/70 border-slate-800 text-slate-300 hover:border-slate-700 hover:bg-slate-900/70'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="inline-flex items-center gap-1.5 text-xs font-semibold">
+                        {templateIcon(tpl.id)}
+                        {tpl.name}
+                      </span>
+                      <span className="text-[10px] font-mono text-slate-400">{tpl.columns.length} 状態</span>
+                    </div>
+                    <p className="text-[11px] text-slate-400 leading-snug">{tpl.subtitle}</p>
+                    <div className="flex flex-wrap gap-1 pt-0.5">
+                      {tpl.columns.map((c) => (
+                        <span
+                          key={c.id}
+                          className="inline-flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded bg-slate-900/90 border border-slate-800 text-slate-300"
+                        >
+                          <span className={`w-1.5 h-1.5 rounded-full ${dotClassForColor(c.color)}`} />
+                          {c.label}
+                        </span>
+                      ))}
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* State Column Editor Header */}
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+            <div>
+              <span className="text-xs font-medium text-slate-200">
+                状態カラム設計（状態ID・表示名・CEL条件・表示順）
+              </span>
+              <p className="text-[11px] text-slate-400">
+                追加した状態も標準状態と同等に扱われ、ドラッグ移動やエージェント自動遷移の対象になります
+              </p>
+            </div>
             <div className="flex items-center gap-2">
               <button
                 type="button"
                 data-testid="workspace-add-col-btn"
-                onClick={addCustomCol}
-                className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-indigo-600/20 hover:bg-indigo-600/30 border border-indigo-500/40 text-[11px] text-indigo-200"
+                onClick={addStateCol}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-indigo-600/20 hover:bg-indigo-600/30 border border-indigo-500/40 text-[11px] text-indigo-200 font-medium"
               >
-                <Plus className="w-3 h-3" /> カラム追加
+                <Plus className="w-3 h-3" /> 状態カラムを追加
               </button>
               <button
                 type="button"
                 data-testid="workspace-reset-cols-btn"
-                onClick={() => {
-                  setColumns(makeDefaultEditableColumns());
-                  setActiveColHelperId(null);
-                }}
+                onClick={() => applyTemplate('agent_automation')}
                 className="inline-flex items-center gap-1 text-[11px] text-slate-400 hover:text-slate-200"
               >
-                <RotateCcw className="w-3 h-3" /> デフォルトに戻す
+                <RotateCcw className="w-3 h-3" /> 初期状態に戻す
               </button>
             </div>
           </div>
 
+          {/* Quick-add common automation / ops states */}
+          {availableQuickPresets.length > 0 && (
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="text-[10px] text-slate-500">よく使う状態を追加:</span>
+              {availableQuickPresets.map((preset) => (
+                <button
+                  key={preset.id}
+                  type="button"
+                  data-testid={`workspace-quick-add-${preset.id}`}
+                  onClick={() => addQuickPresetCol(preset)}
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] bg-slate-950 hover:bg-slate-800 border border-slate-800 hover:border-indigo-500/50 text-slate-300 transition"
+                >
+                  <span className={`w-1.5 h-1.5 rounded-full ${dotClassForColor(preset.color)}`} />
+                  <span>+ {preset.label}</span>
+                  <span className="font-mono text-[10px] text-slate-500">({preset.id})</span>
+                </button>
+              ))}
+            </div>
+          )}
+
           <div className="space-y-2">
             {columns.map((col, idx) => {
               const compiledCol = compiledColumnCELs[idx];
-              const helperOpen = activeColHelperId === col.id;
+              const idErr = columnIdErrors[idx];
+              const matchCount = previewCountsByCol[idx];
+              const helperOpen = activeColHelperKey === col.rowKey;
+              const testKey = col.id.trim() || col.rowKey;
               return (
                 <div
-                  key={col.id}
-                  data-testid={`workspace-col-row-${col.id}`}
-                  className="p-2.5 rounded-xl bg-slate-950/75 border border-slate-800 space-y-2"
+                  key={col.rowKey}
+                  data-testid={`workspace-col-row-${testKey}`}
+                  className={`p-2.5 rounded-xl bg-slate-950/75 border space-y-2 ${borderClassForColor(col.color)}`}
                 >
-                  {/* Column header controls */}
+                  {/* Column header controls: Editable State ID, Display Label, Accent Color, Hidden, Reorder/Delete */}
                   <div className="flex flex-wrap items-center gap-2">
-                    <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-slate-900 border border-slate-800 text-slate-400 shrink-0">
-                      {col.id}
-                    </span>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <span className={`w-2.5 h-2.5 rounded-full shrink-0 ${dotClassForColor(col.color)}`} />
+                      <select
+                        aria-label="状態カラー"
+                        data-testid={`workspace-col-color-${testKey}`}
+                        value={col.color}
+                        onChange={(e) =>
+                          setColumns((prev) =>
+                            prev.map((c, i) =>
+                              i === idx ? { ...c, color: e.target.value as ColumnColorName } : c
+                            )
+                          )
+                        }
+                        className="bg-slate-900 border border-slate-700 rounded-md px-1.5 py-1 text-[11px] text-slate-300"
+                      >
+                        {COLUMN_COLOR_OPTIONS.map((opt) => (
+                          <option key={opt.id} value={opt.id}>
+                            {opt.label}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+
                     <input
-                      data-testid={`workspace-col-label-${col.id}`}
+                      data-testid={`workspace-col-id-${testKey}`}
+                      value={col.id}
+                      onChange={(e) => handleColIdChange(idx, e.target.value)}
+                      placeholder="状態ID (例: plan_review)"
+                      title="タスクの status として保存・参照される状態ID"
+                      className={`w-36 sm:w-40 bg-slate-900 border rounded-lg px-2 py-1 text-xs font-mono text-indigo-200 ${
+                        idErr ? 'border-rose-500' : 'border-slate-700 focus:border-indigo-500'
+                      }`}
+                    />
+
+                    <input
+                      data-testid={`workspace-col-label-${testKey}`}
                       value={col.label}
                       onChange={(e) =>
                         setColumns((prev) =>
                           prev.map((c, i) => (i === idx ? { ...c, label: e.target.value } : c))
                         )
                       }
-                      placeholder="カラム名"
-                      className="flex-1 min-w-[120px] bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1 text-xs text-slate-100"
+                      placeholder="表示名 (例: Plan / 承認待ち)"
+                      className="flex-1 min-w-[130px] bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1 text-xs text-slate-100"
                     />
+
+                    {matchCount !== null && (
+                      <span
+                        className="text-[10px] font-mono px-1.5 py-0.5 rounded-full bg-slate-900 border border-slate-800 text-slate-300 shrink-0"
+                        title="現在の対象タスクのうち、このカラムに一致する件数"
+                      >
+                        {matchCount}件一致
+                      </span>
+                    )}
+
                     <label className="inline-flex items-center gap-1 text-[11px] text-slate-400 shrink-0 cursor-pointer">
                       <input
                         type="checkbox"
-                        data-testid={`workspace-col-hidden-${col.id}`}
+                        data-testid={`workspace-col-hidden-${testKey}`}
                         checked={Boolean(col.hidden)}
                         onChange={(e) =>
                           setColumns((prev) =>
@@ -785,30 +1270,38 @@ export function KanbanWorkspaceModal({
                       </button>
                       <button
                         type="button"
-                        data-testid={`workspace-col-delete-${col.id}`}
+                        data-testid={`workspace-col-delete-${testKey}`}
                         disabled={columns.length <= 1}
                         onClick={() => deleteCol(idx)}
                         className="p-1 rounded hover:bg-rose-950/70 disabled:opacity-30 text-slate-400 hover:text-rose-400"
-                        title={columns.length <= 1 ? '最後の1カラムは削除できません' : 'このカラムを削除'}
+                        title={columns.length <= 1 ? '最後の1カラムは削除できません' : 'この状態カラムを削除'}
                       >
                         <Trash2 className="w-3.5 h-3.5" />
                       </button>
                     </div>
                   </div>
 
+                  {idErr && (
+                    <div data-testid={`workspace-col-id-error-${testKey}`} className="text-[11px] text-rose-400">
+                      {idErr}
+                    </div>
+                  )}
+
                   {/* Per-column CEL input */}
                   <div className="space-y-1">
                     <div className="flex items-center justify-between gap-2">
                       <label
-                        htmlFor={`workspace-col-cel-input-${col.id}`}
+                        htmlFor={`workspace-col-cel-input-${col.rowKey}`}
                         className="text-[11px] text-slate-400 font-mono"
                       >
-                        CEL 条件
+                        表示条件 (CEL)
                       </label>
                       <button
                         type="button"
-                        data-testid={`workspace-col-cel-helper-toggle-${col.id}`}
-                        onClick={() => setActiveColHelperId((prev) => (prev === col.id ? null : col.id))}
+                        data-testid={`workspace-col-cel-helper-toggle-${testKey}`}
+                        onClick={() =>
+                          setActiveColHelperKey((prev) => (prev === col.rowKey ? null : col.rowKey))
+                        }
                         className="inline-flex items-center gap-1 text-[11px] text-indigo-300 hover:text-indigo-200"
                       >
                         <Sparkles className="w-3 h-3" />
@@ -816,22 +1309,22 @@ export function KanbanWorkspaceModal({
                       </button>
                     </div>
                     <input
-                      id={`workspace-col-cel-input-${col.id}`}
-                      data-testid={`workspace-col-cel-${col.id}`}
+                      id={`workspace-col-cel-input-${col.rowKey}`}
+                      data-testid={`workspace-col-cel-${testKey}`}
                       value={col.cel || ''}
                       onChange={(e) =>
                         setColumns((prev) =>
                           prev.map((c, i) => (i === idx ? { ...c, cel: e.target.value } : c))
                         )
                       }
-                      placeholder='例: status == "todo" && "bug" in labels'
+                      placeholder='例: status == "needs_attention" || agent_status == "failed"'
                       className={`w-full bg-slate-900 border rounded-lg px-2.5 py-1.5 text-xs font-mono text-slate-100 ${
                         compiledCol?.error ? 'border-rose-500' : 'border-slate-700 focus:border-indigo-500'
                       }`}
                     />
                     {compiledCol?.error && (
                       <div
-                        data-testid={`workspace-col-cel-error-${col.id}`}
+                        data-testid={`workspace-col-cel-error-${testKey}`}
                         className="text-[11px] text-rose-400 font-mono"
                       >
                         {compiledCol.error}
@@ -840,7 +1333,7 @@ export function KanbanWorkspaceModal({
                     {helperOpen && (
                       <div className="pt-1">
                         <KanbanCelBuilder
-                          tasks={tasks}
+                          tasks={previewTasks}
                           value={col.cel || ''}
                           onChange={(nextCEL) =>
                             setColumns((prev) =>
@@ -907,7 +1400,7 @@ export function KanbanWorkspaceModal({
                   <div className="text-[11px] text-rose-400">{compiledBoardCEL.error}</div>
                 )}
                 {showBoardCelHelper && (
-                  <KanbanCelBuilder tasks={tasks} value={filterCEL} onChange={setFilterCEL} compact />
+                  <KanbanCelBuilder tasks={previewTasks} value={filterCEL} onChange={setFilterCEL} compact />
                 )}
               </div>
             )}
@@ -940,6 +1433,7 @@ export function KanbanWorkspaceModal({
                 Boolean(compiledBoardCEL.error) ||
                 Boolean(compiledProject.error) ||
                 hasColumnCELError ||
+                hasColumnIdError ||
                 columns.length === 0 ||
                 !name.trim()
               }

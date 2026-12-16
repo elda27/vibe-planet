@@ -373,7 +373,7 @@ BEGIN
 END
 $$;
 
--- Kanban GitHub Issue & Parent Issue metadata on tasks
+-- Kanban GitHub Issue, Parent Issue & Agent Automation State metadata on tasks
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS github_repo TEXT NOT NULL DEFAULT '';
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS github_issue_number INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS github_issue_url TEXT NOT NULL DEFAULT '';
@@ -382,6 +382,8 @@ ALTER TABLE tasks ADD COLUMN IF NOT EXISTS parent_task_id TEXT NOT NULL DEFAULT 
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS parent_issue_number INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS parent_issue_title TEXT NOT NULL DEFAULT '';
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS parent_issue_url TEXT NOT NULL DEFAULT '';
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS agent_status TEXT NOT NULL DEFAULT '';
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS automation_note TEXT NOT NULL DEFAULT '';
 
 CREATE INDEX IF NOT EXISTS idx_tasks_github_issue
     ON tasks (owner_user_id, project_id, github_repo, github_issue_number)
