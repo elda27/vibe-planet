@@ -396,6 +396,176 @@ test('manages notification preferences, Web Push subscription, and test delivery
   await expect(page.getByText(/テスト通知を送信しました/)).toBeVisible();
 });
 
+test('waits for Service Worker activation before subscribing to Web Push', async ({ page }) => {
+  let subscribedPayload: any = null;
+
+  // Simulate first-time SW registration where register() resolves while SW is still installing
+  await page.addInitScript(() => {
+    const fakeSub = {
+      endpoint: 'https://fcm.googleapis.com/fcm/send/activated-sw-token',
+      toJSON: () => ({
+        endpoint: 'https://fcm.googleapis.com/fcm/send/activated-sw-token',
+        keys: {
+          p256dh: 'BNcRdreALRFXTkOOUHK1EtK2wtaz5Ry4YfYCA_0QTpQtUbVlUls0VJXg7A8u-Ts1XbjhazAkj7I99e8QcYP7DkM',
+          auth: 'tBHItJI5svbpez7KI4CCXg',
+        },
+      }),
+      unsubscribe: async () => true,
+    };
+
+    const listeners = new Set<() => void>();
+    const fakeWorker: any = {
+      state: 'installing',
+      addEventListener: (type: string, fn: () => void) => {
+        if (type === 'statechange') listeners.add(fn);
+      },
+      removeEventListener: (type: string, fn: () => void) => {
+        if (type === 'statechange') listeners.delete(fn);
+      },
+    };
+    const emitState = (next: string) => {
+      fakeWorker.state = next;
+      for (const fn of Array.from(listeners)) fn();
+    };
+
+    let resolveReady!: (reg: any) => void;
+    const readyPromise = new Promise((resolve) => {
+      resolveReady = resolve;
+    });
+
+    let currentSub: any = null;
+    const fakeReg: any = {
+      installing: fakeWorker,
+      waiting: null,
+      active: null,
+      pushManager: {
+        getSubscription: async () => currentSub,
+        subscribe: async () => {
+          if (!fakeReg.active || fakeReg.active.state !== 'activated') {
+            throw new DOMException(
+              "Failed to execute 'subscribe' on 'PushManager': Subscription failed - no active Service Worker",
+              'AbortError'
+            );
+          }
+          currentSub = fakeSub;
+          return fakeSub;
+        },
+      },
+      showNotification: async () => {},
+    };
+
+    Object.defineProperty(window, 'PushManager', { value: function PushManager() {}, configurable: true });
+    Object.defineProperty(window, 'Notification', {
+      value: {
+        permission: 'default',
+        requestPermission: async () => {
+          (window as any).Notification.permission = 'granted';
+          return 'granted';
+        },
+      },
+      configurable: true,
+    });
+    Object.defineProperty(navigator, 'serviceWorker', {
+      value: {
+        register: async () => {
+          setTimeout(() => emitState('installed'), 40);
+          setTimeout(() => {
+            fakeReg.installing = null;
+            fakeReg.active = fakeWorker;
+            emitState('activating');
+          }, 80);
+          setTimeout(() => {
+            emitState('activated');
+            resolveReady(fakeReg);
+          }, 120);
+          return fakeReg;
+        },
+        ready: readyPromise,
+        getRegistration: async () => fakeReg,
+        addEventListener: () => {},
+        removeEventListener: () => {},
+      },
+      configurable: true,
+    });
+  });
+
+  await setupBaseRoutes(page, {
+    onSubscribePush: (body) => {
+      subscribedPayload = body;
+    },
+  });
+
+  await page.goto('/#settings/notifications');
+  await expect(page.getByRole('heading', { name: /Web Push/i })).toBeVisible();
+
+  await page.getByTestId('webpush-enable-button').click();
+  await expect.poll(() => subscribedPayload).not.toBeNull();
+  expect(subscribedPayload.endpoint).toBe('https://fcm.googleapis.com/fcm/send/activated-sw-token');
+  await expect(page.getByText('この端末で Web Push 通知を有効化しました')).toBeVisible();
+});
+
+test('reports clear error when Service Worker becomes redundant before activating', async ({ page }) => {
+  await page.addInitScript(() => {
+    const listeners = new Set<() => void>();
+    const fakeWorker: any = {
+      state: 'installing',
+      addEventListener: (type: string, fn: () => void) => {
+        if (type === 'statechange') listeners.add(fn);
+      },
+      removeEventListener: (type: string, fn: () => void) => {
+        if (type === 'statechange') listeners.delete(fn);
+      },
+    };
+    const fakeReg: any = {
+      installing: fakeWorker,
+      waiting: null,
+      active: null,
+      pushManager: {
+        getSubscription: async () => null,
+        subscribe: async () => {
+          throw new DOMException(
+            "Failed to execute 'subscribe' on 'PushManager': Subscription failed - no active Service Worker",
+            'AbortError'
+          );
+        },
+      },
+    };
+
+    Object.defineProperty(window, 'PushManager', { value: function PushManager() {}, configurable: true });
+    Object.defineProperty(window, 'Notification', {
+      value: {
+        permission: 'granted',
+        requestPermission: async () => 'granted',
+      },
+      configurable: true,
+    });
+    Object.defineProperty(navigator, 'serviceWorker', {
+      value: {
+        register: async () => {
+          setTimeout(() => {
+            fakeReg.installing = null;
+            fakeWorker.state = 'redundant';
+            for (const fn of Array.from(listeners)) fn();
+          }, 40);
+          return fakeReg;
+        },
+        ready: new Promise(() => {}),
+        getRegistration: async () => fakeReg,
+        addEventListener: () => {},
+        removeEventListener: () => {},
+      },
+      configurable: true,
+    });
+  });
+
+  await setupBaseRoutes(page);
+  await page.goto('/#settings/notifications');
+  await expect(page.getByRole('heading', { name: /Web Push/i })).toBeVisible();
+
+  await page.getByTestId('webpush-enable-button').click();
+  await expect(page.getByText(/Service Worker の有効化に失敗しました/)).toBeVisible();
+});
+
 // @owasp OWASP-A05-05, ASVS-V01-06
 test('safely escapes XSS payloads and blocks javascript: URLs in notifications', async ({ page }) => {
   await setupBaseRoutes(page, {

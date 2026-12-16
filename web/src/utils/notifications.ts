@@ -80,10 +80,164 @@ export function detectDeviceLabel(): string {
   return `${os} ${browser}`;
 }
 
+const SW_ACTIVATION_TIMEOUT_MS = 15000;
+
+function hasServiceWorkerLifecycleFields(reg: ServiceWorkerRegistration): boolean {
+  return 'active' in reg || 'installing' in reg || 'waiting' in reg;
+}
+
+function isActivatedServiceWorkerRegistration(
+  reg: ServiceWorkerRegistration | null | undefined
+): boolean {
+  if (!reg) return false;
+  if (!hasServiceWorkerLifecycleFields(reg)) {
+    return Boolean(reg.pushManager);
+  }
+  return reg.active?.state === 'activated';
+}
+
+async function waitForActiveServiceWorker(
+  reg: ServiceWorkerRegistration,
+  timeoutMs = SW_ACTIVATION_TIMEOUT_MS
+): Promise<ServiceWorkerRegistration> {
+  if (isActivatedServiceWorkerRegistration(reg)) {
+    return reg;
+  }
+
+  return new Promise<ServiceWorkerRegistration>((resolve, reject) => {
+    let settled = false;
+    let trackedWorker: ServiceWorker | null = null;
+
+    const cleanup = () => {
+      window.clearTimeout(timer);
+      if (trackedWorker) {
+        trackedWorker.removeEventListener('statechange', onStateChange);
+        trackedWorker = null;
+      }
+      reg.removeEventListener?.('updatefound', onUpdateFound);
+    };
+
+    const finish = (activeReg: ServiceWorkerRegistration) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(activeReg);
+    };
+
+    const fail = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err);
+    };
+
+    const getCandidateWorker = (): ServiceWorker | null => {
+      return reg.active || reg.waiting || reg.installing || null;
+    };
+
+    const attachWorker = (worker: ServiceWorker | null) => {
+      if (trackedWorker === worker) return;
+      if (trackedWorker) {
+        trackedWorker.removeEventListener('statechange', onStateChange);
+      }
+      trackedWorker = worker;
+      if (trackedWorker) {
+        trackedWorker.addEventListener('statechange', onStateChange);
+      }
+    };
+
+    const inspect = () => {
+      if (settled) return;
+      if (isActivatedServiceWorkerRegistration(reg)) {
+        finish(reg);
+        return;
+      }
+      const current = getCandidateWorker();
+      if (!current) return;
+      if (current.state === 'activated') {
+        finish(reg);
+        return;
+      }
+      if (current.state === 'redundant') {
+        fail(
+          new Error(
+            'Service Worker の有効化に失敗しました（redundant）。ページを再読み込みして再試行してください。'
+          )
+        );
+        return;
+      }
+      attachWorker(current);
+    };
+
+    const onStateChange = () => {
+      if (settled) return;
+      if (isActivatedServiceWorkerRegistration(reg)) {
+        finish(reg);
+        return;
+      }
+      const state = trackedWorker?.state;
+      if (state === 'activated') {
+        finish(reg);
+        return;
+      }
+      if (state === 'redundant') {
+        const next = getCandidateWorker();
+        if (next && next !== trackedWorker && next.state !== 'redundant') {
+          attachWorker(next);
+          inspect();
+          return;
+        }
+        fail(
+          new Error(
+            'Service Worker の有効化に失敗しました（redundant）。ページを再読み込みして再試行してください。'
+          )
+        );
+        return;
+      }
+      const candidate = getCandidateWorker();
+      if (candidate && candidate !== trackedWorker) {
+        attachWorker(candidate);
+      }
+    };
+
+    const onUpdateFound = () => {
+      inspect();
+    };
+
+    const timer = window.setTimeout(() => {
+      fail(
+        new Error(
+          'Service Worker の有効化がタイムアウトしました。ページを再読み込みしてから再試行してください。'
+        )
+      );
+    }, timeoutMs);
+
+    reg.addEventListener?.('updatefound', onUpdateFound);
+
+    const readyPromise = navigator.serviceWorker.ready;
+    if (readyPromise && typeof readyPromise.then === 'function') {
+      readyPromise
+        .then((readyReg) => {
+          if (settled) return;
+          if (isActivatedServiceWorkerRegistration(readyReg)) {
+            finish(readyReg);
+          } else if (isActivatedServiceWorkerRegistration(reg)) {
+            finish(reg);
+          }
+        })
+        .catch(() => {
+          // Handled via statechange or timeout
+        });
+    }
+
+    inspect();
+  });
+}
+
 export async function registerNotificationServiceWorker(): Promise<ServiceWorkerRegistration | null> {
   if (!isWebPushSupported()) return null;
   const reg = await navigator.serviceWorker.register('/sw.js', { scope: '/' });
-  return reg;
+  return await waitForActiveServiceWorker(reg);
 }
 
 export async function getCurrentBrowserPushSubscription(): Promise<PushSubscription | null> {
