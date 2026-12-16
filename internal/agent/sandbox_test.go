@@ -10,7 +10,7 @@ import (
 	"github.com/elda27/vibe-planet/internal/hub"
 )
 
-// @owasp OWASP-A01-07, OWASP-A02-04
+// @owasp OWASP-A01-10, OWASP-A02-05, ASVS-V05-02, ASVS-V05-03, ASVS-V13-03
 func TestSandboxPathContainment(t *testing.T) {
 	root := t.TempDir()
 	outside := t.TempDir()
@@ -122,7 +122,7 @@ func TestWorktreeFilesAndGitLifecycle(t *testing.T) {
 	}
 }
 
-// @owasp OWASP-A01-07
+// @owasp OWASP-A01-10, ASVS-V05-03
 func TestBrowseDir(t *testing.T) {
 	stateDir := t.TempDir()
 	root := t.TempDir()
@@ -220,7 +220,7 @@ func TestBrowseDir(t *testing.T) {
 	}
 }
 
-// @owasp OWASP-A01-07, OWASP-A02-04, OWASP-A03-01
+// @owasp OWASP-A01-11, OWASP-A02-05, OWASP-A05-02, OWASP-A05-03, ASVS-V01-03, ASVS-V01-04, ASVS-V05-04, ASVS-V05-06, ASVS-V13-03
 func TestAgentSecurityHardening(t *testing.T) {
 	// 1. Agent stateDir credentials must NEVER be readable even when allowed_roots includes its parent (e.g. $HOME)
 	fakeHome := t.TempDir()

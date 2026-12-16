@@ -14,7 +14,7 @@ import (
 	"github.com/elda27/vibe-planet/internal/store"
 )
 
-// @owasp OWASP-A01-04, OWASP-A02-04
+// @owasp OWASP-A01-04, OWASP-A02-06, ASVS-V08-04, ASVS-V13-04
 func TestSettingsHandlersRBACAndSecretRetention(t *testing.T) {
 	// Mock OIDC discovery server
 	var issuerURL string

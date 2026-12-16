@@ -4,7 +4,7 @@ import (
 	"testing"
 )
 
-// @owasp OWASP-A05-02
+// @owasp OWASP-A02-02, ASVS-V13-06
 func TestDefaultServerConfigHasNoPersonalDomain(t *testing.T) {
 	cfg := DefaultServerConfig()
 	if cfg.TrustDomain != "" {

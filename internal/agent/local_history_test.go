@@ -262,7 +262,7 @@ func TestTrimHistoryEventsPreservesConversation(t *testing.T) {
 	}
 }
 
-// @owasp OWASP-A04-02
+// @owasp OWASP-A06-02, OWASP-A10-04, ASVS-V02-09
 func TestForEachLimitedLineSkipsOversizedLine(t *testing.T) {
 	huge := strings.Repeat("x", maxScannerTokenBytes+1024)
 	input := "line1\n" + huge + "\nline3\n"

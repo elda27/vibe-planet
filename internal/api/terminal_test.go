@@ -5,7 +5,7 @@ import (
 	"testing"
 )
 
-// @owasp OWASP-A04-02
+// @owasp OWASP-A06-02, ASVS-V02-02
 func TestParseTerminalSize(t *testing.T) {
 	tests := []struct {
 		name     string

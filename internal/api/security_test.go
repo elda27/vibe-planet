@@ -38,7 +38,7 @@ func newTestServer(t *testing.T) *Server {
 	return NewServer(cfg, nil, authSvc, ca, hub.NewHub(nil))
 }
 
-// @owasp OWASP-A01-06
+// @owasp OWASP-A01-08, ASVS-V08-09
 func TestAgentHandlerBlocksUserEndpoints(t *testing.T) {
 	srv := newTestServer(t)
 	h := srv.AgentHandler()
@@ -82,7 +82,7 @@ func TestAgentHandlerBlocksUserEndpoints(t *testing.T) {
 	}
 }
 
-// @owasp OWASP-A01-06
+// @owasp OWASP-A01-08, ASVS-V04-03, ASVS-V08-09
 func TestAgentRelayGuardHostHardening(t *testing.T) {
 	srv := newTestServer(t)
 	h := srv.Handler()
@@ -126,7 +126,7 @@ func TestAgentRelayGuardHostHardening(t *testing.T) {
 	}
 }
 
-// @owasp OWASP-A01-05
+// @owasp OWASP-A01-05, OWASP-A01-06, ASVS-V08-02, ASVS-V08-03
 func TestPATScopeAndInteractiveEnforcement(t *testing.T) {
 	srv := newTestServer(t)
 
@@ -197,7 +197,7 @@ func TestPATScopeAndInteractiveEnforcement(t *testing.T) {
 	}
 }
 
-// @owasp OWASP-A03-01, OWASP-A03-02
+// @owasp OWASP-A05-02, OWASP-A05-05, ASVS-V01-02, ASVS-V01-09, ASVS-V05-01
 func TestShellSingleQuoteAndAttachmentMIMEAllowlist(t *testing.T) {
 	quoted := shellSingleQuote("$(id)`whoami`'evil'")
 	if !strings.HasPrefix(quoted, "'") || !strings.HasSuffix(quoted, "'") || !strings.Contains(quoted, `'\''`) {
@@ -229,7 +229,7 @@ func TestShellSingleQuoteAndAttachmentMIMEAllowlist(t *testing.T) {
 	}
 }
 
-// @owasp OWASP-A01-01
+// @owasp OWASP-A01-01, OWASP-A10-01, ASVS-V03-01, ASVS-V08-01
 func TestUnauthenticatedRequestsBlockedOnProtectedRoutes(t *testing.T) {
 	srv := newTestServer(t)
 	h := srv.Handler()
@@ -274,7 +274,7 @@ func TestUnauthenticatedRequestsBlockedOnProtectedRoutes(t *testing.T) {
 	}
 }
 
-// @owasp OWASP-A01-08
+// @owasp OWASP-A01-12, ASVS-V03-05
 func TestLogoutCSRFProtection(t *testing.T) {
 	srv := newTestServer(t)
 	h := srv.Handler()
@@ -302,7 +302,7 @@ func TestLogoutCSRFProtection(t *testing.T) {
 	}
 }
 
-// @owasp OWASP-A04-01, OWASP-A05-02
+// @owasp OWASP-A02-02, OWASP-A06-01, ASVS-V02-08, ASVS-V13-06
 func TestRegistrationDisabledAndLoginRateLimit(t *testing.T) {
 	srv := newTestServer(t)
 	h := srv.Handler()
@@ -337,7 +337,7 @@ func TestRegistrationDisabledAndLoginRateLimit(t *testing.T) {
 	}
 }
 
-// @owasp OWASP-A04-02
+// @owasp OWASP-A06-02, OWASP-A08-04, ASVS-V01-10
 func TestReadJSONBodySizeLimit(t *testing.T) {
 	oversized := `{"name":"` + strings.Repeat("a", (2<<20)+128) + `"}`
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", strings.NewReader(oversized))
@@ -351,7 +351,7 @@ func TestReadJSONBodySizeLimit(t *testing.T) {
 	}
 }
 
-// @owasp OWASP-A01-07
+// @owasp OWASP-A01-09, ASVS-V05-07
 func TestSPAHandlerPreventsPathTraversal(t *testing.T) {
 	parentDir := t.TempDir()
 	webDir := filepath.Join(parentDir, "dist")
@@ -388,7 +388,7 @@ func TestSPAHandlerPreventsPathTraversal(t *testing.T) {
 	}
 }
 
-// @owasp OWASP-A01-05
+// @owasp OWASP-A01-05, OWASP-A01-06, OWASP-A01-07, ASVS-V08-02, ASVS-V08-03, ASVS-V08-06
 func TestMCPAndPATScopeEnforcement(t *testing.T) {
 	srv := newTestServer(t)
 

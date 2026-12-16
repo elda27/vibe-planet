@@ -10,7 +10,7 @@ import (
 	"time"
 )
 
-// @owasp OWASP-A02-02
+// @owasp OWASP-A04-02, OWASP-A10-03, ASVS-V11-02
 func TestEncryptDecryptRoundtripAndTamper(t *testing.T) {
 	key := DeriveKey("super-secret-master-key")
 	plain := []byte("-----BEGIN EC PRIVATE KEY-----\ntop-secret\n-----END EC PRIVATE KEY-----")
@@ -40,7 +40,7 @@ func TestEncryptDecryptRoundtripAndTamper(t *testing.T) {
 	}
 }
 
-// @owasp OWASP-A02-03, OWASP-A07-02, OWASP-A08-01
+// @owasp OWASP-A04-03, OWASP-A07-03, OWASP-A08-01, ASVS-V06-10, ASVS-V06-11, ASVS-V11-06, ASVS-V12-01, ASVS-V12-03
 func TestPKI_MTLSHandshakeAndRevocation(t *testing.T) {
 	ca, err := GenerateCA("vibe-planet.example.com")
 	if err != nil {

@@ -7,7 +7,7 @@ import (
 	"testing"
 )
 
-const sampleCatalogMarkdown = `# OWASP Security Test Coverage
+const sampleTop10Markdown = `# OWASP Top 10 (2021) Security Test Coverage
 
 概要ドキュメント。
 
@@ -19,61 +19,110 @@ placeholder
 
 ### A01:2021 - Broken Access Control
 
-| ID | テスト観点 | 対象レイヤー | 優先度 | ステータス | 紐付けテスト (Auto) |
-| --- | --- | --- | --- | --- | --- |
-| ` + "`OWASP-A01-01`" + ` | 未認証リクエストは保護APIで401拒否される | API / Auth | Critical | ⬜ Uncovered | - |
-| ` + "`OWASP-A01-02`" + ` | 他テナントのリソース参照を拒否する | API / Store | Critical | ⬜ Uncovered | - |
-| ` + "`OWASP-A01-03`" + ` | 対象外の観点 | N/A | Low | ➖ N/A | N/A: 対象外機能のため |
+| ID | OWASP 元観点 (Ref) | Vibe Planet スコープ | ブレークダウンしたテスト項目 | 優先度 | ステータス | 対応ユニット/E2Eテスト (Auto) |
+| --- | --- | --- | --- | --- | --- | --- |
+| ` + "`OWASP-A01-01`" + ` | A01 / CWE-862: 認証・アクセス制御の欠如 | ` + "`internal/api/router.go`" + ` | 未認証リクエストは保護APIで401拒否される | Critical | ⬜ Uncovered | - |
+| ` + "`OWASP-A01-02`" + ` | A01 / CWE-639: IDOR | ` + "`internal/api/*`, `internal/store/*`" + ` | 他テナントのリソース参照を拒否する | Critical | ⬜ Uncovered | - |
+| ` + "`OWASP-A01-03`" + ` | A01 / CORS Misconfiguration | Out-of-Scope (同一オリジンSPA配信のみ) | 対象外の観点 | Low | ➖ N/A | N/A: 外部CORS公開なし |
 
 ### A03:2021 - Injection
 
-| ID | テスト観点 | 対象レイヤー | 優先度 | ステータス | 紐付けテスト (Auto) |
-| --- | --- | --- | --- | --- | --- |
-| ` + "`OWASP-A03-01`" + ` | コマンドインジェクションを防止する | Agent | Critical | ⬜ Uncovered | - |
-| ` + "`OWASP-A03-02`" + ` | Markdown描画でXSSを防止する | Web UI | High | ⬜ Uncovered | - |
-| ` + "`OWASP-A03-03`" + ` | スキップのみの観点 | API | Medium | ⬜ Uncovered | - |
+| ID | OWASP 元観点 (Ref) | Vibe Planet スコープ | ブレークダウンしたテスト項目 | 優先度 | ステータス | 対応ユニット/E2Eテスト (Auto) |
+| --- | --- | --- | --- | --- | --- | --- |
+| ` + "`OWASP-A03-01`" + ` | A03 / CWE-78: OSコマンドインジェクション | ` + "`internal/agent/runner.go`" + ` | コマンドインジェクションを防止する | Critical | ⬜ Uncovered | - |
+| ` + "`OWASP-A03-02`" + ` | A03 / CWE-79: XSS | ` + "`web/src/components/MarkdownContent.tsx`" + ` | Markdown描画でXSSを防止する | High | ⬜ Uncovered | - |
+| ` + "`OWASP-A03-03`" + ` | A03 / CWE-89: SQLi | ` + "`internal/store/*`" + ` | スキップのみの観点 | High | ⬜ Uncovered | - |
 `
 
-func TestParseCatalogMarkdown(t *testing.T) {
-	cat, err := ParseCatalog(sampleCatalogMarkdown)
+const sampleASVSMarkdown = `# OWASP ASVS v4.0.3 Security Test Coverage
+
+<!-- OWASP-COVERAGE-SUMMARY:START -->
+placeholder
+<!-- OWASP-COVERAGE-SUMMARY:END -->
+
+## 検証章別マトリクス
+
+### V02 - Authentication
+
+| ID | ASVS 元観点 (Ref) | Vibe Planet スコープ | ブレークダウンしたテスト項目 | ASVS Level | ステータス | 対応ユニット/E2Eテスト (Auto) |
+| --- | --- | --- | --- | --- | --- | --- |
+| ` + "`ASVS-V02-01`" + ` | V2.1.1 / V2.1.7: パスワード最小長・強度 | ` + "`internal/auth/service.go`" + ` | 短すぎるパスワードを拒否しArgon2idでハッシュ化する | L1 | ⬜ Uncovered | - |
+
+### V13 - API and Web Service
+
+| ID | ASVS 元観点 (Ref) | Vibe Planet スコープ | ブレークダウンしたテスト項目 | ASVS Level | ステータス | 対応ユニット/E2Eテスト (Auto) |
+| --- | --- | --- | --- | --- | --- | --- |
+| ` + "`ASVS-V13-01`" + ` | V13.3: SOAP Web Service | Out-of-Scope | SOAPエンドポイント非提供 | L1 | ➖ N/A | N/A: SOAP未使用 |
+`
+
+const sampleIndexMarkdown = `# Security Coverage Index
+
+<!-- OWASP-INDEX-SUMMARY:START -->
+placeholder
+<!-- OWASP-INDEX-SUMMARY:END -->
+`
+
+func TestParseCatalogTop10AndASVS(t *testing.T) {
+	cat10, err := ParseCatalog(sampleTop10Markdown)
 	if err != nil {
-		t.Fatalf("ParseCatalog failed: %v", err)
+		t.Fatalf("ParseCatalog top10 failed: %v", err)
 	}
-	if len(cat.Categories) != 2 {
-		t.Fatalf("expected 2 categories, got %d", len(cat.Categories))
+	if cat10.Title != "OWASP Top 10 (2021) Security Test Coverage" {
+		t.Fatalf("unexpected title: %q", cat10.Title)
 	}
-	if cat.Categories[0].Code != "A01" || cat.Categories[1].Code != "A03" {
-		t.Fatalf("unexpected category codes: %+v", cat.Categories)
+	if len(cat10.Categories) != 2 {
+		t.Fatalf("expected 2 categories, got %d", len(cat10.Categories))
 	}
-	if len(cat.Perspectives) != 6 {
-		t.Fatalf("expected 6 perspectives, got %d", len(cat.Perspectives))
+	if cat10.Categories[0].Code != "A01" || cat10.Categories[1].Code != "A03" {
+		t.Fatalf("unexpected category codes: %+v", cat10.Categories)
 	}
-	na := cat.Perspectives[2]
-	if na.ID != "OWASP-A01-03" || !na.IsNA || na.NAReason != "N/A: 対象外機能のため" {
+	if len(cat10.Perspectives) != 6 {
+		t.Fatalf("expected 6 perspectives, got %d", len(cat10.Perspectives))
+	}
+	p0 := cat10.Perspectives[0]
+	if p0.OriginalRef == "" || p0.EngineScope == "" || p0.TestItem == "" || p0.Priority != "Critical" {
+		t.Fatalf("expected 7-column fields populated, got %+v", p0)
+	}
+	na := cat10.Perspectives[2]
+	if na.ID != "OWASP-A01-03" || !na.IsNA || na.NAReason != "N/A: 外部CORS公開なし" {
 		t.Fatalf("expected N/A perspective to preserve reason, got %+v", na)
+	}
+
+	catASVS, err := ParseCatalog(sampleASVSMarkdown)
+	if err != nil {
+		t.Fatalf("ParseCatalog asvs failed: %v", err)
+	}
+	if len(catASVS.Categories) != 2 || catASVS.Categories[0].Code != "V02" || catASVS.Categories[1].Code != "V13" {
+		t.Fatalf("unexpected ASVS categories: %+v", catASVS.Categories)
+	}
+	if len(catASVS.Perspectives) != 2 || catASVS.Perspectives[0].ID != "ASVS-V02-01" || catASVS.Perspectives[0].Priority != "L1" {
+		t.Fatalf("unexpected ASVS perspectives: %+v", catASVS.Perspectives)
 	}
 }
 
 func TestParseCatalogRejectsDuplicateIDs(t *testing.T) {
-	dup := sampleCatalogMarkdown + "| `OWASP-A01-01` | 重複観点 | API | High | ⬜ Uncovered | - |\n"
+	dup := sampleTop10Markdown + "| `OWASP-A01-01` | Ref | Scope | 重複観点 | High | ⬜ Uncovered | - |\n"
 	if _, err := ParseCatalog(dup); err == nil {
 		t.Fatal("expected duplicate perspective ID to return an error")
 	}
 }
 
-func TestScanRepoAnnotationsAndRenderSync(t *testing.T) {
+func TestSuiteMultiCatalogSyncAndCrossLinking(t *testing.T) {
 	root := t.TempDir()
-
-	// Write catalog markdown
-	docPath := filepath.Join(root, "docs", "security", "owasp-test-coverage.md")
-	if err := os.MkdirAll(filepath.Dir(docPath), 0o755); err != nil {
+	secDir := filepath.Join(root, "docs", "security")
+	if err := os.MkdirAll(secDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(docPath, []byte(sampleCatalogMarkdown), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(secDir, "owasp-top10.md"), []byte(sampleTop10Markdown), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(secDir, "owasp-asvs.md"), []byte(sampleASVSMarkdown), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(secDir, "README.md"), []byte(sampleIndexMarkdown), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
-	// Write Go test file with doc comments, multi-ID tags, subtest tags, conditional skip vs unconditional skip
 	goTestPath := filepath.Join(root, "internal", "api", "sample_test.go")
 	if err := os.MkdirAll(filepath.Dir(goTestPath), 0o755); err != nil {
 		t.Fatal(err)
@@ -85,7 +134,7 @@ import (
 	"testing"
 )
 
-// @owasp OWASP-A01-01, OWASP-A01-02
+// @owasp OWASP-A01-01, OWASP-A01-02, ASVS-V02-01
 func TestAuthAndTenant(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("conditional OS skip must NOT mark test as skipped")
@@ -106,7 +155,6 @@ func TestAlwaysSkipped(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Write Playwright E2E spec with @owasp annotation
 	e2ePath := filepath.Join(root, "web", "e2e", "security.spec.ts")
 	if err := os.MkdirAll(filepath.Dir(e2ePath), 0o755); err != nil {
 		t.Fatal(err)
@@ -124,79 +172,91 @@ test.describe('Security', () => {
 		t.Fatal(err)
 	}
 
-	report, err := AnalyzeRepo(root, docPath)
+	suiteReport, changedFiles, err := SyncSuite(root, secDir)
 	if err != nil {
-		t.Fatalf("AnalyzeRepo failed: %v", err)
+		t.Fatalf("SyncSuite failed: %v", err)
+	}
+	if len(changedFiles) != 3 {
+		t.Fatalf("expected 3 updated files (top10, asvs, README), got %v", changedFiles)
+	}
+	if len(suiteReport.UnknownTags) != 0 {
+		t.Fatalf("expected 0 unknown tags, got %+v", suiteReport.UnknownTags)
+	}
+	// Combined: Top10 (6 total, 1 N/A, 5 applicable, 4 covered, 1 skipped) + ASVS (2 total, 1 N/A, 1 applicable, 1 covered)
+	if suiteReport.Total != 8 || suiteReport.NA != 2 || suiteReport.Applicable != 6 || suiteReport.Covered != 5 || suiteReport.SkippedOnly != 1 {
+		t.Fatalf("unexpected combined suite stats: %+v", suiteReport)
 	}
 
-	if len(report.UnknownTags) != 0 {
-		t.Fatalf("expected 0 unknown tags, got %+v", report.UnknownTags)
-	}
-
-	// 6 total, 1 N/A => 5 applicable.
-	// Covered: A01-01 (Go), A01-02 (Go), A03-01 (Go subtest), A03-02 (E2E) => 4 covered.
-	// A03-03 has only an unconditionally skipped test => NOT covered, SkippedOnly=1.
-	if report.Total != 6 || report.NA != 1 || report.Applicable != 5 {
-		t.Fatalf("unexpected totals: total=%d na=%d applicable=%d", report.Total, report.NA, report.Applicable)
-	}
-	if report.Covered != 4 || report.SkippedOnly != 1 || report.Uncovered != 0 {
-		t.Fatalf("unexpected coverage counts: covered=%d skippedOnly=%d uncovered=%d", report.Covered, report.SkippedOnly, report.Uncovered)
-	}
-
-	// Verify rendered markdown includes clickable relative links and is idempotent
-	rendered, err := RenderMarkdown(sampleCatalogMarkdown, docPath, root, report)
-	if err != nil {
-		t.Fatalf("RenderMarkdown failed: %v", err)
-	}
-
-	expectedSnippets := []string{
+	// Verify both catalog files and README were rendered properly
+	top10Bytes, _ := os.ReadFile(filepath.Join(secDir, "owasp-top10.md"))
+	top10Str := string(top10Bytes)
+	for _, want := range []string{
 		"80.0%",
 		"[`TestAuthAndTenant`](../../internal/api/sample_test.go#L9)",
 		"[`TestSubtests/command injection guard`](../../internal/api/sample_test.go#L17)",
 		"[`E2E: sanitizes XSS payloads in Markdown`](../../web/e2e/security.spec.ts#L5)",
 		"⚠️ Skipped",
 		"➖ N/A",
-		"N/A: 対象外機能のため",
-	}
-	for _, want := range expectedSnippets {
-		if !strings.Contains(rendered, want) {
-			t.Errorf("rendered markdown missing %q\n--- RENDERED ---\n%s", want, rendered)
+		"N/A: 外部CORS公開なし",
+	} {
+		if !strings.Contains(top10Str, want) {
+			t.Errorf("owasp-top10.md missing %q", want)
 		}
 	}
 
-	// Idempotency check
-	if err := os.WriteFile(docPath, []byte(rendered), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	report2, err := AnalyzeRepo(root, docPath)
-	if err != nil {
-		t.Fatalf("second AnalyzeRepo failed: %v", err)
-	}
-	rendered2, err := RenderMarkdown(rendered, docPath, root, report2)
-	if err != nil {
-		t.Fatalf("second RenderMarkdown failed: %v", err)
-	}
-	if rendered2 != rendered {
-		t.Fatalf("RenderMarkdown is not idempotent!\n--- FIRST ---\n%s\n--- SECOND ---\n%s", rendered, rendered2)
+	asvsBytes, _ := os.ReadFile(filepath.Join(secDir, "owasp-asvs.md"))
+	asvsStr := string(asvsBytes)
+	for _, want := range []string{
+		"100.0%",
+		"[`TestAuthAndTenant`](../../internal/api/sample_test.go#L9)",
+		"N/A: SOAP未使用",
+	} {
+		if !strings.Contains(asvsStr, want) {
+			t.Errorf("owasp-asvs.md missing %q", want)
+		}
 	}
 
-	// CheckSync should detect skipped-only perspective as a failure
-	res, err := CheckSync(root, docPath, CheckOptions{})
-	if err != nil {
-		t.Fatalf("CheckSync error: %v", err)
+	readmeBytes, _ := os.ReadFile(filepath.Join(secDir, "README.md"))
+	readmeStr := string(readmeBytes)
+	for _, want := range []string{
+		"owasp-top10.md",
+		"owasp-asvs.md",
+		"83.3%",
+	} {
+		if !strings.Contains(readmeStr, want) {
+			t.Errorf("README.md missing %q\n%s", want, readmeStr)
+		}
 	}
-	if res.OK() {
-		t.Fatalf("expected CheckSync to fail when a perspective is only covered by skipped tests")
+
+	// Idempotency: second SyncSuite changes 0 files
+	_, changedAgain, err := SyncSuite(root, secDir)
+	if err != nil {
+		t.Fatalf("second SyncSuite failed: %v", err)
+	}
+	if len(changedAgain) != 0 {
+		t.Fatalf("expected 0 changed files on second sync, got %v", changedAgain)
+	}
+
+	// CheckSuite must fail because OWASP-A03-03 is skipped-only
+	checkRes, err := CheckSuite(root, secDir, CheckOptions{})
+	if err != nil {
+		t.Fatalf("CheckSuite error: %v", err)
+	}
+	if checkRes.OK() {
+		t.Fatal("expected CheckSuite to fail due to skipped-only perspective")
 	}
 }
 
-func TestUnknownTagDetectionAndDriftCheck(t *testing.T) {
+func TestSuiteUnknownTagAndDriftCheck(t *testing.T) {
 	root := t.TempDir()
-	docPath := filepath.Join(root, "docs", "security", "owasp-test-coverage.md")
-	if err := os.MkdirAll(filepath.Dir(docPath), 0o755); err != nil {
+	secDir := filepath.Join(root, "docs", "security")
+	if err := os.MkdirAll(secDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(docPath, []byte(sampleCatalogMarkdown), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(secDir, "owasp-top10.md"), []byte(sampleTop10Markdown), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(secDir, "owasp-asvs.md"), []byte(sampleASVSMarkdown), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
@@ -208,24 +268,24 @@ func TestUnknownTagDetectionAndDriftCheck(t *testing.T) {
 
 import "testing"
 
-// @owasp OWASP-A99-99
-func TestUnknownID(t *testing.T) {}
+// @owasp OWASP-A99-99, ASVS-V99-01
+func TestUnknownIDs(t *testing.T) {}
 `
 	if err := os.WriteFile(goTestPath, []byte(goTestSrc), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
-	res, err := CheckSync(root, docPath, CheckOptions{})
+	res, err := CheckSuite(root, secDir, CheckOptions{})
 	if err != nil {
-		t.Fatalf("CheckSync returned error: %v", err)
+		t.Fatalf("CheckSuite returned error: %v", err)
 	}
 	if res.OK() {
-		t.Fatal("expected CheckSync to fail on unknown tag and unsynced markdown")
+		t.Fatal("expected CheckSuite to fail on unknown tags and unsynced markdown")
 	}
-	if len(res.Report.UnknownTags) != 1 || res.Report.UnknownTags[0].ID != "OWASP-A99-99" {
-		t.Fatalf("expected unknown tag OWASP-A99-99, got %+v", res.Report.UnknownTags)
+	if len(res.Report.UnknownTags) != 2 {
+		t.Fatalf("expected 2 unknown tags, got %+v", res.Report.UnknownTags)
 	}
-	if !res.NeedsSync {
-		t.Fatal("expected NeedsSync=true for unsynced markdown")
+	if len(res.OutOfSyncFiles) != 2 {
+		t.Fatalf("expected 2 out-of-sync files, got %v", res.OutOfSyncFiles)
 	}
 }

@@ -17,7 +17,7 @@ import (
 	"github.com/elda27/vibe-planet/internal/store"
 )
 
-// @owasp OWASP-A01-06, OWASP-A08-01
+// @owasp OWASP-A01-08, OWASP-A08-01, ASVS-V05-08, ASVS-V08-09, ASVS-V15-02
 func TestAgentReleaseEndpointsSecurityAndSigning(t *testing.T) {
 	srv := newTestServer(t)
 

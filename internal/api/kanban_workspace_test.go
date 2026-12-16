@@ -11,7 +11,7 @@ import (
 	"github.com/elda27/vibe-planet/internal/store"
 )
 
-// @owasp OWASP-A03-02
+// @owasp OWASP-A05-04, ASVS-V02-03
 func TestKanbanWorkspaceCRUDAndCELValidation(t *testing.T) {
 	srv := newTestServer(t)
 	fs := newFakeTenantResourceStore()

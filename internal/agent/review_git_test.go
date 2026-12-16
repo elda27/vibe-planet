@@ -226,7 +226,7 @@ func TestGitRevertRestoresTrackedAndDeletesUntracked(t *testing.T) {
 	}
 }
 
-// @owasp OWASP-A01-07, OWASP-A03-01
+// @owasp OWASP-A05-03, ASVS-V01-04
 func TestGitApplyAndRevertRejectUnsafePaths(t *testing.T) {
 	repoDir, d := initTestGitRepo(t)
 	ctx := context.Background()

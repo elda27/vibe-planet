@@ -48,7 +48,7 @@ func (q *fakeOwnershipQuerier) QueryRow(_ context.Context, sql string, args ...a
 	return fakeRow{exists: false}
 }
 
-// @owasp OWASP-A01-02
+// @owasp OWASP-A01-02, ASVS-V08-05
 func TestEnsureOwnedResourceHelpers(t *testing.T) {
 	q := &fakeOwnershipQuerier{
 		owned: map[string]map[string]string{

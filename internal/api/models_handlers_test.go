@@ -11,7 +11,7 @@ import (
 	"github.com/elda27/vibe-planet/internal/store"
 )
 
-// @owasp OWASP-A01-02
+// @owasp OWASP-A01-02, ASVS-V08-05
 func TestListAgentModelsTenantIsolationAndFallback(t *testing.T) {
 	srv := newTestServer(t)
 	fake := newFakeTenantResourceStore()

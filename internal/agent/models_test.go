@@ -252,7 +252,7 @@ func TestDiscoverClaudeModelsOnIO(t *testing.T) {
 	}
 }
 
-// @owasp OWASP-A03-01
+// @owasp OWASP-A05-02, ASVS-V01-03
 func TestSanitizeModelNameAndBuildProviderCommandModels(t *testing.T) {
 	valid := []string{
 		"gemini-4-neon",

@@ -39,7 +39,7 @@ description: >-
 
 > ドキュメント (`README.md` 等) やコメントのみの編集で振る舞いを変えない場合は新規テスト不要。判断に迷う場合はテストを書く。
 >
-> **セキュリティ関連の変更時**: API エンドポイント・認証認可・テナント分離・暗号/PKI・DB クエリ・エージェントサンドボックス・UI の XSS/認証制御を変更する場合は、併せて `owasp-security-coverage` スキルを適用し、テストへ `// @owasp OWASP-Axx-yy` を付与して `docs/security/owasp-test-coverage.md` を自動同期する。
+> **セキュリティ関連の変更時**: API エンドポイント・認証認可・テナント分離・暗号/PKI・DB クエリ・エージェントサンドボックス・UI の XSS/認証制御を変更する場合は、併せて `owasp-security-coverage` スキルを適用し、`docs/security/`（`owasp-top10.md` / `owasp-asvs.md`）の観点確認・テストへの `// @owasp OWASP-Axx-yy, ASVS-Vxx-yy` 付与および自動同期を行う。
 
 ### Step 2: Red — 失敗するテストを先に書く
 
@@ -75,6 +75,6 @@ description: >-
 - [ ] **フロントエンドビルド**（`web/` 変更時）: `npm --prefix web run build` が成功
 - [ ] **Playwright E2E テスト**（**UI 変更時は必須**）: `npm --prefix web run test:e2e`（または `npx --prefix web playwright test`）が全件パス
 - [ ] **スキップなし**: 新規・既存テストに意図しない `.skip` / `t.Skip` を残していない
-- [ ] **OWASP カバレッジ同期**（セキュリティ関連変更・テスト追加時）: `./.agents/skills/owasp-security-coverage/scripts/owasp-cov.sh sync` および `check` がパスし、`docs/security/owasp-test-coverage.md` が最新状態である
+- [ ] **OWASP / ASVS カバレッジ同期**（セキュリティ関連変更・テスト追加時）: `./.agents/skills/owasp-security-coverage/scripts/owasp-cov.sh sync` および `check` がパスし、`docs/security/`（`owasp-top10.md`, `owasp-asvs.md`, `README.md`）が最新状態である
 
 完了報告では、**実行したテストコマンドと結果（Red 確認内容および最終 Green 結果）** を簡潔に明記する。

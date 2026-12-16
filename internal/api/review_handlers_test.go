@@ -124,7 +124,7 @@ func TestUserReviewSettingsGetAndPut(t *testing.T) {
 	}
 }
 
-// @owasp OWASP-A01-02, OWASP-A04-04
+// @owasp OWASP-A01-02, OWASP-A06-04, ASVS-V02-07, ASVS-V08-05
 func TestAgentGitReviewChangesAnnotatesBlockedFilesAndEnforcesTenantIsolation(t *testing.T) {
 	srv := newTestServer(t)
 	srv.resources = newFakeTenantResourceStore()
@@ -186,7 +186,7 @@ func TestAgentGitReviewChangesAnnotatesBlockedFilesAndEnforcesTenantIsolation(t 
 	}
 }
 
-// @owasp OWASP-A04-04
+// @owasp OWASP-A06-04, ASVS-V02-07
 func TestAgentGitApplyFiltersSuspiciousNewFilesAndHonorsAutoCommitSetting(t *testing.T) {
 	srv := newTestServer(t)
 	srv.resources = newFakeTenantResourceStore()

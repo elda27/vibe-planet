@@ -6,19 +6,19 @@ import (
 	"testing"
 )
 
-// @owasp OWASP-A08-02
+// @owasp OWASP-A03-03, ASVS-V15-03
 func TestRepositoryOWASPCoverageInSync(t *testing.T) {
 	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
 	if err != nil {
 		t.Fatalf("resolve repo root: %v", err)
 	}
-	docPath := filepath.Join(repoRoot, "docs", "security", "owasp-test-coverage.md")
+	docsDir := filepath.Join(repoRoot, "docs", "security")
 
-	res, err := CheckSync(repoRoot, docPath, CheckOptions{})
+	res, err := CheckSuite(repoRoot, docsDir, CheckOptions{})
 	if err != nil {
-		t.Fatalf("CheckSync failed: %v", err)
+		t.Fatalf("CheckSuite failed: %v", err)
 	}
 	if !res.OK() {
-		t.Fatalf("OWASP coverage matrix check failed:\n- %s", strings.Join(res.Reasons, "\n- "))
+		t.Fatalf("OWASP/ASVS coverage check failed:\n- %s", strings.Join(res.Reasons, "\n- "))
 	}
 }

@@ -29,7 +29,7 @@ func TestDefaultPresetCatalogIsRich(t *testing.T) {
 	}
 }
 
-// @owasp OWASP-A04-04
+// @owasp OWASP-A06-04, ASVS-V02-07
 func TestEvaluateDefaultSettingsBlocksSuspiciousNewFiles(t *testing.T) {
 	cfg := DefaultConfig()
 

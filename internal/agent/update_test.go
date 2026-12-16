@@ -51,7 +51,7 @@ func setupTestEnrolledAgent(t *testing.T, mtlsURL, relayURL string) (stateDir st
 	return stateDir, ca
 }
 
-// @owasp OWASP-A08-01
+// @owasp OWASP-A08-01, OWASP-A08-02, ASVS-V15-02
 func TestApplyUpdate_MTLS_VerifyAndAtomicReplace(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("shell script smoke test requires unix")
@@ -160,7 +160,7 @@ func TestApplyUpdate_MTLS_VerifyAndAtomicReplace(t *testing.T) {
 	}
 }
 
-// @owasp OWASP-A08-01
+// @owasp OWASP-A08-01, OWASP-A08-02, ASVS-V15-02
 func TestApplyUpdate_RejectsTamperedDownloadAndBrokenBinary(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("shell script smoke test requires unix")

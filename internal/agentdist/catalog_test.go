@@ -9,7 +9,7 @@ import (
 	"testing"
 )
 
-// @owasp OWASP-A06-02
+// @owasp OWASP-A03-02, ASVS-V05-08
 func TestCatalogDiscoveryAndCacheInvalidation(t *testing.T) {
 	dir := t.TempDir()
 

@@ -5,11 +5,12 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/elda27/vibe-planet/internal/owaspcov"
 )
 
-const defaultDocRelPath = "docs/security/owasp-test-coverage.md"
+const defaultDocsRelDir = "docs/security"
 
 func main() {
 	if len(os.Args) < 2 {
@@ -35,61 +36,61 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintf(os.Stderr, `owasp-cov: Manage OWASP test perspectives in Markdown and auto-link unit/E2E tests.
+	fmt.Fprintf(os.Stderr, `owasp-cov: Manage OWASP Top 10 & ASVS perspectives in docs/security/ and auto-link unit/E2E tests.
 
 Usage:
   go run ./cmd/owasp-cov <command> [flags]
 
 Commands:
-  sync     Scan tests for @owasp annotations and update the Markdown catalog
-  check    Verify Markdown catalog is in sync, all @owasp tags are valid, and thresholds pass
-  report   Print OWASP coverage summary (text or json)
+  sync     Scan tests for @owasp/@asvs annotations and update all catalogs + README in docs/security/
+  check    Verify all catalogs are in sync, all tags are valid, no skipped-only items, and thresholds pass
+  report   Print OWASP Top 10 & ASVS coverage summary (text or json, or --uncovered)
 
 Common Flags:
   --root <dir>           Repository root directory (default ".")
-  --doc <path>           Path to OWASP catalog Markdown (default %q)
-`, defaultDocRelPath)
+  --dir <path>           Directory containing security catalog Markdown docs (default %q)
+`, defaultDocsRelDir)
 }
 
-func resolvePaths(rootFlag, docFlag string) (string, string, error) {
+func resolvePaths(rootFlag, dirFlag string) (string, string, error) {
 	absRoot, err := filepath.Abs(rootFlag)
 	if err != nil {
 		return "", "", err
 	}
-	docPath := docFlag
-	if !filepath.IsAbs(docPath) {
-		docPath = filepath.Join(absRoot, docPath)
+	docsDir := dirFlag
+	if !filepath.IsAbs(docsDir) {
+		docsDir = filepath.Join(absRoot, docsDir)
 	}
-	return absRoot, docPath, nil
+	return absRoot, docsDir, nil
 }
 
 func runSync(args []string) int {
 	fs := flag.NewFlagSet("sync", flag.ExitOnError)
 	root := fs.String("root", ".", "repository root")
-	doc := fs.String("doc", defaultDocRelPath, "OWASP catalog markdown path")
+	dir := fs.String("dir", defaultDocsRelDir, "security docs directory")
 	_ = fs.Parse(args)
 
-	absRoot, docPath, err := resolvePaths(*root, *doc)
+	absRoot, docsDir, err := resolvePaths(*root, *dir)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		return 1
 	}
 
-	report, changed, err := owaspcov.SyncRepo(absRoot, docPath)
+	report, changed, err := owaspcov.SyncSuite(absRoot, docsDir)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "sync failed: %v\n", err)
 		return 1
 	}
 
-	if changed {
-		fmt.Printf("Updated %s\n\n", docPath)
+	if len(changed) > 0 {
+		fmt.Printf("Updated %d file(s): %s\n\n", len(changed), strings.Join(changed, ", "))
 	} else {
-		fmt.Printf("Already up to date: %s\n\n", docPath)
+		fmt.Printf("Already up to date: %s\n\n", docsDir)
 	}
-	fmt.Print(owaspcov.FormatSummaryText(report))
+	fmt.Print(owaspcov.FormatSuiteText(report))
 
 	if len(report.UnknownTags) > 0 {
-		fmt.Fprintln(os.Stderr, "\nERROR: Unknown @owasp tags found (not defined in catalog):")
+		fmt.Fprintln(os.Stderr, "\nERROR: Unknown @owasp/@asvs tags found (not defined in docs/security/):")
 		for _, u := range report.UnknownTags {
 			fmt.Fprintf(os.Stderr, "  - %s at %s:%d (%s)\n", u.ID, u.File, u.Line, u.Name)
 		}
@@ -101,17 +102,17 @@ func runSync(args []string) int {
 func runCheck(args []string) int {
 	fs := flag.NewFlagSet("check", flag.ExitOnError)
 	root := fs.String("root", ".", "repository root")
-	doc := fs.String("doc", defaultDocRelPath, "OWASP catalog markdown path")
-	minCov := fs.Float64("min-coverage", 0, "minimum required OWASP coverage percentage (0-100)")
+	dir := fs.String("dir", defaultDocsRelDir, "security docs directory")
+	minCov := fs.Float64("min-coverage", 0, "minimum required overall coverage percentage (0-100)")
 	_ = fs.Parse(args)
 
-	absRoot, docPath, err := resolvePaths(*root, *doc)
+	absRoot, docsDir, err := resolvePaths(*root, *dir)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		return 1
 	}
 
-	res, err := owaspcov.CheckSync(absRoot, docPath, owaspcov.CheckOptions{
+	res, err := owaspcov.CheckSuite(absRoot, docsDir, owaspcov.CheckOptions{
 		MinCoverage: *minCov,
 	})
 	if err != nil {
@@ -119,40 +120,52 @@ func runCheck(args []string) int {
 		return 1
 	}
 
-	fmt.Print(owaspcov.FormatSummaryText(res.Report))
+	fmt.Print(owaspcov.FormatSuiteText(res.Report))
 	if !res.OK() {
-		fmt.Fprintln(os.Stderr, "\nOWASP coverage check FAILED:")
+		fmt.Fprintln(os.Stderr, "\nOWASP/ASVS coverage check FAILED:")
 		for _, r := range res.Reasons {
 			fmt.Fprintf(os.Stderr, "  - %s\n", r)
 		}
 		return 1
 	}
-	fmt.Println("\nOWASP coverage check PASSED.")
+	fmt.Println("\nOWASP/ASVS coverage check PASSED.")
 	return 0
 }
 
 func runReport(args []string) int {
 	fs := flag.NewFlagSet("report", flag.ExitOnError)
 	root := fs.String("root", ".", "repository root")
-	doc := fs.String("doc", defaultDocRelPath, "OWASP catalog markdown path")
+	dir := fs.String("dir", defaultDocsRelDir, "security docs directory")
 	format := fs.String("format", "text", "output format: text or json")
 	uncoveredOnly := fs.Bool("uncovered", false, "print only uncovered / skipped-only perspectives")
+	standard := fs.String("standard", "", "optional filter: top10 or asvs")
 	_ = fs.Parse(args)
 
-	absRoot, docPath, err := resolvePaths(*root, *doc)
+	absRoot, docsDir, err := resolvePaths(*root, *dir)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		return 1
 	}
 
-	report, err := owaspcov.AnalyzeRepo(absRoot, docPath)
+	suite, _, _, _, err := owaspcov.AnalyzeSuite(absRoot, docsDir)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "report failed: %v\n", err)
 		return 1
 	}
 
+	if *standard != "" {
+		want := strings.ToLower(strings.TrimSpace(*standard))
+		filtered := make([]owaspcov.Report, 0, len(suite.Catalogs))
+		for _, c := range suite.Catalogs {
+			if strings.Contains(strings.ToLower(c.File), want) {
+				filtered = append(filtered, c)
+			}
+		}
+		suite.Catalogs = filtered
+	}
+
 	if *format == "json" {
-		out, err := owaspcov.FormatJSON(report)
+		out, err := owaspcov.FormatSuiteJSON(suite)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "json marshal failed: %v\n", err)
 			return 1
@@ -163,18 +176,20 @@ func runReport(args []string) int {
 
 	if *uncoveredOnly {
 		count := 0
-		for _, pr := range report.Perspectives {
-			if pr.Status == owaspcov.StatusUncovered || pr.Status == owaspcov.StatusSkipped {
-				fmt.Printf("[%s] (%s / %s) %s\n", pr.Perspective.ID, pr.Perspective.Priority, pr.Perspective.Layer, pr.Perspective.Description)
-				count++
+		for _, rep := range suite.Catalogs {
+			for _, pr := range rep.Perspectives {
+				if pr.Status == owaspcov.StatusUncovered || pr.Status == owaspcov.StatusSkipped {
+					fmt.Printf("[%s] (%s) %s — %s\n", pr.Perspective.ID, pr.Perspective.Priority, pr.Perspective.EngineScope, pr.Perspective.TestItem)
+					count++
+				}
 			}
 		}
 		if count == 0 {
-			fmt.Println("All applicable OWASP perspectives are covered!")
+			fmt.Println("All applicable OWASP/ASVS perspectives are covered!")
 		}
 		return 0
 	}
 
-	fmt.Print(owaspcov.FormatSummaryText(report))
+	fmt.Print(owaspcov.FormatSuiteText(suite))
 	return 0
 }

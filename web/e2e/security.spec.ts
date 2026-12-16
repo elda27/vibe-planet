@@ -63,7 +63,7 @@ async function mockAuthenticatedApp(page: Page, overrides?: { sessions?: any[] }
 }
 
 test.describe('Security Controls E2E', () => {
-  // @owasp OWASP-A03-03, OWASP-A05-02
+  // @owasp OWASP-A02-02, OWASP-A05-05, ASVS-V01-08, ASVS-V13-06
   test('hides self-registration when disabled and safely handles auth_error query parameter', async ({ page }) => {
     await page.route('**/api/v1/auth/config', async (route) => {
       await route.fulfill({
@@ -90,7 +90,7 @@ test.describe('Security Controls E2E', () => {
     expect(xssTriggered).toBeUndefined();
   });
 
-  // @owasp OWASP-A07-03
+  // @owasp OWASP-A07-06, ASVS-V07-04
   test('forces logout with notice when a protected API returns 401 Unauthorized', async ({ page }) => {
     await mockAuthenticatedApp(page);
 
@@ -118,7 +118,7 @@ test.describe('Security Controls E2E', () => {
     await expect(page.getByText('セッションの有効期限が切れました。再度ログインしてください。')).toBeVisible();
   });
 
-  // @owasp OWASP-A02-01
+  // @owasp OWASP-A04-01
   test('enforces client-side password length and confirmation checks before calling API', async ({ page }) => {
     await mockAuthenticatedApp(page);
 
@@ -148,7 +148,7 @@ test.describe('Security Controls E2E', () => {
     expect(passwordApiCalled).toBe(false);
   });
 
-  // @owasp OWASP-A07-03, OWASP-A09-01
+  // @owasp OWASP-A07-06, OWASP-A09-01, ASVS-V07-04, ASVS-V14-01, ASVS-V16-04
   test('manages PAT issuance, audit log display, and revoking all sessions in Security tab', async ({ page }) => {
     await mockAuthenticatedApp(page);
 
@@ -237,7 +237,7 @@ test.describe('Security Controls E2E', () => {
     await expect(page.getByRole('button', { name: /^Sign in$/i })).toBeVisible();
   });
 
-  // @owasp OWASP-A03-03
+  // @owasp OWASP-A05-05, ASVS-V01-06, ASVS-V03-08
   test('sanitizes XSS payloads and enforces noopener noreferrer on external links in Chat Markdown', async ({ page }) => {
     const xssSession = {
       id: 'sess-xss-1',

@@ -17,7 +17,7 @@ import (
 	"golang.org/x/oauth2"
 )
 
-// @owasp OWASP-A07-01
+// @owasp OWASP-A07-01, ASVS-V09-01, ASVS-V10-01, ASVS-V10-04
 func TestOIDCProviderDiscoveryAndIDTokenVerification(t *testing.T) {
 	privKey, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {

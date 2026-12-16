@@ -267,7 +267,7 @@ func alicePrincipal() auth.Principal {
 	}
 }
 
-// @owasp OWASP-A01-02
+// @owasp OWASP-A01-02, ASVS-V08-05
 func TestUpdateProjectRejectsCrossTenantAgentID(t *testing.T) {
 	srv := newTestServer(t)
 	fs := newFakeTenantResourceStore()
@@ -307,7 +307,7 @@ func TestUpdateProjectRejectsCrossTenantAgentID(t *testing.T) {
 	}
 }
 
-// @owasp OWASP-A01-02
+// @owasp OWASP-A01-02, OWASP-A01-07, ASVS-V04-02, ASVS-V08-05, ASVS-V08-06
 func TestMCPCreateTaskEnforcesProjectOwnershipAndValidation(t *testing.T) {
 	srv := newTestServer(t)
 	fs := newFakeTenantResourceStore()
@@ -378,7 +378,7 @@ func TestMCPCreateTaskEnforcesProjectOwnershipAndValidation(t *testing.T) {
 	}
 }
 
-// @owasp OWASP-A01-02
+// @owasp OWASP-A01-02, ASVS-V02-05, ASVS-V08-05
 func TestKanbanHandlersRejectCrossTenantReferences(t *testing.T) {
 	srv := newTestServer(t)
 	fs := newFakeTenantResourceStore()

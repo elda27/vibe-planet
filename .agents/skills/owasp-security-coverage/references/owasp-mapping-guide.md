@@ -1,86 +1,59 @@
-# OWASP 観点マッピング・アノテーションガイド
+# OWASP Top 10:2025 & ASVS v5.0.0 マッピング・アノテーションガイド
 
-## 1. 変更対象 → 確認すべき OWASP カテゴリ対応表
+## 1. `service / module` スコープ → OWASP Top 10:2025 / ASVS v5.0.0 対応表
 
-コード変更時に、以下の対応表を使って関連する OWASP 観点を確認してください。
-
-| 変更領域 | 主に確認すべき OWASP カテゴリ | 観点例 |
-| :--- | :--- | :--- |
-| `internal/api/router.go`, `*_handlers.go` | A01, A03, A04, A05, A09 | 未認証拒否、テナント分離、PAT/MCP スコープ、RBAC、レート制限、サイズ上限、ヘッダ |
-| `internal/auth/**` | A01, A02, A04, A05, A07, A09, A10 | CSRF、Argon2id、Cookie 属性、Trusted Proxy IP、OIDC/PKCE、Passkey、SSRF、監査ログ |
-| `internal/store/**`, `migrations.sql` | A01, A03, A05, A09 | 所有権チェック、パラメータバインド SQL、RLS (`ENABLE` + `FORCE`)、監査ログ |
-| `internal/crypto/**` | A02, A07, A08 | AES-256-GCM、ML-DSA-87/65 PKI、TLS 1.3 mTLS、署名検証 |
-| `internal/hub/**` | A01, A07 | Event/Terminal Broker ユーザー分離、PoP ワンタイム消費 |
-| `internal/agent/**` | A01, A02, A03, A04, A08 | サンドボックス・シンボリックリンク脱出防止、環境変数サニタイズ、引数インジェクション、自動更新署名検証 |
-| `internal/kanban/github.go` 等外部 HTTP | A03, A10 | 入力バリデーション、許可ホスト・スキーム制限、リダイレクト SSRF 防御 |
-| `internal/config/**`, `deploy/**` | A02, A05 | セキュアデフォルト設定、シークレット保護 |
-| `web/src/**`, `web/e2e/**` | A02, A03, A05, A07, A09 | Markdown XSS 無害化、`noopener noreferrer`、401 強制ログアウト、PAT ワンタイム表示 |
-| `go.mod`, `web/package.json`, `.github/**` | A06, A08 | 依存パッケージ脆弱性スキャン、CI 整合性ゲート |
-
----
-
-## 2. `@owasp` アノテーション記法
-
-### Go トップレベルテスト関数
-```go
-// @owasp OWASP-A01-01
-func TestUnauthenticatedRequestsBlocked(t *testing.T) { ... }
-```
-
-複数観点（カンマまたはスペース区切り、複数行も可）:
-```go
-// @owasp OWASP-A01-06, OWASP-A01-07
-func TestAgentRelayGuardBlocksPathTraversalAndAllUserRoutes(t *testing.T) { ... }
-```
-
-### Go サブテスト (`t.Run`)
-```go
-func TestAuthControls(t *testing.T) {
-    // @owasp OWASP-A02-05
-    t.Run("sets __Host- HttpOnly Secure SameSite cookie", func(t *testing.T) {
-        ...
-    })
-}
-```
-※ 文字列リテラルのサブテスト名が `TestAuthControls/<subtest名>` として自動リンクされます。
-
-### Playwright E2E テスト (`web/e2e/*.spec.ts`)
-```ts
-// @owasp OWASP-A03-03
-test('sanitizes XSS payloads in Markdown', async ({ page }) => {
-  ...
-});
-```
-
-### スキップ判定の仕様
-- Go: テスト関数トップレベルに無条件の `t.Skip(...)` / `t.SkipNow()` / `t.Skipf(...)` がある場合のみ `skipped` と判定します。`if runtime.GOOS == "windows" { t.Skip(...) }` のような条件付きプラットフォームガードは `skipped` とみなしません。
-- Playwright: `test.skip(...)` / `test.fixme(...)` を `skipped` と判定します。
-- 有効（非スキップ）なテストが 1 件もない観点は `⚠️ Skipped` となり、カバレッジに含まれず `check` で失敗します。
+| Vibe Planet スコープ (`service / module`) | OWASP Top 10:2025 | OWASP ASVS v5.0.0 (V01〜V17) | 主な確認観点 |
+| :--- | :--- | :--- | :--- |
+| `server / api-gateway` | A01, A02, A06, A08, A10 | V01, V03, V04, V05, V08, V14, V16 | デフォルト拒否、リスナー/Relay Host 分離、SPA トラバーサル、JSON 2MiB 制限、404 JSON・内部エラー非露出 |
+| `server / auth` | A01, A02, A04, A06, A07, A09, A10 | V02, V03, V04, V06, V07, V09, V10, V11, V12, V13, V14, V16 | Argon2id、Passkey WebAuthn、OIDC/PKCE、CF Access JWT、Cookie 属性、CSRF、レート制限、SSRF、監査ログ |
+| `server / workspace-api` | A01, A05, A06 | V01, V02, V04, V05, V08 | テナント分離、添付 MIME/SVG 遮断、シェル単一引用符、端末サイズ検証、ブラウザ WS CSWSH |
+| `server / kanban-api` | A01, A05, A06 | V02, V08, V12, V13 | クロス参照 ID 拒否、CEL 検証、GitHub リポジトリ検証・外部 HTTP SSRF/リダイレクト防御 |
+| `server / mcp-api` | A01, A08 | V04, V08 | JSON-RPC パラメータ検証、`mcp:access` およびツール別スコープ、テナント所有権 |
+| `server / settings-api` | A01, A02, A09 | V08, V13, V16 | 管理者 RBAC・member マスク、OIDC シークレット非露出保持、監査ログ閲覧保護 |
+| `server / agent-fleet` | A01, A03, A07, A08, A09 | V04, V05, V06, V12, V15, V16 | `vpe_` 登録トークン、OS/Arch 配布限定、リリース ML-DSA-87 署名、失効時 WS 切断 |
+| `server / hub` | A01, A06, A07 | V06, V08, V12, V15 | Event/Terminal Broker 分離、PoP チャレンジ/チケット単回消費・TOCTOU 排他 |
+| `server / crypto-pki` | A04, A07, A08, A10 | V06, V11, V12, V13 | AES-256-GCM、Nonce 一意性、CSPRNG、定数時間比較、ML-DSA-87/65、TLS 1.3 mTLS・失効 |
+| `server / store` | A01, A04, A05, A06 | V01, V07, V08, V13, V15 | `pgx` パラメータバインド、所有権チェック、トークンハッシュ保存、DB 暗号化保存 |
+| `server / review-filter` | A06 | V02 | `.env`・秘密鍵等の不審新規ファイル自動コミット抑止 |
+| `server / config` | A02 | V13 | セキュアデフォルト（登録無効・ドメイン非ハードコード） |
+| `agent / enrollment-pki` | A02, A04, A08 | V05, V12 | `--ca-sha256` ピンニング、`0600`/`0700` 権限、mTLS 相互認証・証明書自動更新 |
+| `agent / sandbox-fs` | A01, A02 | V05, V13 | `ResolveSafePath`、シンボリックリンク脱出、`allowed_roots`、`stateDir` 隔離、`SanitizedEnv` |
+| `agent / worktree-git` | A05 | V01, V05 | `WorkspaceID` トラバーサル、フラグ形式 `BaseBranch`・Git パス拒否 |
+| `agent / provider-runner` | A05, A06, A10 | V01, V02, V15 | モデル名サニタイズ、`--` セパレータ、非シェル起動、権限承認ゲート、長大履歴行 DoS 防御 |
+| `agent / pty-terminal` | A05, A06 | V15 | プロバイダ許可リスト・安全なシェル起動 |
+| `agent / self-update` | A08 | V15 | ML-DSA-87 署名・SHA-256 検証、破損バイナリスモークテスト拒否、アトミック置換 |
+| `cli / client` | A05 | V01 | URL クエリ・パスパラメータの安全なエスケープ・TLS 検証 |
+| `web / auth-ui` | A02, A04, A05, A07, A09 | V01, V07, V13, V14, V16 | `auth_error` XSS、登録非表示、401 強制ログアウト、PAT ワンタイム表示、localStorage 非保持 |
+| `web / chat-ui` | A05 | V01, V03 | Chat Markdown XSS 無害化、`rel="noopener noreferrer"`、外部 CDN スクリプト非依存 |
+| `web / workspace-ui` | A05 | V01 | `CodeDiffViewer` HTML エスケープ描画 |
+| `db / postgres-rls` | A02 | V08, V13 | 全テナントテーブルの `ENABLE` + `FORCE ROW LEVEL SECURITY`、TLS `verify-full` |
+| `infra / deploy-ci` | A02, A03 | V13, V15 | `govulncheck` / `npm audit`、コンテナ非 root、イメージ固定、OWASP/ASVS CI 同期ゲート |
 
 ---
 
-## 3. 新規観点の追加および `N/A` 指定ルール
+## 2. 7 列テーブル形式（4 層トレーサビリティ）
 
-### 新規観点の追加
-1. `docs/security/owasp-test-coverage.md` の該当カテゴリ表の末尾に次の連番 ID（例: `OWASP-A01-09`）で 1 行追加する:
-   ```markdown
-   | `OWASP-A01-09` | 新しいセキュリティ観点の説明 | API | High | ⬜ Uncovered | - |
-   ```
-2. 対応テストに `// @owasp OWASP-A01-09` を付与する。
-3. `./.agents/skills/owasp-security-coverage/scripts/owasp-cov.sh sync` を実行する。
-
-### 対象外 (`N/A`) の明示
-アーキテクチャ上明らかに該当しない観点を明示的に管理したい場合のみ、`ステータス` 列を `➖ N/A` にし、最終列に理由を記載します（`sync` 実行時も保持され、カバレッジ分母から除外されます）:
 ```markdown
-| `OWASP-A03-05` | XML XXE 対策 | N/A | Low | ➖ N/A | N/A: XML パーサー未使用のため |
+| ID | ASVS v5.0 元観点 (Ref) | Vibe Planet スコープ | ブレークダウンしたテスト項目 | ASVS Level | ステータス | 対応ユニット/E2Eテスト (Auto) |
+| --- | --- | --- | --- | --- | --- | --- |
+| `ASVS-V03-02` | V3.3 Cookie Setup: セッション・OIDC State Cookie 属性 | `server / auth` | Cookie に `__Host-`・`HttpOnly`・`Secure`・`SameSite`・`Path=/` が設定されること | L1 | ⬜ Uncovered | - |
 ```
+
+- **手動管理列**: `ID`, `元観点 (Ref)`, `Vibe Planet スコープ`（`service / module`）, `ブレークダウンしたテスト項目`, `優先度 / ASVS Level`
+- **自動生成列**: `ステータス`, `対応ユニット/E2Eテスト (Auto)`（`➖ N/A` 行は理由を保持）
 
 ---
 
-## 4. ドリフト防止の仕組み
+## 3. `@owasp` アノテーション記法
 
-- `internal/owaspcov/verify_repo_test.go` の `TestRepositoryOWASPCoverageInSync` は `go test ./...`（および GitHub Actions CI）の一部として毎回実行されます。
-- 以下を検知すると自動でテストが失敗します:
-  1. `docs/security/owasp-test-coverage.md` に存在しない ID をテストが `@owasp` 参照している（タイポ・削除漏れ）
-  2. 紐付け先テストが無条件にスキップされている
-  3. テストの追加・リネーム・行番号移動後に `sync` を実行し忘れている
+- **Go テスト関数 / `t.Run` サブテスト**:
+  ```go
+  // @owasp OWASP-A04-04, ASVS-V03-02
+  func TestSessionCookieAttributes(t *testing.T) { ... }
+  ```
+- **Playwright E2E テスト (`web/e2e/*.spec.ts`)**:
+  ```ts
+  // @owasp OWASP-A05-05, ASVS-V01-06, ASVS-V03-08
+  test('sanitizes XSS payloads ...', async ({ page }) => { ... });
+  ```
+- **スキップ判定**: トップレベルの無条件 `t.Skip` / `test.skip` のみ `⚠️ Skipped`（未カバー扱い・`check` 失敗）。プラットフォーム条件付き `if runtime.GOOS == "windows" { t.Skip(...) }` は除外。

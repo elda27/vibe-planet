@@ -20,6 +20,8 @@ import (
 const (
 	SummaryStartMarker = "<!-- OWASP-COVERAGE-SUMMARY:START -->"
 	SummaryEndMarker   = "<!-- OWASP-COVERAGE-SUMMARY:END -->"
+	IndexStartMarker   = "<!-- OWASP-INDEX-SUMMARY:START -->"
+	IndexEndMarker     = "<!-- OWASP-INDEX-SUMMARY:END -->"
 )
 
 type Status string
@@ -39,14 +41,17 @@ type Category struct {
 type Perspective struct {
 	ID          string `json:"id"`
 	Category    string `json:"category"`
-	Description string `json:"description"`
-	Layer       string `json:"layer"`
+	OriginalRef string `json:"original_ref"`
+	EngineScope string `json:"engine_scope"`
+	TestItem    string `json:"test_item"`
 	Priority    string `json:"priority"`
 	IsNA        bool   `json:"is_na"`
 	NAReason    string `json:"na_reason,omitempty"`
 }
 
 type Catalog struct {
+	Title        string
+	FilePath     string
 	Categories   []Category
 	Perspectives []Perspective
 	ByID         map[string]Perspective
@@ -79,7 +84,15 @@ type CategorySummary struct {
 	CoveragePercent float64 `json:"coverage_percent"`
 }
 
+type PrioritySummary struct {
+	Priority   string `json:"priority"`
+	Applicable int    `json:"applicable"`
+	Covered    int    `json:"covered"`
+}
+
 type Report struct {
+	Title           string              `json:"title,omitempty"`
+	File            string              `json:"file,omitempty"`
 	Total           int                 `json:"total"`
 	Applicable      int                 `json:"applicable"`
 	Covered         int                 `json:"covered"`
@@ -89,34 +102,48 @@ type Report struct {
 	CoveragePercent float64             `json:"coverage_percent"`
 	GoTestLinks     int                 `json:"go_test_links"`
 	E2ETestLinks    int                 `json:"e2e_test_links"`
+	Priorities      []PrioritySummary   `json:"priorities,omitempty"`
 	Categories      []CategorySummary   `json:"categories"`
 	Perspectives    []PerspectiveReport `json:"perspectives"`
-	UnknownTags     []TestRef           `json:"unknown_tags"`
+	UnknownTags     []TestRef           `json:"unknown_tags,omitempty"`
+}
+
+type SuiteReport struct {
+	Total           int       `json:"total"`
+	Applicable      int       `json:"applicable"`
+	Covered         int       `json:"covered"`
+	SkippedOnly     int       `json:"skipped_only"`
+	Uncovered       int       `json:"uncovered"`
+	NA              int       `json:"na"`
+	CoveragePercent float64   `json:"coverage_percent"`
+	GoTestLinks     int       `json:"go_test_links"`
+	E2ETestLinks    int       `json:"e2e_test_links"`
+	Catalogs        []Report  `json:"catalogs"`
+	UnknownTags     []TestRef `json:"unknown_tags"`
 }
 
 type CheckOptions struct {
 	MinCoverage float64
 }
 
-type CheckResult struct {
-	Report      Report
-	NeedsSync   bool
-	Reasons     []string
-	RenderedDoc string
+type SuiteCheckResult struct {
+	Report         SuiteReport
+	OutOfSyncFiles []string
+	Reasons        []string
 }
 
-func (c CheckResult) OK() bool {
+func (c SuiteCheckResult) OK() bool {
 	return len(c.Reasons) == 0
 }
 
 var (
-	reCategoryHeading = regexp.MustCompile(`^#{2,4}\s+(A\d{2})(?::\d{4})?\s*(?:[-–—:]\s*(.+))?$`)
-	rePerspectiveID   = regexp.MustCompile(`\bOWASP-A\d{2}-\d{2,3}\b`)
-	reOwaspTagLine    = regexp.MustCompile(`(?i)@owasp\b[:\s]*(.*)$`)
+	reCategoryHeading = regexp.MustCompile(`^#{2,4}\s+([AV]\d{2})(?::\d{4})?\s*(?:[-–—:]\s*(.+))?$`)
+	rePerspectiveID   = regexp.MustCompile(`\b(?:OWASP-A\d{2}-\d{2,3}|ASVS-V\d{2}-\d{2,3})\b`)
+	reOwaspTagLine    = regexp.MustCompile(`(?i)@(?:owasp|asvs)\b[:\s]*(.*)$`)
 	rePlaywrightCall  = regexp.MustCompile(`^\s*test(?:\.(skip|fixme|only))?\s*\(\s*`)
 )
 
-// ParseCatalog extracts OWASP categories and perspective rows from a Markdown catalog document.
+// ParseCatalog extracts title, categories, and 7-column perspective rows from a Markdown catalog document.
 func ParseCatalog(markdown string) (Catalog, error) {
 	cat := Catalog{
 		ByID: make(map[string]Perspective),
@@ -127,6 +154,11 @@ func ParseCatalog(markdown string) (Catalog, error) {
 	scanner := bufio.NewScanner(strings.NewReader(markdown))
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
+
+		if cat.Title == "" && strings.HasPrefix(line, "# ") {
+			cat.Title = strings.TrimSpace(strings.TrimPrefix(line, "# "))
+			continue
+		}
 
 		if m := reCategoryHeading.FindStringSubmatch(line); m != nil {
 			code := strings.ToUpper(m[1])
@@ -149,7 +181,7 @@ func ParseCatalog(markdown string) (Catalog, error) {
 			continue
 		}
 		cells := splitMarkdownRow(line)
-		if len(cells) < 6 {
+		if len(cells) < 7 {
 			continue
 		}
 		idMatch := rePerspectiveID.FindString(cells[0])
@@ -157,12 +189,11 @@ func ParseCatalog(markdown string) (Catalog, error) {
 			continue
 		}
 		if _, dup := cat.ByID[idMatch]; dup {
-			return Catalog{}, fmt.Errorf("duplicate OWASP perspective ID %q in catalog", idMatch)
+			return Catalog{}, fmt.Errorf("duplicate perspective ID %q in catalog", idMatch)
 		}
 
 		catCode := currentCat
 		if catCode == "" {
-			// Derive Axx from OWASP-Axx-yy
 			if parts := strings.Split(idMatch, "-"); len(parts) >= 2 {
 				catCode = parts[1]
 				if !seenCat[catCode] {
@@ -172,11 +203,11 @@ func ParseCatalog(markdown string) (Catalog, error) {
 			}
 		}
 
-		statusCell := strings.ToUpper(strings.TrimSpace(cells[4]))
+		statusCell := strings.ToUpper(strings.TrimSpace(cells[5]))
 		isNA := strings.Contains(statusCell, "N/A")
 		naReason := ""
 		if isNA {
-			naReason = strings.TrimSpace(cells[5])
+			naReason = strings.TrimSpace(cells[6])
 			if naReason == "" || naReason == "-" {
 				naReason = "N/A"
 			}
@@ -185,9 +216,10 @@ func ParseCatalog(markdown string) (Catalog, error) {
 		p := Perspective{
 			ID:          idMatch,
 			Category:    catCode,
-			Description: strings.TrimSpace(cells[1]),
-			Layer:       strings.TrimSpace(cells[2]),
-			Priority:    strings.TrimSpace(cells[3]),
+			OriginalRef: strings.TrimSpace(cells[1]),
+			EngineScope: strings.TrimSpace(cells[2]),
+			TestItem:    strings.TrimSpace(cells[3]),
+			Priority:    strings.TrimSpace(cells[4]),
 			IsNA:        isNA,
 			NAReason:    naReason,
 		}
@@ -198,29 +230,67 @@ func ParseCatalog(markdown string) (Catalog, error) {
 		return Catalog{}, err
 	}
 	if len(cat.Perspectives) == 0 {
-		return Catalog{}, errors.New("no OWASP perspectives found in markdown catalog")
+		return Catalog{}, errors.New("no OWASP/ASVS perspectives found in markdown catalog")
 	}
 	return cat, nil
 }
 
-// AnalyzeRepo parses the catalog doc and scans all Go unit tests and Playwright E2E specs in repoRoot.
-func AnalyzeRepo(repoRoot, docPath string) (Report, error) {
-	rawDoc, err := os.ReadFile(docPath)
-	if err != nil {
-		return Report{}, fmt.Errorf("read catalog %s: %w", docPath, err)
-	}
-	cat, err := ParseCatalog(string(rawDoc))
-	if err != nil {
-		return Report{}, err
-	}
-	refs, err := ScanTests(repoRoot)
-	if err != nil {
-		return Report{}, err
-	}
-	return BuildReport(cat, refs), nil
+type discoveredSuite struct {
+	catalogFiles []string
+	indexFile    string
 }
 
-// ScanTests scans Go *_test.go files (via AST) and Playwright *.spec.ts files for @owasp annotations.
+func discoverSuiteFiles(docsDir string) (discoveredSuite, error) {
+	entries, err := os.ReadDir(docsDir)
+	if err != nil {
+		return discoveredSuite{}, fmt.Errorf("read security docs dir %s: %w", docsDir, err)
+	}
+	var out discoveredSuite
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(strings.ToLower(e.Name()), ".md") {
+			continue
+		}
+		p := filepath.Join(docsDir, e.Name())
+		data, err := os.ReadFile(p)
+		if err != nil {
+			return discoveredSuite{}, err
+		}
+		content := string(data)
+		if strings.Contains(content, SummaryStartMarker) && strings.Contains(content, SummaryEndMarker) {
+			out.catalogFiles = append(out.catalogFiles, p)
+		} else if strings.Contains(content, IndexStartMarker) && strings.Contains(content, IndexEndMarker) {
+			out.indexFile = p
+		}
+	}
+	// Deterministic ordering: owasp-top10.md first, then owasp-asvs.md, then alphabetical
+	sort.Slice(out.catalogFiles, func(i, j int) bool {
+		bi := filepath.Base(out.catalogFiles[i])
+		bj := filepath.Base(out.catalogFiles[j])
+		oi := catalogSortRank(bi)
+		oj := catalogSortRank(bj)
+		if oi != oj {
+			return oi < oj
+		}
+		return bi < bj
+	})
+	if len(out.catalogFiles) == 0 {
+		return discoveredSuite{}, fmt.Errorf("no catalog markdown files with %s found in %s", SummaryStartMarker, docsDir)
+	}
+	return out, nil
+}
+
+func catalogSortRank(base string) int {
+	switch strings.ToLower(base) {
+	case "owasp-top10.md":
+		return 0
+	case "owasp-asvs.md":
+		return 1
+	default:
+		return 2
+	}
+}
+
+// ScanTests scans Go *_test.go files (via AST) and Playwright *.spec.ts files for @owasp/@asvs annotations.
 func ScanTests(repoRoot string) ([]TestRef, error) {
 	var refs []TestRef
 	skipDirs := map[string]bool{
@@ -296,7 +366,6 @@ func scanGoTestFile(absPath, relPath string) ([]TestRef, error) {
 		fnLine := fset.Position(fn.Pos()).Line
 		fnSkipped := hasUnconditionalGoSkip(fn.Body)
 
-		// 1. Doc comments directly attached to func Test*
 		if fn.Doc != nil {
 			for _, id := range extractIDsFromCommentGroup(fn.Doc) {
 				refs = append(refs, TestRef{
@@ -310,14 +379,12 @@ func scanGoTestFile(absPath, relPath string) ([]TestRef, error) {
 			}
 		}
 
-		// 2. Leading comments immediately above t.Run("subtest", ...) inside the function body
 		if fn.Body == nil {
 			continue
 		}
 		fnStart := fn.Body.Pos()
 		fnEnd := fn.Body.End()
 
-		// Collect comments inside the function body
 		var bodyComments []*ast.CommentGroup
 		for _, cg := range file.Comments {
 			if cg.Pos() > fnStart && cg.End() < fnEnd {
@@ -350,7 +417,6 @@ func scanGoTestFile(absPath, relPath string) ([]TestRef, error) {
 
 			for _, cg := range bodyComments {
 				endLine := fset.Position(cg.End()).Line
-				// Directly above t.Run (adjacent or 1 blank line)
 				if endLine >= callLine-2 && endLine < callLine {
 					for _, id := range extractIDsFromCommentGroup(cg) {
 						refs = append(refs, TestRef{
@@ -486,19 +552,55 @@ func scanPlaywrightFile(absPath, relPath string) ([]TestRef, error) {
 	return refs, nil
 }
 
-// BuildReport combines parsed catalog perspectives and scanned test references into a coverage report.
-func BuildReport(cat Catalog, refs []TestRef) Report {
-	byID := make(map[string][]TestRef)
-	var unknown []TestRef
-
-	for _, ref := range refs {
-		if _, exists := cat.ByID[ref.ID]; !exists {
-			unknown = append(unknown, ref)
+func parsePlaywrightTestLine(rawLine string) (modifier string, title string, ok bool) {
+	loc := rePlaywrightCall.FindStringSubmatchIndex(rawLine)
+	if loc == nil {
+		return "", "", false
+	}
+	if loc[2] >= 0 && loc[3] >= 0 {
+		modifier = rawLine[loc[2]:loc[3]]
+	}
+	rest := rawLine[loc[1]:]
+	if len(rest) < 2 {
+		return "", "", false
+	}
+	quote := rest[0]
+	if quote != '\'' && quote != '"' && quote != '`' {
+		return "", "", false
+	}
+	var b strings.Builder
+	escaped := false
+	for i := 1; i < len(rest); i++ {
+		ch := rest[i]
+		if escaped {
+			b.WriteByte(ch)
+			escaped = false
 			continue
 		}
-		byID[ref.ID] = append(byID[ref.ID], ref)
+		if ch == '\\' {
+			escaped = true
+			continue
+		}
+		if ch == quote {
+			t := strings.TrimSpace(b.String())
+			if t == "" {
+				return "", "", false
+			}
+			return modifier, t, true
+		}
+		b.WriteByte(ch)
 	}
-	sortTestRefs(unknown)
+	return "", "", false
+}
+
+// BuildReport builds a single-catalog coverage report from parsed perspectives and matched test refs.
+func BuildReport(cat Catalog, refs []TestRef) Report {
+	byID := make(map[string][]TestRef)
+	for _, ref := range refs {
+		if _, exists := cat.ByID[ref.ID]; exists {
+			byID[ref.ID] = append(byID[ref.ID], ref)
+		}
+	}
 
 	catIndex := make(map[string]int, len(cat.Categories))
 	catSummaries := make([]CategorySummary, len(cat.Categories))
@@ -510,8 +612,12 @@ func BuildReport(cat Catalog, refs []TestRef) Report {
 		}
 	}
 
+	prioOrder := []string{}
+	prioMap := map[string]*PrioritySummary{}
+
 	report := Report{
-		UnknownTags: unknown,
+		Title: cat.Title,
+		File:  cat.FilePath,
 	}
 
 	for _, p := range cat.Perspectives {
@@ -548,6 +654,19 @@ func BuildReport(cat Catalog, refs []TestRef) Report {
 		idx, hasCat := catIndex[p.Category]
 		if hasCat {
 			catSummaries[idx].Total++
+		}
+
+		if st != StatusNA && p.Priority != "" {
+			ps, ok := prioMap[p.Priority]
+			if !ok {
+				ps = &PrioritySummary{Priority: p.Priority}
+				prioMap[p.Priority] = ps
+				prioOrder = append(prioOrder, p.Priority)
+			}
+			ps.Applicable++
+			if st == StatusCovered {
+				ps.Covered++
+			}
 		}
 
 		switch st {
@@ -589,11 +708,123 @@ func BuildReport(cat Catalog, refs []TestRef) Report {
 		}
 	}
 	report.Categories = catSummaries
+
+	sortPriorities(prioOrder)
+	for _, key := range prioOrder {
+		report.Priorities = append(report.Priorities, *prioMap[key])
+	}
 	return report
 }
 
-// RenderMarkdown updates the auto-generated summary block and the status/linked-test columns of each perspective row.
-func RenderMarkdown(origMarkdown, docPath, repoRoot string, report Report) (string, error) {
+func sortPriorities(keys []string) {
+	rank := map[string]int{
+		"Critical": 0,
+		"High":     1,
+		"Medium":   2,
+		"Low":      3,
+		"L1":       10,
+		"L2":       11,
+		"L3":       12,
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		ri, oki := rank[keys[i]]
+		rj, okj := rank[keys[j]]
+		if oki && okj {
+			return ri < rj
+		}
+		if oki {
+			return true
+		}
+		if okj {
+			return false
+		}
+		return keys[i] < keys[j]
+	})
+}
+
+// AnalyzeSuite parses all catalogs in docsDir and evaluates test coverage across the full suite.
+func AnalyzeSuite(repoRoot, docsDir string) (SuiteReport, []Catalog, map[string]string, discoveredSuite, error) {
+	disc, err := discoverSuiteFiles(docsDir)
+	if err != nil {
+		return SuiteReport{}, nil, nil, discoveredSuite{}, err
+	}
+
+	allIDs := make(map[string]string) // ID -> catalog rel file
+	catalogs := make([]Catalog, 0, len(disc.catalogFiles))
+	origContents := make(map[string]string, len(disc.catalogFiles)+1)
+
+	for _, f := range disc.catalogFiles {
+		raw, err := os.ReadFile(f)
+		if err != nil {
+			return SuiteReport{}, nil, nil, discoveredSuite{}, err
+		}
+		orig := string(raw)
+		origContents[f] = orig
+
+		cat, err := ParseCatalog(orig)
+		if err != nil {
+			return SuiteReport{}, nil, nil, discoveredSuite{}, fmt.Errorf("%s: %w", filepath.Base(f), err)
+		}
+		relFile, err := filepath.Rel(repoRoot, f)
+		if err != nil {
+			relFile = f
+		}
+		cat.FilePath = filepath.ToSlash(relFile)
+
+		for id := range cat.ByID {
+			if prev, dup := allIDs[id]; dup {
+				return SuiteReport{}, nil, nil, discoveredSuite{}, fmt.Errorf("duplicate perspective ID %q across %s and %s", id, prev, cat.FilePath)
+			}
+			allIDs[id] = cat.FilePath
+		}
+		catalogs = append(catalogs, cat)
+	}
+
+	if disc.indexFile != "" {
+		raw, err := os.ReadFile(disc.indexFile)
+		if err != nil {
+			return SuiteReport{}, nil, nil, discoveredSuite{}, err
+		}
+		origContents[disc.indexFile] = string(raw)
+	}
+
+	refs, err := ScanTests(repoRoot)
+	if err != nil {
+		return SuiteReport{}, nil, nil, discoveredSuite{}, err
+	}
+
+	var unknown []TestRef
+	for _, ref := range refs {
+		if _, ok := allIDs[ref.ID]; !ok {
+			unknown = append(unknown, ref)
+		}
+	}
+	sortTestRefs(unknown)
+
+	suite := SuiteReport{
+		UnknownTags: unknown,
+	}
+	for _, cat := range catalogs {
+		rep := BuildReport(cat, refs)
+		suite.Catalogs = append(suite.Catalogs, rep)
+		suite.Total += rep.Total
+		suite.Applicable += rep.Applicable
+		suite.Covered += rep.Covered
+		suite.SkippedOnly += rep.SkippedOnly
+		suite.Uncovered += rep.Uncovered
+		suite.NA += rep.NA
+		suite.GoTestLinks += rep.GoTestLinks
+		suite.E2ETestLinks += rep.E2ETestLinks
+	}
+	if suite.Applicable > 0 {
+		suite.CoveragePercent = float64(suite.Covered) * 100.0 / float64(suite.Applicable)
+	}
+
+	return suite, catalogs, origContents, disc, nil
+}
+
+// RenderCatalogMarkdown updates the summary block and status/linked-test columns of a catalog Markdown file.
+func RenderCatalogMarkdown(origMarkdown, docPath, repoRoot string, report Report) (string, error) {
 	byID := make(map[string]PerspectiveReport, len(report.Perspectives))
 	for _, pr := range report.Perspectives {
 		byID[pr.Perspective.ID] = pr
@@ -601,7 +832,6 @@ func RenderMarkdown(origMarkdown, docPath, repoRoot string, report Report) (stri
 
 	docDir := filepath.Dir(docPath)
 
-	// 1. Rewrite perspective table rows in place
 	lines := strings.Split(origMarkdown, "\n")
 	for i, line := range lines {
 		trimmed := strings.TrimSpace(line)
@@ -609,7 +839,7 @@ func RenderMarkdown(origMarkdown, docPath, repoRoot string, report Report) (stri
 			continue
 		}
 		cells := splitMarkdownRow(trimmed)
-		if len(cells) < 6 {
+		if len(cells) < 7 {
 			continue
 		}
 		idMatch := rePerspectiveID.FindString(cells[0])
@@ -622,24 +852,23 @@ func RenderMarkdown(origMarkdown, docPath, repoRoot string, report Report) (stri
 		}
 
 		cells[0] = "`" + idMatch + "`"
-		cells[4] = formatStatusBadge(pr.Status)
+		cells[5] = formatStatusBadge(pr.Status)
 		if pr.Status == StatusNA {
-			cells[5] = pr.Perspective.NAReason
+			cells[6] = pr.Perspective.NAReason
 		} else {
-			cells[5] = formatLinkedTestsCell(pr.Tests, docDir, repoRoot)
+			cells[6] = formatLinkedTestsCell(pr.Tests, docDir, repoRoot)
 		}
 		lines[i] = "| " + strings.Join(cells, " | ") + " |"
 	}
 	updated := strings.Join(lines, "\n")
 
-	// 2. Replace summary block between markers
 	startIdx := strings.Index(updated, SummaryStartMarker)
 	endIdx := strings.Index(updated, SummaryEndMarker)
 	if startIdx < 0 || endIdx < 0 || endIdx < startIdx {
 		return "", fmt.Errorf("catalog markdown must contain %s and %s markers", SummaryStartMarker, SummaryEndMarker)
 	}
 
-	summaryBlock := buildSummaryMarkdown(report)
+	summaryBlock := buildCatalogSummaryMarkdown(report)
 	var b strings.Builder
 	b.WriteString(updated[:startIdx+len(SummaryStartMarker)])
 	b.WriteString("\n")
@@ -649,153 +878,207 @@ func RenderMarkdown(origMarkdown, docPath, repoRoot string, report Report) (stri
 	return b.String(), nil
 }
 
-// SyncRepo scans tests, updates docPath in place, and returns the coverage report and whether the file changed.
-func SyncRepo(repoRoot, docPath string) (Report, bool, error) {
-	rawDoc, err := os.ReadFile(docPath)
-	if err != nil {
-		return Report{}, false, fmt.Errorf("read catalog %s: %w", docPath, err)
+// RenderIndexMarkdown updates docs/security/README.md between OWASP-INDEX-SUMMARY markers.
+func RenderIndexMarkdown(origMarkdown, indexPath, repoRoot string, suite SuiteReport) (string, error) {
+	startIdx := strings.Index(origMarkdown, IndexStartMarker)
+	endIdx := strings.Index(origMarkdown, IndexEndMarker)
+	if startIdx < 0 || endIdx < 0 || endIdx < startIdx {
+		return "", fmt.Errorf("index markdown must contain %s and %s markers", IndexStartMarker, IndexEndMarker)
 	}
-	orig := string(rawDoc)
-	cat, err := ParseCatalog(orig)
-	if err != nil {
-		return Report{}, false, err
-	}
-	refs, err := ScanTests(repoRoot)
-	if err != nil {
-		return Report{}, false, err
-	}
-	report := BuildReport(cat, refs)
-	rendered, err := RenderMarkdown(orig, docPath, repoRoot, report)
-	if err != nil {
-		return Report{}, false, err
-	}
-	changed := rendered != orig
-	if changed {
-		if err := os.WriteFile(docPath, []byte(rendered), 0o644); err != nil {
-			return Report{}, false, fmt.Errorf("write catalog %s: %w", docPath, err)
+
+	indexDir := filepath.Dir(indexPath)
+	var b strings.Builder
+	b.WriteString("### 統合カバレッジダッシュボード (Auto-Generated)\n\n")
+	fmt.Fprintf(&b, "- **全体カバレッジ**: `%d / %d` (**%.1f%%**) `%s`（総観点 `%d` 件 / 対象外 N/A `%d` 件）\n",
+		suite.Covered, suite.Applicable, suite.CoveragePercent, progressBar(suite.CoveragePercent, 10), suite.Total, suite.NA)
+	fmt.Fprintf(&b, "- **自動紐付けテスト参照**: `%d` 件（Go Unit: `%d`, Playwright E2E: `%d`）\n\n",
+		suite.GoTestLinks+suite.E2ETestLinks, suite.GoTestLinks, suite.E2ETestLinks)
+
+	b.WriteString("| 規格 / ドキュメント | 総観点 | 対象数 | カバー済み | 未カバー | N/A | カバレッジ |\n")
+	b.WriteString("| --- | ---: | ---: | ---: | ---: | ---: | ---: |\n")
+	for _, rep := range suite.Catalogs {
+		absTarget := filepath.Join(repoRoot, filepath.FromSlash(rep.File))
+		relLink, err := filepath.Rel(indexDir, absTarget)
+		if err != nil {
+			relLink = rep.File
 		}
+		relLink = filepath.ToSlash(relLink)
+		if !strings.HasPrefix(relLink, ".") {
+			relLink = "./" + relLink
+		}
+		title := rep.Title
+		if title == "" {
+			title = filepath.Base(rep.File)
+		}
+		cov := "-"
+		if rep.Applicable > 0 {
+			cov = fmt.Sprintf("**%.1f%%**", rep.CoveragePercent)
+		}
+		fmt.Fprintf(&b, "| [%s](%s) | %d | %d | %d | %d | %d | %s |\n",
+			title, relLink, rep.Total, rep.Applicable, rep.Covered, rep.Uncovered+rep.SkippedOnly, rep.NA, cov)
 	}
-	return report, changed, nil
+
+	var out strings.Builder
+	out.WriteString(origMarkdown[:startIdx+len(IndexStartMarker)])
+	out.WriteString("\n")
+	out.WriteString(strings.TrimRight(b.String(), "\n"))
+	out.WriteString("\n")
+	out.WriteString(origMarkdown[endIdx:])
+	return out.String(), nil
 }
 
-// CheckSync validates catalog consistency, unknown tags, skipped-only perspectives, doc sync, and min coverage.
-func CheckSync(repoRoot, docPath string, opts CheckOptions) (CheckResult, error) {
-	rawDoc, err := os.ReadFile(docPath)
+// SyncSuite scans tests once and updates all catalog files and README index in docsDir.
+func SyncSuite(repoRoot, docsDir string) (SuiteReport, []string, error) {
+	suite, _, origContents, disc, err := AnalyzeSuite(repoRoot, docsDir)
 	if err != nil {
-		return CheckResult{}, fmt.Errorf("read catalog %s: %w", docPath, err)
-	}
-	orig := string(rawDoc)
-	cat, err := ParseCatalog(orig)
-	if err != nil {
-		return CheckResult{}, err
-	}
-	refs, err := ScanTests(repoRoot)
-	if err != nil {
-		return CheckResult{}, err
-	}
-	report := BuildReport(cat, refs)
-	rendered, err := RenderMarkdown(orig, docPath, repoRoot, report)
-	if err != nil {
-		return CheckResult{}, err
+		return SuiteReport{}, nil, err
 	}
 
-	res := CheckResult{
-		Report:      report,
-		NeedsSync:   rendered != orig,
-		RenderedDoc: rendered,
-	}
-
-	if len(report.UnknownTags) > 0 {
-		for _, u := range report.UnknownTags {
-			res.Reasons = append(res.Reasons, fmt.Sprintf("unknown @owasp ID %q in %s:%d (%s)", u.ID, u.File, u.Line, u.Name))
+	var changed []string
+	for i, f := range disc.catalogFiles {
+		rendered, err := RenderCatalogMarkdown(origContents[f], f, repoRoot, suite.Catalogs[i])
+		if err != nil {
+			return SuiteReport{}, nil, err
+		}
+		if rendered != origContents[f] {
+			if err := os.WriteFile(f, []byte(rendered), 0o644); err != nil {
+				return SuiteReport{}, nil, err
+			}
+			rel, _ := filepath.Rel(repoRoot, f)
+			changed = append(changed, filepath.ToSlash(rel))
 		}
 	}
-	if report.SkippedOnly > 0 {
-		for _, pr := range report.Perspectives {
+
+	if disc.indexFile != "" {
+		rendered, err := RenderIndexMarkdown(origContents[disc.indexFile], disc.indexFile, repoRoot, suite)
+		if err != nil {
+			return SuiteReport{}, nil, err
+		}
+		if rendered != origContents[disc.indexFile] {
+			if err := os.WriteFile(disc.indexFile, []byte(rendered), 0o644); err != nil {
+				return SuiteReport{}, nil, err
+			}
+			rel, _ := filepath.Rel(repoRoot, disc.indexFile)
+			changed = append(changed, filepath.ToSlash(rel))
+		}
+	}
+
+	return suite, changed, nil
+}
+
+// CheckSuite validates all catalogs in docsDir, unknown tags, skipped-only perspectives, doc sync, and min coverage.
+func CheckSuite(repoRoot, docsDir string, opts CheckOptions) (SuiteCheckResult, error) {
+	suite, _, origContents, disc, err := AnalyzeSuite(repoRoot, docsDir)
+	if err != nil {
+		return SuiteCheckResult{}, err
+	}
+
+	res := SuiteCheckResult{Report: suite}
+
+	for _, u := range suite.UnknownTags {
+		res.Reasons = append(res.Reasons, fmt.Sprintf("unknown @owasp ID %q in %s:%d (%s)", u.ID, u.File, u.Line, u.Name))
+	}
+
+	for i, f := range disc.catalogFiles {
+		rep := suite.Catalogs[i]
+		for _, pr := range rep.Perspectives {
 			if pr.Status == StatusSkipped {
-				res.Reasons = append(res.Reasons, fmt.Sprintf("perspective %s is linked only to skipped test(s)", pr.Perspective.ID))
+				res.Reasons = append(res.Reasons, fmt.Sprintf("perspective %s (%s) is linked only to skipped test(s)", pr.Perspective.ID, rep.File))
 			}
 		}
+		rendered, err := RenderCatalogMarkdown(origContents[f], f, repoRoot, rep)
+		if err != nil {
+			return SuiteCheckResult{}, err
+		}
+		if rendered != origContents[f] {
+			rel, _ := filepath.Rel(repoRoot, f)
+			relSlash := filepath.ToSlash(rel)
+			res.OutOfSyncFiles = append(res.OutOfSyncFiles, relSlash)
+			res.Reasons = append(res.Reasons, fmt.Sprintf("%s is out of sync with test annotations; run `go run ./cmd/owasp-cov sync`", relSlash))
+		}
 	}
-	if res.NeedsSync {
-		res.Reasons = append(res.Reasons, fmt.Sprintf("%s is out of sync with test annotations; run `go run ./cmd/owasp-cov sync`", filepath.ToSlash(docPath)))
+
+	if disc.indexFile != "" {
+		rendered, err := RenderIndexMarkdown(origContents[disc.indexFile], disc.indexFile, repoRoot, suite)
+		if err != nil {
+			return SuiteCheckResult{}, err
+		}
+		if rendered != origContents[disc.indexFile] {
+			rel, _ := filepath.Rel(repoRoot, disc.indexFile)
+			relSlash := filepath.ToSlash(rel)
+			res.OutOfSyncFiles = append(res.OutOfSyncFiles, relSlash)
+			res.Reasons = append(res.Reasons, fmt.Sprintf("%s is out of sync; run `go run ./cmd/owasp-cov sync`", relSlash))
+		}
 	}
-	if opts.MinCoverage > 0 && report.CoveragePercent+1e-9 < opts.MinCoverage {
-		res.Reasons = append(res.Reasons, fmt.Sprintf("OWASP coverage %.1f%% is below required minimum %.1f%%", report.CoveragePercent, opts.MinCoverage))
+
+	if opts.MinCoverage > 0 && suite.CoveragePercent+1e-9 < opts.MinCoverage {
+		res.Reasons = append(res.Reasons, fmt.Sprintf("overall OWASP/ASVS coverage %.1f%% is below required minimum %.1f%%", suite.CoveragePercent, opts.MinCoverage))
 	}
 	return res, nil
 }
 
-// FormatSummaryText renders a concise CLI summary report.
-func FormatSummaryText(r Report) string {
+// FormatSuiteText renders a readable CLI summary across all catalogs.
+func FormatSuiteText(s SuiteReport) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "OWASP Coverage: %d/%d (%.1f%%) %s | Uncovered: %d | Skipped-only: %d | N/A: %d\n",
-		r.Covered, r.Applicable, r.CoveragePercent, progressBar(r.CoveragePercent, 10),
-		r.Uncovered, r.SkippedOnly, r.NA)
-	fmt.Fprintf(&b, "Linked Tests:   %d total (Go Unit: %d, Playwright E2E: %d)\n",
-		r.GoTestLinks+r.E2ETestLinks, r.GoTestLinks, r.E2ETestLinks)
-	b.WriteString("\nBy Category:\n")
-	for _, c := range r.Categories {
-		fmt.Fprintf(&b, "  %-3s %-40s %2d/%-2d (%5.1f%%)  uncovered=%d\n",
-			c.Code, truncateStr(c.Title, 40), c.Covered, c.Applicable, c.CoveragePercent, c.Uncovered)
-	}
-	var uncovered []PerspectiveReport
-	for _, pr := range r.Perspectives {
-		if pr.Status == StatusUncovered || pr.Status == StatusSkipped {
-			uncovered = append(uncovered, pr)
-		}
-	}
-	if len(uncovered) > 0 {
-		b.WriteString("\nUncovered / Needs Attention:\n")
-		for _, pr := range uncovered {
-			fmt.Fprintf(&b, "  [%s] (%s) %s\n", pr.Perspective.ID, pr.Perspective.Priority, pr.Perspective.Description)
+	fmt.Fprintf(&b, "Combined Security Coverage: %d/%d (%.1f%%) %s | Total: %d | Uncovered: %d | Skipped-only: %d | N/A: %d\n",
+		s.Covered, s.Applicable, s.CoveragePercent, progressBar(s.CoveragePercent, 10),
+		s.Total, s.Uncovered, s.SkippedOnly, s.NA)
+	fmt.Fprintf(&b, "Linked Test References:     %d total (Go Unit: %d, Playwright E2E: %d)\n",
+		s.GoTestLinks+s.E2ETestLinks, s.GoTestLinks, s.E2ETestLinks)
+
+	for _, rep := range s.Catalogs {
+		b.WriteString("\n")
+		fmt.Fprintf(&b, "== %s (%s) ==\n", rep.Title, rep.File)
+		fmt.Fprintf(&b, "   Coverage: %d/%d (%.1f%%) %s | Total: %d | Uncovered: %d | N/A: %d\n",
+			rep.Covered, rep.Applicable, rep.CoveragePercent, progressBar(rep.CoveragePercent, 10),
+			rep.Total, rep.Uncovered+rep.SkippedOnly, rep.NA)
+		for _, c := range rep.Categories {
+			cov := "  N/A "
+			if c.Applicable > 0 {
+				cov = fmt.Sprintf("%5.1f%%", c.CoveragePercent)
+			}
+			fmt.Fprintf(&b, "   %-3s %-42s %2d/%-2d (%s)  uncovered=%-2d na=%d\n",
+				c.Code, truncateStr(c.Title, 42), c.Covered, c.Applicable, cov, c.Uncovered+c.SkippedOnly, c.NA)
 		}
 	}
 	return b.String()
 }
 
-// FormatJSON marshals a Report as indented JSON.
-func FormatJSON(r Report) (string, error) {
-	data, err := json.MarshalIndent(r, "", "  ")
+// FormatSuiteJSON marshals SuiteReport as indented JSON.
+func FormatSuiteJSON(s SuiteReport) (string, error) {
+	data, err := json.MarshalIndent(s, "", "  ")
 	if err != nil {
 		return "", err
 	}
 	return string(data), nil
 }
 
-func buildSummaryMarkdown(r Report) string {
+func buildCatalogSummaryMarkdown(r Report) string {
 	var b strings.Builder
 	b.WriteString("### カバレッジサマリー (Auto-Generated)\n\n")
-	fmt.Fprintf(&b, "- **総合カバレッジ**: `%d / %d` (**%.1f%%**) `%s`\n",
-		r.Covered, r.Applicable, r.CoveragePercent, progressBar(r.CoveragePercent, 10))
+	fmt.Fprintf(&b, "- **対象内カバレッジ**: `%d / %d` (**%.1f%%**) `%s`（総観点 `%d` 件）\n",
+		r.Covered, r.Applicable, r.CoveragePercent, progressBar(r.CoveragePercent, 10), r.Total)
 	fmt.Fprintf(&b, "- **内訳**: ✅ Covered `%d` / ⬜ Uncovered `%d` / ⚠️ Skipped `%d` / ➖ N/A `%d`\n",
 		r.Covered, r.Uncovered, r.SkippedOnly, r.NA)
-	fmt.Fprintf(&b, "- **自動紐付けテスト数**: `%d` 件（Go Unit: `%d`, Playwright E2E: `%d`）\n\n",
+	if len(r.Priorities) > 0 {
+		parts := make([]string, 0, len(r.Priorities))
+		for _, ps := range r.Priorities {
+			parts = append(parts, fmt.Sprintf("%s `%d/%d`", ps.Priority, ps.Covered, ps.Applicable))
+		}
+		fmt.Fprintf(&b, "- **優先度 / Level 別**: %s\n", strings.Join(parts, " | "))
+	}
+	fmt.Fprintf(&b, "- **自動紐付けテスト参照数**: `%d` 件（Go Unit: `%d`, Playwright E2E: `%d`）\n\n",
 		r.GoTestLinks+r.E2ETestLinks, r.GoTestLinks, r.E2ETestLinks)
 
-	b.WriteString("| OWASP カテゴリ | 対象数 | カバー済み | 未カバー | N/A | カバレッジ |\n")
-	b.WriteString("| --- | ---: | ---: | ---: | ---: | ---: |\n")
+	b.WriteString("| カテゴリ / 章 | 総観点 | 対象数 | カバー済み | 未カバー | N/A | カバレッジ |\n")
+	b.WriteString("| --- | ---: | ---: | ---: | ---: | ---: | ---: |\n")
 	for _, c := range r.Categories {
 		cov := "-"
 		if c.Applicable > 0 {
 			cov = fmt.Sprintf("**%.1f%%**", c.CoveragePercent)
 		}
-		fmt.Fprintf(&b, "| %s - %s | %d | %d | %d | %d | %s |\n",
-			c.Code, c.Title, c.Applicable, c.Covered, c.Uncovered+c.SkippedOnly, c.NA, cov)
-	}
-
-	var uncovered []PerspectiveReport
-	for _, pr := range r.Perspectives {
-		if pr.Status == StatusUncovered || pr.Status == StatusSkipped {
-			uncovered = append(uncovered, pr)
-		}
-	}
-	if len(uncovered) > 0 {
-		b.WriteString("\n#### 未カバー / 要対応観点\n\n")
-		for _, pr := range uncovered {
-			fmt.Fprintf(&b, "- `%s` (%s / %s): %s\n",
-				pr.Perspective.ID, pr.Perspective.Priority, pr.Perspective.Layer, pr.Perspective.Description)
-		}
+		fmt.Fprintf(&b, "| %s - %s | %d | %d | %d | %d | %d | %s |\n",
+			c.Code, c.Title, c.Total, c.Applicable, c.Covered, c.Uncovered+c.SkippedOnly, c.NA, cov)
 	}
 	return strings.TrimRight(b.String(), "\n")
 }
@@ -833,47 +1116,6 @@ func formatLinkedTestsCell(refs []TestRef, docDir, repoRoot string) string {
 		parts = append(parts, link)
 	}
 	return strings.Join(parts, "<br>")
-}
-
-func parsePlaywrightTestLine(rawLine string) (modifier string, title string, ok bool) {
-	loc := rePlaywrightCall.FindStringSubmatchIndex(rawLine)
-	if loc == nil {
-		return "", "", false
-	}
-	if loc[2] >= 0 && loc[3] >= 0 {
-		modifier = rawLine[loc[2]:loc[3]]
-	}
-	rest := rawLine[loc[1]:]
-	if len(rest) < 2 {
-		return "", "", false
-	}
-	quote := rest[0]
-	if quote != '\'' && quote != '"' && quote != '`' {
-		return "", "", false
-	}
-	var b strings.Builder
-	escaped := false
-	for i := 1; i < len(rest); i++ {
-		ch := rest[i]
-		if escaped {
-			b.WriteByte(ch)
-			escaped = false
-			continue
-		}
-		if ch == '\\' {
-			escaped = true
-			continue
-		}
-		if ch == quote {
-			t := strings.TrimSpace(b.String())
-			if t == "" {
-				return "", "", false
-			}
-			return modifier, t, true
-		}
-		b.WriteByte(ch)
-	}
-	return "", "", false
 }
 
 func splitMarkdownRow(line string) []string {

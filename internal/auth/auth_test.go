@@ -11,7 +11,7 @@ import (
 	"github.com/elda27/vibe-planet/internal/config"
 )
 
-// @owasp OWASP-A02-01
+// @owasp OWASP-A04-01, ASVS-V06-04, ASVS-V11-04
 func TestArgon2idPasswordHashing(t *testing.T) {
 	if _, err := HashPassword("short"); err == nil {
 		t.Fatal("expected short password to be rejected")
@@ -28,7 +28,7 @@ func TestArgon2idPasswordHashing(t *testing.T) {
 	}
 }
 
-// @owasp OWASP-A04-01
+// @owasp OWASP-A06-01, ASVS-V02-08
 func TestRateLimiter(t *testing.T) {
 	rl := NewRateLimiter()
 	for i := 0; i < 3; i++ {
@@ -44,7 +44,7 @@ func TestRateLimiter(t *testing.T) {
 	}
 }
 
-// @owasp OWASP-A01-08, OWASP-A05-01
+// @owasp OWASP-A01-12, OWASP-A02-01, ASVS-V03-03, ASVS-V03-04, ASVS-V03-05
 func TestSecurityHeadersAndCSRF(t *testing.T) {
 	h := SecurityHeaders(true)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
@@ -78,7 +78,7 @@ func TestSecurityHeadersAndCSRF(t *testing.T) {
 	}
 }
 
-// @owasp OWASP-A04-03
+// @owasp OWASP-A06-03, ASVS-V04-04
 func TestClientIPTrustedProxiesAndSpoofing(t *testing.T) {
 	svc := &Service{
 		trustedProxies: parseTrustedProxies([]string{"10.0.0.0/8", "127.0.0.1/32"}),
@@ -111,7 +111,7 @@ func TestClientIPTrustedProxiesAndSpoofing(t *testing.T) {
 	}
 }
 
-// @owasp OWASP-A04-01
+// @owasp OWASP-A06-01, ASVS-V02-08
 func TestRateLimiterPrunesExpiredBuckets(t *testing.T) {
 	rl := NewRateLimiter()
 	for i := 0; i < 50; i++ {
@@ -127,7 +127,7 @@ func TestRateLimiterPrunesExpiredBuckets(t *testing.T) {
 	}
 }
 
-// @owasp OWASP-A10-01
+// @owasp OWASP-A01-15, ASVS-V12-02, ASVS-V13-01
 func TestOIDCSSRFValidation(t *testing.T) {
 	blocked := []string{
 		"http://sso.example.com",
@@ -158,7 +158,7 @@ func TestOIDCSSRFValidation(t *testing.T) {
 	}
 }
 
-// @owasp OWASP-A05-01
+// @owasp OWASP-A02-01, ASVS-V03-01, ASVS-V03-03, ASVS-V03-04
 func TestSecurityHeadersHTTPvsHTTPS(t *testing.T) {
 	noop := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
@@ -187,7 +187,7 @@ func TestSecurityHeadersHTTPvsHTTPS(t *testing.T) {
 	}
 }
 
-// @owasp OWASP-A01-08
+// @owasp OWASP-A01-12, OWASP-A10-03, ASVS-V03-05
 func TestCSRFValidSameOriginEdgeCases(t *testing.T) {
 	svc := &Service{cfg: config.ServerConfig{BaseURL: "https://vibe-planet.example.com"}}
 
@@ -266,7 +266,7 @@ func TestCSRFValidSameOriginEdgeCases(t *testing.T) {
 	}
 }
 
-// @owasp OWASP-A02-01
+// @owasp OWASP-A04-01, OWASP-A10-03, ASVS-V06-04
 func TestVerifyPasswordRejectsMalformedHashes(t *testing.T) {
 	malformed := []string{
 		"",
@@ -283,7 +283,7 @@ func TestVerifyPasswordRejectsMalformedHashes(t *testing.T) {
 	}
 }
 
-// @owasp OWASP-A03-02
+// @owasp OWASP-A05-04, ASVS-V02-01
 func TestUsernameValidationRejectsInjectionAndTraversal(t *testing.T) {
 	invalid := []string{
 		"",

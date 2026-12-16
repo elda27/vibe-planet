@@ -14,7 +14,7 @@ import (
 	"github.com/elda27/vibe-planet/internal/store"
 )
 
-// @owasp OWASP-A01-01
+// @owasp OWASP-A01-01, OWASP-A10-01, ASVS-V04-01, ASVS-V08-01
 func TestUnauthenticatedRequestsRejectedAcrossProtectedEndpoints(t *testing.T) {
 	srv := newTestServer(t)
 	h := srv.Handler()
@@ -141,7 +141,7 @@ func TestUnauthenticatedRequestsRejectedAcrossProtectedEndpoints(t *testing.T) {
 	}
 }
 
-// @owasp OWASP-A07-02
+// @owasp OWASP-A07-03, OWASP-A10-01, ASVS-V04-07
 func TestAgentCryptographicEndpointsRequireMTLSOrPoP(t *testing.T) {
 	srv := newTestServer(t)
 
@@ -210,7 +210,7 @@ func TestAgentCryptographicEndpointsRequireMTLSOrPoP(t *testing.T) {
 	}
 }
 
-// @owasp OWASP-A01-06, OWASP-A01-07
+// @owasp OWASP-A01-08, OWASP-A01-09, ASVS-V04-03, ASVS-V08-09
 func TestAgentRelayGuardBlocksPathTraversalAndAllUserRoutes(t *testing.T) {
 	srv := newTestServer(t)
 	h := srv.Handler()
@@ -289,7 +289,7 @@ func TestAgentRelayGuardBlocksPathTraversalAndAllUserRoutes(t *testing.T) {
 	}
 }
 
-// @owasp OWASP-A01-08, OWASP-A05-02
+// @owasp OWASP-A01-12, OWASP-A02-02, ASVS-V03-05, ASVS-V06-12, ASVS-V13-06
 func TestPublicAuthEndpointGuardsAndCSRF(t *testing.T) {
 	srv := newTestServer(t)
 	h := srv.Handler()
@@ -356,7 +356,7 @@ func TestPublicAuthEndpointGuardsAndCSRF(t *testing.T) {
 	}
 }
 
-// @owasp OWASP-A05-01
+// @owasp OWASP-A02-01, ASVS-V03-01, ASVS-V03-03, ASVS-V03-04
 func TestSecurityHeadersPresentOnMainAndAgentHandlers(t *testing.T) {
 	srv := newTestServer(t)
 
@@ -395,7 +395,7 @@ func TestSecurityHeadersPresentOnMainAndAgentHandlers(t *testing.T) {
 	}
 }
 
-// @owasp OWASP-A01-07, OWASP-A05-03
+// @owasp OWASP-A01-09, OWASP-A10-02, ASVS-V04-01, ASVS-V05-07, ASVS-V16-05
 func TestSPAHandlerBlocksTraversalAndUnknownAPIPathsReturn404JSON(t *testing.T) {
 	srv := newTestServer(t)
 	webDir := t.TempDir()
@@ -425,7 +425,7 @@ func TestSPAHandlerBlocksTraversalAndUnknownAPIPathsReturn404JSON(t *testing.T) 
 	}
 }
 
-// @owasp OWASP-A01-05
+// @owasp OWASP-A01-07, ASVS-V08-06
 func TestMCPScopeEnforcement(t *testing.T) {
 	srv := newTestServer(t)
 
@@ -482,7 +482,7 @@ func TestMCPScopeEnforcement(t *testing.T) {
 	}
 }
 
-// @owasp OWASP-A01-05, OWASP-A09-01
+// @owasp OWASP-A01-05, OWASP-A01-06, OWASP-A09-01, ASVS-V05-08, ASVS-V08-02, ASVS-V08-03, ASVS-V16-04
 func TestAuthedRouteTableInteractiveAndPATScopeEnforcement(t *testing.T) {
 	srv := newTestServer(t)
 	authed := srv.authedMux()
@@ -705,7 +705,7 @@ func TestAuthedRouteTableInteractiveAndPATScopeEnforcement(t *testing.T) {
 	}
 }
 
-// @owasp OWASP-A01-04
+// @owasp OWASP-A01-04, ASVS-V08-04
 func TestServerSettingsAdminRBACThroughRouter(t *testing.T) {
 	srv := newTestServer(t)
 	authed := srv.authedMux()

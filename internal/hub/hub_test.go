@@ -7,7 +7,7 @@ import (
 	vpcrypto "github.com/elda27/vibe-planet/internal/crypto"
 )
 
-// @owasp OWASP-A01-03
+// @owasp OWASP-A01-03, ASVS-V08-07
 func TestStrictUserIsolationBrokers(t *testing.T) {
 	eb := NewEventBroker()
 	aliceCh, cancelAlice := eb.Subscribe("user-alice")
@@ -60,7 +60,7 @@ func TestStrictUserIsolationBrokers(t *testing.T) {
 	}
 }
 
-// @owasp OWASP-A07-02
+// @owasp OWASP-A07-03, ASVS-V06-10
 func TestPoPChallengeAndTicketSingleUse(t *testing.T) {
 	h := NewHub(nil)
 	cid, nonce, err := h.IssuePoPChallenge()
