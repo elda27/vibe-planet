@@ -16,7 +16,7 @@
 - **対象内カバレッジ**: `62 / 115` (**53.9%**) `█████░░░░░`（総観点 `124` 件）
 - **内訳**: ✅ Covered `62` / ⬜ Uncovered `53` / ⚠️ Skipped `0` / ➖ N/A `9`
 - **優先度 / Level 別**: L1 `45/65` | L2 `17/40` | L3 `0/10`
-- **自動紐付けテスト参照数**: `110` 件（Go Unit: `102`, Playwright E2E: `8`）
+- **自動紐付けテスト参照数**: `111` 件（Go Unit: `103`, Playwright E2E: `8`）
 
 | カテゴリ / 章 | 総観点 | 対象数 | カバー済み | 未カバー | N/A | カバレッジ |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -48,7 +48,7 @@
 | ID | ASVS v5.0 元観点 (Ref) | Vibe Planet スコープ | ブレークダウンしたテスト項目 | ASVS Level | ステータス | 対応ユニット/E2Eテスト (Auto) |
 | --- | --- | --- | --- | --- | --- | --- |
 | `ASVS-V01-01` | V1.2 Injection Prevention: SQL インジェクション防御（パラメータ化クエリ） | `server / store` | ストア層の全 DB クエリが `pgx` プレースホルダ (`$1`...) を使用し、ユーザー入力の文字列結合 SQL が存在しないこと | L1 | ⬜ Uncovered | - |
-| `ASVS-V01-02` | V1.2 Injection Prevention: シェルコマンドエスケープ | `server / workspace-api` | シェルコマンド構築時の単一引用符エスケープ (`shellSingleQuote`) が `$(...)`・バッククォート・シングルクォートを無害化すること | L1 | ✅ Covered | [`TestServiceRejectsUnsafeInputAndEscapesConfig`](../../internal/agent/service_test.go#L283)<br>[`TestShellSingleQuoteAndAttachmentMIMEAllowlist`](../../internal/api/security_test.go#L201) |
+| `ASVS-V01-02` | V1.2 Injection Prevention: シェルコマンドエスケープ | `server / workspace-api` | シェルコマンド構築時の単一引用符エスケープ (`shellSingleQuote`) が `$(...)`・バッククォート・シングルクォートを無害化すること | L1 | ✅ Covered | [`TestServiceRejectsUnsafeInputAndEscapesConfig`](../../internal/agent/service_test.go#L283)<br>[`TestBuildEnrollmentCommands`](../../internal/api/agent_enrollment_test.go#L9)<br>[`TestShellSingleQuoteAndAttachmentMIMEAllowlist`](../../internal/api/security_test.go#L201) |
 | `ASVS-V01-03` | V1.2 Injection Prevention: AI プロバイダ CLI 引数インジェクション防御 | `agent / provider-runner` | プロバイダ起動コマンドでフラグ形式モデル名 (`--dangerously-...`) が除去され、プロンプト前に `--` セパレータが挿入されること | L1 | ✅ Covered | [`TestSanitizeModelNameAndBuildProviderCommandModels`](../../internal/agent/models_test.go#L256)<br>[`TestAgentSecurityHardening`](../../internal/agent/sandbox_test.go#L224) |
 | `ASVS-V01-04` | V1.2 Injection Prevention: Git Worktree / Apply / Revert 引数・パスインジェクション防御 | `agent / worktree-git` | `CreateWorktree` のフラグ形式 `BaseBranch` や `GitApply`/`GitRevert` の `--option`・絶対パス・`../` が拒否されること | L1 | ✅ Covered | [`TestGitApplyAndRevertRejectUnsafePaths`](../../internal/agent/review_git_test.go#L230)<br>[`TestAgentSecurityHardening`](../../internal/agent/sandbox_test.go#L224) |
 | `ASVS-V01-05` | V1.2 Injection Prevention: URL・クエリパラメータの安全なエンコード | `cli / client` | `vibe-planet-cli` の `project_id` クエリや `task_id` パス組み立てで URL エスケープとパスインジェクション検証が行われること | L1 | ⬜ Uncovered | - |

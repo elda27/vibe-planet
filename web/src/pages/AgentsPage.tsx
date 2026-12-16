@@ -52,9 +52,10 @@ export function AgentsPage({ agents, releases, serverVersion, authConfig, onRefr
   const [enrollResult, setEnrollResult] = useState<{
     token: string;
     command: string;
+    daemon_command?: string;
     mtls_endpoint: string;
   } | null>(null);
-  const [copied, setCopied] = useState(false);
+  const [copiedKey, setCopiedKey] = useState<'foreground' | 'daemon' | null>(null);
   const [notice, setNotice] = useState('');
   const [noticeKind, setNoticeKind] = useState<'info' | 'success' | 'error'>('info');
   const [busy, setBusy] = useState(false);
@@ -303,11 +304,16 @@ export function AgentsPage({ agents, releases, serverVersion, authConfig, onRefr
     onRefresh();
   };
 
-  const copyCommand = async (text: string) => {
+  const copyCommand = async (key: 'foreground' | 'daemon', text: string) => {
     await navigator.clipboard.writeText(text);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 2000);
+    setCopiedKey(key);
+    setTimeout(() => setCopiedKey((cur) => (cur === key ? null : cur)), 2000);
   };
+
+  const derivedDaemonCommand = enrollResult
+    ? enrollResult.daemon_command ||
+      enrollResult.command.replace(/&&\s*vibe-planet-agent run\s*$/, '&& vibe-planet-agent service install')
+    : '';
 
   const outdatedOnlineAgents = agents.filter((a) => a.status === 'online' && a.update_available);
 
@@ -408,6 +414,7 @@ export function AgentsPage({ agents, releases, serverVersion, authConfig, onRefr
           <button
             onClick={() => {
               setEnrollResult(null);
+              setCopiedKey(null);
               setShowEnroll(true);
             }}
             className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium shadow-lg shadow-indigo-900/30"
@@ -634,7 +641,7 @@ export function AgentsPage({ agents, releases, serverVersion, authConfig, onRefr
         <div className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4" onClick={() => setShowEnroll(false)}>
           <div
             onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-xl bg-slate-900 border border-slate-700 rounded-2xl p-6 space-y-4"
+            className={`w-full ${enrollResult ? 'max-w-3xl' : 'max-w-xl'} bg-slate-900 border border-slate-700 rounded-2xl p-6 space-y-4`}
           >
             <div className="flex items-center justify-between">
               <h3 className="text-base font-semibold text-white">Pair New Agent (Zero-Friction mTLS)</h3>
@@ -703,20 +710,84 @@ export function AgentsPage({ agents, releases, serverVersion, authConfig, onRefr
             ) : (
               <div className="space-y-3">
                 <div className="p-3 rounded-lg bg-emerald-500/10 border border-emerald-500/30 text-emerald-200 text-xs">
-                  One-time enrollment token generated! Run this command on your machine — certificates are issued and
-                  rotated automatically:
+                  One-time enrollment token generated! Choose either foreground or daemon (OS service) mode and run it
+                  on your machine — certificates are issued and rotated automatically:
                 </div>
-                <div className="relative">
-                  <pre className="p-3 pr-12 rounded-lg bg-slate-950 border border-slate-800 text-xs font-mono text-indigo-200 overflow-x-auto whitespace-pre-wrap break-all">
-                    {enrollResult.command}
-                  </pre>
-                  <button
-                    onClick={() => copyCommand(enrollResult.command)}
-                    className="absolute top-2 right-2 p-1.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-200"
-                    title="Copy command"
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                  <div
+                    data-testid="enroll-command-foreground"
+                    className="flex flex-col rounded-xl bg-slate-950/70 border border-slate-800 p-3 space-y-2"
                   >
-                    {copied ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
-                  </button>
+                    <div className="flex items-start justify-between gap-2">
+                      <div>
+                        <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-100">
+                          <Terminal className="w-3.5 h-3.5 text-slate-400" />
+                          <span>Foreground (Non-Daemon)</span>
+                        </div>
+                        <p className="text-[11px] text-slate-400 mt-0.5">
+                          Runs attached to the current terminal session.
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => copyCommand('foreground', enrollResult.command)}
+                        className="shrink-0 inline-flex items-center gap-1 px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 text-[11px]"
+                        aria-label="Copy foreground command"
+                        title="Copy foreground command"
+                      >
+                        {copiedKey === 'foreground' ? (
+                          <Check className="w-3.5 h-3.5 text-emerald-400" />
+                        ) : (
+                          <Copy className="w-3.5 h-3.5" />
+                        )}
+                        <span>{copiedKey === 'foreground' ? 'Copied' : 'Copy'}</span>
+                      </button>
+                    </div>
+                    <pre className="flex-1 p-2.5 rounded-lg bg-slate-950 border border-slate-800/80 text-[11px] font-mono text-indigo-200 overflow-x-auto whitespace-pre-wrap break-all">
+                      {enrollResult.command}
+                    </pre>
+                  </div>
+
+                  <div
+                    data-testid="enroll-command-daemon"
+                    className="flex flex-col rounded-xl bg-indigo-950/20 border border-indigo-500/40 p-3 space-y-2"
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div>
+                        <div className="flex flex-wrap items-center gap-1.5 text-xs font-semibold text-white">
+                          <Cpu className="w-3.5 h-3.5 text-indigo-300" />
+                          <span>Daemon (OS Service)</span>
+                          <span className="text-[10px] px-1.5 py-0.5 rounded bg-indigo-500/20 border border-indigo-400/30 text-indigo-200 font-normal">
+                            Recommended
+                          </span>
+                        </div>
+                        <p className="text-[11px] text-slate-400 mt-0.5">
+                          Installs &amp; starts via <span className="font-mono text-slate-300">systemd</span> (Linux) or{' '}
+                          <span className="font-mono text-slate-300">launchd</span> (macOS).
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => copyCommand('daemon', derivedDaemonCommand)}
+                        className="shrink-0 inline-flex items-center gap-1 px-2 py-1 rounded bg-indigo-600 hover:bg-indigo-500 text-white text-[11px]"
+                        aria-label="Copy daemon command"
+                        title="Copy daemon command"
+                      >
+                        {copiedKey === 'daemon' ? (
+                          <Check className="w-3.5 h-3.5 text-emerald-200" />
+                        ) : (
+                          <Copy className="w-3.5 h-3.5" />
+                        )}
+                        <span>{copiedKey === 'daemon' ? 'Copied' : 'Copy'}</span>
+                      </button>
+                    </div>
+                    <pre className="flex-1 p-2.5 rounded-lg bg-slate-950 border border-indigo-500/30 text-[11px] font-mono text-indigo-200 overflow-x-auto whitespace-pre-wrap break-all">
+                      {derivedDaemonCommand}
+                    </pre>
+                    <div className="text-[10px] text-slate-400">
+                      Manage later: <span className="font-mono text-slate-300">vibe-planet-agent service status | stop | uninstall</span>
+                    </div>
+                  </div>
                 </div>
                 <div className="text-[11px] text-slate-400">
                   Direct mTLS endpoint: <span className="font-mono text-slate-200">{enrollResult.mtls_endpoint}</span>{' '}

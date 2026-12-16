@@ -40,6 +40,12 @@ func sanitizeAgentName(raw string) string {
 	return s
 }
 
+func buildEnrollmentCommands(relayURL, mtlsURL, caSHA, name, rawTok string) (foregroundCmd, daemonCmd string) {
+	enrollCmd := fmt.Sprintf("vibe-planet-agent enroll --server %s --mtls-server %s --ca-sha256 %s --name %s --token %s",
+		shellSingleQuote(relayURL), shellSingleQuote(mtlsURL), caSHA, shellSingleQuote(name), rawTok)
+	return enrollCmd + " && vibe-planet-agent run", enrollCmd + " && vibe-planet-agent service install"
+}
+
 // handleCreateEnrollmentToken generates a one-time short-lived enrollment token and
 // zero-friction copy-pasteable pairing commands for the user's machine.
 func (s *Server) handleCreateEnrollmentToken(w http.ResponseWriter, r *http.Request) {
@@ -82,17 +88,17 @@ func (s *Server) handleCreateEnrollmentToken(w http.ResponseWriter, r *http.Requ
 	}
 	caSHA := s.ca.FingerprintSHA256()
 
-	cmd := fmt.Sprintf("vibe-planet-agent enroll --server %s --mtls-server %s --ca-sha256 %s --name %s --token %s && vibe-planet-agent run",
-		shellSingleQuote(relayURL), shellSingleQuote(s.cfg.MTLSPublicURL), caSHA, shellSingleQuote(name), rawTok)
+	cmd, daemonCmd := buildEnrollmentCommands(relayURL, s.cfg.MTLSPublicURL, caSHA, name, rawTok)
 
 	writeJSON(w, http.StatusCreated, map[string]any{
-		"enrollment":    rec,
-		"token":         rawTok,
-		"command":       cmd,
-		"mtls_endpoint": s.cfg.MTLSPublicURL,
-		"server_url":    relayURL,
-		"ca_sha256":     caSHA,
-		"ca_algorithm":  s.ca.AlgorithmName(),
+		"enrollment":     rec,
+		"token":          rawTok,
+		"command":        cmd,
+		"daemon_command": daemonCmd,
+		"mtls_endpoint":  s.cfg.MTLSPublicURL,
+		"server_url":     relayURL,
+		"ca_sha256":      caSHA,
+		"ca_algorithm":   s.ca.AlgorithmName(),
 	})
 }
 

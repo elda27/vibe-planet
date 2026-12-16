@@ -12,7 +12,7 @@
 - **対象内カバレッジ**: `41 / 67` (**61.2%**) `██████░░░░`（総観点 `68` 件）
 - **内訳**: ✅ Covered `41` / ⬜ Uncovered `26` / ⚠️ Skipped `0` / ➖ N/A `1`
 - **優先度 / Level 別**: Critical `19/23` | High `15/31` | Medium `7/12` | Low `0/1`
-- **自動紐付けテスト参照数**: `96` 件（Go Unit: `89`, Playwright E2E: `7`）
+- **自動紐付けテスト参照数**: `97` 件（Go Unit: `90`, Playwright E2E: `7`）
 
 | カテゴリ / 章 | 総観点 | 対象数 | カバー済み | 未カバー | N/A | カバレッジ |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -90,7 +90,7 @@
 | ID | OWASP 元観点 (Ref) | Vibe Planet スコープ | ブレークダウンしたテスト項目 | 優先度 | ステータス | 対応ユニット/E2Eテスト (Auto) |
 | --- | --- | --- | --- | --- | --- | --- |
 | `OWASP-A05-01` | A05 / CWE-89: SQL インジェクション防止（パラメータ化クエリ） | `server / store` | 全 DB クエリが `pgx` パラメータバインド (`$1`...) を徹底し、文字列結合による動的 SQL 構築が存在しないこと | Critical | ⬜ Uncovered | - |
-| `OWASP-A05-02` | A05 / CWE-78 / CWE-88: シェル・AI プロバイダ CLI 引数インジェクション防止 | `server / workspace-api`, `agent / provider-runner` | `shellSingleQuote` によるメタ文字無害化、フラグ形式モデル名の除去、プロンプト前 `--` セパレータ挿入が機能すること | Critical | ✅ Covered | [`TestSanitizeModelNameAndBuildProviderCommandModels`](../../internal/agent/models_test.go#L256)<br>[`TestAgentSecurityHardening`](../../internal/agent/sandbox_test.go#L224)<br>[`TestServiceRejectsUnsafeInputAndEscapesConfig`](../../internal/agent/service_test.go#L283)<br>[`TestShellSingleQuoteAndAttachmentMIMEAllowlist`](../../internal/api/security_test.go#L201) |
+| `OWASP-A05-02` | A05 / CWE-78 / CWE-88: シェル・AI プロバイダ CLI 引数インジェクション防止 | `server / workspace-api`, `agent / provider-runner` | `shellSingleQuote` によるメタ文字無害化、フラグ形式モデル名の除去、プロンプト前 `--` セパレータ挿入が機能すること | Critical | ✅ Covered | [`TestSanitizeModelNameAndBuildProviderCommandModels`](../../internal/agent/models_test.go#L256)<br>[`TestAgentSecurityHardening`](../../internal/agent/sandbox_test.go#L224)<br>[`TestServiceRejectsUnsafeInputAndEscapesConfig`](../../internal/agent/service_test.go#L283)<br>[`TestBuildEnrollmentCommands`](../../internal/api/agent_enrollment_test.go#L9)<br>[`TestShellSingleQuoteAndAttachmentMIMEAllowlist`](../../internal/api/security_test.go#L201) |
 | `OWASP-A05-03` | A05 / CWE-88: Git Worktree / Apply / Revert のブランチ・パス引数インジェクション防止 | `agent / worktree-git` | `CreateWorktree` の悪意ある `WorkspaceID`/`BaseBranch` (`--output=...`) および `GitApply`/`GitRevert` の `--option`/`../` が拒否されること | Critical | ✅ Covered | [`TestGitApplyAndRevertRejectUnsafePaths`](../../internal/agent/review_git_test.go#L230)<br>[`TestAgentSecurityHardening`](../../internal/agent/sandbox_test.go#L224) |
 | `OWASP-A05-04` | A05 / CWE-20: ユーザー名・CEL 式・CLI クエリ/パス入力のバリデーション | `server / auth`, `server / kanban-api`, `cli / client` | ユーザー名の SQLi/XSS/トラバーサル文字列・不正 CEL 式・未エスケープ CLI 引数が拒否/無害化されること | High | ✅ Covered | [`TestKanbanWorkspaceCRUDAndCELValidation`](../../internal/api/kanban_workspace_test.go#L15)<br>[`TestUsernameValidationRejectsInjectionAndTraversal`](../../internal/auth/auth_test.go#L287) |
 | `OWASP-A05-05` | A05 / CWE-79: Chat Markdown・SVG 添付・`auth_error` の XSS 防御 | `web / chat-ui`, `web / auth-ui`, `server / workspace-api` | Markdown `<script>`/`onerror`/`javascript:` 無害化、`noopener noreferrer` 強制、SVG プレビュー遮断、`auth_error` XSS 防止が機能すること | Critical | ✅ Covered | [`TestShellSingleQuoteAndAttachmentMIMEAllowlist`](../../internal/api/security_test.go#L201)<br>[`E2E: hides self-registration when disabled and safely handles auth_error query parameter`](../../web/e2e/security.spec.ts#L67)<br>[`E2E: sanitizes XSS payloads and enforces noopener noreferrer on external links in Chat Markdown`](../../web/e2e/security.spec.ts#L241) |
