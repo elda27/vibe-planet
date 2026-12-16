@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -30,12 +30,18 @@ import { isPathInsideRepo, matchTouchedFilesForRepo, normalizePosixPath } from '
 import { CodeDiffModal } from './CodeDiffViewer';
 
 interface Props {
+  /** Unique key identifying the active conversation so per-session UI state resets cleanly. */
+  sessionKey?: string;
   agentId?: string;
   workDir?: string;
   /** Write-only file paths inferred from conversation tool calls. */
   inferredWriteFiles?: string[];
   /** Deduplicated parent directory paths of inferredWriteFiles for repository resolution. */
   inferredWriteDirs?: string[];
+  /** True while the active conversation is executing (running / waiting_permission / pending / queued). */
+  isRunning?: boolean;
+  /** True while initial conversation events are still loading. */
+  eventsLoading?: boolean;
   /** Incrementing signal (e.g. when a session finishes) triggers a background refresh. */
   refreshSignal?: number;
   onOpenReviewSettings?: () => void;
@@ -73,22 +79,26 @@ function repoBaseName(path: string): string {
 const EMPTY_STRING_ARRAY: string[] = [];
 
 export function ChatReviewPanel({
+  sessionKey = '',
   agentId,
   workDir,
   inferredWriteFiles = EMPTY_STRING_ARRAY,
   inferredWriteDirs = EMPTY_STRING_ARRAY,
+  isRunning = false,
+  eventsLoading = false,
   refreshSignal = 0,
   onOpenReviewSettings,
 }: Props) {
   const [repos, setRepos] = useState<GitReviewChangesResult[]>([]);
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
-  const [expanded, setExpanded] = useState(true);
+  const [expandedOverride, setExpandedOverride] = useState<boolean | null>(null);
   const [scopeFilter, setScopeFilter] = useState<'session' | 'all'>('session');
   const [reviewSettings, setReviewSettings] = useState<UserReviewSettings | null>(null);
   const [busyKey, setBusyKey] = useState<string>('');
   const [confirmRevertKey, setConfirmRevertKey] = useState<string | null>(null);
   const [diffModal, setDiffModal] = useState<{ repoKey: string; path: string } | null>(null);
+  const lastRefreshSignalRef = useRef(refreshSignal);
 
   const [notice, setNotice] = useState<{
     tone: 'success' | 'warning' | 'error';
@@ -103,8 +113,15 @@ export function ChatReviewPanel({
     [inferredDirsKey]
   );
 
+  const hasInferredWrites = inferredWriteFiles.length > 0;
+  // Do not fetch or display unrelated working-tree diffs while events are still loading
+  // or while a session is actively running with zero file writes yet.
+  const suppressInspect = eventsLoading || (isRunning && !hasInferredWrites);
+
   const canInspect = Boolean(
-    agentId && (trimmedWorkDir.startsWith('/') || stableInferredDirs.some((d) => d.startsWith('/')))
+    !suppressInspect &&
+      agentId &&
+      (trimmedWorkDir.startsWith('/') || stableInferredDirs.some((d) => d.startsWith('/')))
   );
 
   const loadSettings = useCallback(async () => {
@@ -211,16 +228,24 @@ export function ChatReviewPanel({
     setDiffModal(null);
     setConfirmRevertKey(null);
     setLoadError(null);
+    setExpandedOverride(null);
+    setScopeFilter('session');
+  }, [sessionKey, agentId, trimmedWorkDir]);
+
+  useEffect(() => {
+    lastRefreshSignalRef.current = refreshSignal;
     if (!canInspect) {
       setRepos([]);
+      setLoadError(null);
       return;
     }
     loadSettings();
     loadChanges(false);
-  }, [agentId, trimmedWorkDir, canInspect, loadSettings, loadChanges]);
+  }, [sessionKey, canInspect, loadSettings, loadChanges]);
 
   useEffect(() => {
-    if (!canInspect || refreshSignal === 0) return;
+    if (!canInspect || refreshSignal === lastRefreshSignalRef.current) return;
+    lastRefreshSignalRef.current = refreshSignal;
     loadChanges(true);
   }, [refreshSignal, canInspect, loadChanges]);
 
@@ -253,7 +278,11 @@ export function ChatReviewPanel({
       };
     });
 
-    const hasSessionFocus = totalTouchedFiles > 0 && totalTouchedFiles < totalAllFiles;
+    const hasSessionTouched = totalTouchedFiles > 0;
+    const hasUnrelatedRemaining = totalAllFiles > 0 && totalTouchedFiles < totalAllFiles;
+    const hasSessionFocus =
+      (hasSessionTouched && hasUnrelatedRemaining) ||
+      (hasInferredWrites && totalAllFiles > 0 && !hasSessionTouched);
     const effectiveScope: 'session' | 'all' = hasSessionFocus ? scopeFilter : 'all';
 
     const sections: RepoReviewSection[] = rawSections
@@ -302,12 +331,18 @@ export function ChatReviewPanel({
       hasSessionFocus,
       effectiveScope,
     };
-  }, [repos, trimmedWorkDir, inferredWriteFiles, scopeFilter]);
+  }, [repos, trimmedWorkDir, inferredWriteFiles, hasInferredWrites, scopeFilter]);
 
   const autoCommit = Boolean(reviewSettings?.auto_commit_on_apply);
   const { sections, totalVisibleFiles, totalAdds, totalDels, totalBlocked, hasSessionFocus, effectiveScope } =
     repoAnalysis;
   const isMultiRepo = sections.length > 1;
+  // Auto-expand only when this conversation actually touched dirty files and is idle.
+  // Unattributed working-tree changes start collapsed into a single compact bar.
+  const defaultExpanded = !isRunning && repoAnalysis.totalTouchedFiles > 0;
+  const expanded = expandedOverride !== null ? expandedOverride : defaultExpanded;
+  const isUnattributedWorkingTree = totalVisibleFiles > 0 && repoAnalysis.totalTouchedFiles === 0;
+  const panelTitle = isUnattributedWorkingTree ? 'ワークツリー変更' : '編集レビュー';
 
   const runApply = async (targetWorkDir: string, paths: string[], key: string, repoLabel?: string) => {
     if (!agentId || !targetWorkDir || paths.length === 0) return;
@@ -660,25 +695,52 @@ export function ChatReviewPanel({
     <>
       <div
         data-testid="chat-review-panel"
-        className="shrink-0 border-t border-slate-800/90 bg-slate-900/75 px-2.5 sm:px-4 py-2"
+        className={`shrink-0 border-t border-slate-800/90 bg-slate-900/75 px-2.5 sm:px-4 ${
+          expanded ? 'py-2' : 'py-1.5'
+        }`}
       >
         <div className="max-w-4xl mx-auto space-y-2">
           {/* Header Row */}
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex flex-wrap items-center gap-2 min-w-0">
+          <div
+            className={`flex items-center justify-between gap-2 ${
+              expanded ? 'flex-wrap' : 'flex-nowrap'
+            }`}
+          >
+            <div
+              className={`flex items-center gap-1.5 sm:gap-2 min-w-0 ${
+                expanded ? 'flex-wrap' : 'flex-nowrap flex-1 overflow-hidden'
+              }`}
+            >
               <button
                 type="button"
-                onClick={() => setExpanded((v) => !v)}
-                className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-100 hover:text-white transition"
+                data-testid="review-panel-toggle"
+                aria-expanded={expanded}
+                onClick={() => setExpandedOverride(!expanded)}
+                title={
+                  isUnattributedWorkingTree
+                    ? 'この会話の書き込み操作とは別に、ワークツリーに未反映の変更があります（クリックで展開）'
+                    : undefined
+                }
+                className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-100 hover:text-white transition shrink-0"
               >
                 {expanded ? (
                   <ChevronDown className="w-3.5 h-3.5 text-slate-400" />
                 ) : (
                   <ChevronRight className="w-3.5 h-3.5 text-slate-400" />
                 )}
-                <FileDiff className="w-3.5 h-3.5 text-indigo-400" />
-                <span>編集レビュー</span>
-                <span className="px-1.5 py-0.2 rounded-full bg-indigo-500/20 border border-indigo-500/35 text-indigo-200 text-[10px] font-mono">
+                <FileDiff
+                  className={`w-3.5 h-3.5 ${
+                    isUnattributedWorkingTree ? 'text-slate-400' : 'text-indigo-400'
+                  }`}
+                />
+                <span>{panelTitle}</span>
+                <span
+                  className={`px-1.5 py-0.2 rounded-full border text-[10px] font-mono ${
+                    isUnattributedWorkingTree
+                      ? 'bg-slate-800/80 border-slate-700 text-slate-300'
+                      : 'bg-indigo-500/20 border-indigo-500/35 text-indigo-200'
+                  }`}
+                >
                   {totalVisibleFiles}
                 </span>
               </button>
@@ -686,7 +748,7 @@ export function ChatReviewPanel({
               {isMultiRepo ? (
                 <span
                   data-testid="review-multi-repo-badge"
-                  className="inline-flex items-center gap-1 text-[10px] font-mono text-violet-200 px-1.5 py-0.5 rounded bg-violet-500/15 border border-violet-500/35"
+                  className="inline-flex items-center gap-1 text-[10px] font-mono text-violet-200 px-1.5 py-0.5 rounded bg-violet-500/15 border border-violet-500/35 shrink-0"
                   title={sections.map((s) => s.workDir).join('\n')}
                 >
                   <FolderGit2 className="w-2.5 h-2.5 text-violet-300" />
@@ -697,7 +759,7 @@ export function ChatReviewPanel({
                   <>
                     <span
                       data-testid="review-repo-badge"
-                      className="inline-flex items-center gap-1 text-[10px] font-mono text-slate-200 px-1.5 py-0.5 rounded bg-slate-950/75 border border-slate-700/90 max-w-[180px] truncate"
+                      className="inline-flex items-center gap-1 text-[10px] font-mono text-slate-200 px-1.5 py-0.5 rounded bg-slate-950/75 border border-slate-700/90 max-w-[140px] sm:max-w-[180px] truncate min-w-0"
                       title={singleRepo.workDir}
                     >
                       <FolderGit2 className="w-2.5 h-2.5 text-indigo-400 shrink-0" />
@@ -709,7 +771,7 @@ export function ChatReviewPanel({
                         />
                       )}
                     </span>
-                    {singleRepo.branch && (
+                    {expanded && singleRepo.branch && (
                       <span className="hidden sm:inline-flex items-center gap-1 text-[10px] font-mono text-slate-400 px-1.5 py-0.5 rounded bg-slate-950/70 border border-slate-800">
                         <GitBranch className="w-2.5 h-2.5 text-indigo-400" />
                         {singleRepo.branch}
@@ -720,13 +782,13 @@ export function ChatReviewPanel({
               )}
 
               {totalVisibleFiles > 0 && (
-                <span className="text-[11px] font-mono">
+                <span className="text-[11px] font-mono shrink-0">
                   <span className="text-emerald-400">+{totalAdds}</span>{' '}
                   <span className="text-rose-400">-{totalDels}</span>
                 </span>
               )}
 
-              {hasSessionFocus && (
+              {(expanded || (totalVisibleFiles === 0 && Boolean(notice))) && hasSessionFocus && (
                 <div
                   role="group"
                   aria-label="レビュー対象範囲"
@@ -747,7 +809,10 @@ export function ChatReviewPanel({
                   <button
                     type="button"
                     data-testid="review-scope-all"
-                    onClick={() => setScopeFilter('all')}
+                    onClick={() => {
+                      setScopeFilter('all');
+                      setExpandedOverride(true);
+                    }}
                     className={`px-1.5 py-0.5 rounded transition ${
                       effectiveScope === 'all'
                         ? 'bg-slate-700 text-white font-medium'
@@ -759,7 +824,7 @@ export function ChatReviewPanel({
                 </div>
               )}
 
-              {totalBlocked > 0 && (
+              {expanded && totalBlocked > 0 && (
                 <span
                   className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-500/15 border border-amber-500/35 text-amber-200 text-[10px]"
                   title="新規作成された機密・怪しいファイルは自動フィルタにより Apply から除外されます"
@@ -769,38 +834,39 @@ export function ChatReviewPanel({
                 </span>
               )}
 
-              {onOpenReviewSettings ? (
-                <button
-                  type="button"
-                  onClick={onOpenReviewSettings}
-                  className={`hidden md:inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10px] transition ${
-                    autoCommit
-                      ? 'bg-emerald-500/10 border-emerald-500/35 text-emerald-300 hover:bg-emerald-500/20'
-                      : 'bg-slate-950/80 border-slate-800 text-slate-400 hover:text-slate-200'
-                  }`}
-                  title="自動コミット・自動フィルタのユーザー設定を開く"
-                >
-                  <GitCommit className="w-2.5 h-2.5" />
-                  <span>自動コミット: {autoCommit ? 'ON' : 'OFF'}</span>
-                  <Settings className="w-2.5 h-2.5 opacity-75" />
-                </button>
-              ) : (
-                <span
-                  className={`hidden md:inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10px] ${
-                    autoCommit
-                      ? 'bg-emerald-500/10 border-emerald-500/35 text-emerald-300'
-                      : 'bg-slate-950/80 border-slate-800 text-slate-400'
-                  }`}
-                >
-                  <GitCommit className="w-2.5 h-2.5" />
-                  自動コミット: {autoCommit ? 'ON' : 'OFF'}
-                </span>
-              )}
+              {expanded &&
+                (onOpenReviewSettings ? (
+                  <button
+                    type="button"
+                    onClick={onOpenReviewSettings}
+                    className={`hidden md:inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10px] transition ${
+                      autoCommit
+                        ? 'bg-emerald-500/10 border-emerald-500/35 text-emerald-300 hover:bg-emerald-500/20'
+                        : 'bg-slate-950/80 border-slate-800 text-slate-400 hover:text-slate-200'
+                    }`}
+                    title="自動コミット・自動フィルタのユーザー設定を開く"
+                  >
+                    <GitCommit className="w-2.5 h-2.5" />
+                    <span>自動コミット: {autoCommit ? 'ON' : 'OFF'}</span>
+                    <Settings className="w-2.5 h-2.5 opacity-75" />
+                  </button>
+                ) : (
+                  <span
+                    className={`hidden md:inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10px] ${
+                      autoCommit
+                        ? 'bg-emerald-500/10 border-emerald-500/35 text-emerald-300'
+                        : 'bg-slate-950/80 border-slate-800 text-slate-400'
+                    }`}
+                  >
+                    <GitCommit className="w-2.5 h-2.5" />
+                    自動コミット: {autoCommit ? 'ON' : 'OFF'}
+                  </span>
+                ))}
             </div>
 
             {/* Bulk Actions */}
-            <div className="flex items-center gap-1.5">
-              {totalVisibleFiles > 0 && (
+            <div className="flex items-center gap-1.5 shrink-0">
+              {expanded && totalVisibleFiles > 0 && (
                 <>
                   {singleRepo && (
                     <button

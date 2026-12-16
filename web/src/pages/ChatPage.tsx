@@ -2504,6 +2504,25 @@ export function ChatPage({
         ? localCombinedEvents
         : [];
 
+  const activeReviewSessionKey =
+    selection?.source === 'managed'
+      ? `managed:${selection.id}`
+      : selection?.source === 'local'
+        ? `local:${selection.agentId}:${selection.id}`
+        : '';
+
+  const isReviewSessionActive =
+    isActiveRunning ||
+    (selection?.source === 'managed' &&
+      (activeManagedSession?.status === 'pending' || activeManagedSession?.status === 'queued'));
+
+  const activeReviewEventsLoading =
+    selection?.source === 'managed'
+      ? managedEventsLoading && managedEvents.length === 0
+      : selection?.source === 'local'
+        ? localDetailLoading && localCombinedEvents.length === 0
+        : false;
+
   const inferredWriteTargets = useMemo(
     () => extractInferredWriteTargets(activeReviewEvents, activeReviewWorkDir),
     [activeReviewEvents, activeReviewWorkDir]
@@ -3352,10 +3371,13 @@ export function ChatPage({
           activeReviewAgentId &&
           (activeReviewWorkDir || inferredWriteTargets.candidateDirs.length > 0) && (
             <ChatReviewPanel
+              sessionKey={activeReviewSessionKey}
               agentId={activeReviewAgentId}
               workDir={activeReviewWorkDir}
               inferredWriteFiles={inferredWriteTargets.files}
               inferredWriteDirs={inferredWriteTargets.candidateDirs}
+              isRunning={isReviewSessionActive}
+              eventsLoading={activeReviewEventsLoading}
               refreshSignal={reviewRefreshSignal}
               onOpenReviewSettings={onOpenReviewSettings}
             />

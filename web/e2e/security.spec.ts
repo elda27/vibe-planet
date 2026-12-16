@@ -360,7 +360,22 @@ test.describe('Security Controls E2E', () => {
       await route.fulfill({
         status: 200,
         contentType: 'application/json',
-        body: JSON.stringify({ events: [] }),
+        body: JSON.stringify({
+          events: [
+            {
+              id: 1,
+              session_id: 'sess-diff-xss',
+              kind: 'tool_call',
+              payload: {
+                tool: 'edit_file',
+                kind: 'edit',
+                command: '/home/dev/workspace/src/template.html',
+                paths: ['/home/dev/workspace/src/template.html'],
+              },
+              created_at: '2026-01-01T00:00:00Z',
+            },
+          ],
+        }),
       });
     });
     await page.route('**/api/v1/agents/agent-1/git/changes**', async (route) => {

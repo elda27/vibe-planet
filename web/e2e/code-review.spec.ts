@@ -268,9 +268,13 @@ test.describe('Chat code review (Apply / Revert / Highlighted Diff) & User Revie
 
     await page.goto('/#chat/s/sess-review-1');
 
-    // Review panel appears in chat view with changed files and filter indicator
+    // Review panel appears collapsed for unattributed working-tree changes, then expands on click
     const reviewPanel = page.getByTestId('chat-review-panel');
     await expect(reviewPanel).toBeVisible();
+    const toggle = reviewPanel.getByTestId('review-panel-toggle');
+    await expect(toggle).toHaveAttribute('aria-expanded', 'false');
+    await toggle.click();
+    await expect(toggle).toHaveAttribute('aria-expanded', 'true');
     await expect(reviewPanel.getByText('src/greet.ts')).toBeVisible();
     await expect(reviewPanel.getByText('.env', { exact: true })).toBeVisible();
     await expect(reviewPanel.getByText(/フィルタ除外/)).toBeVisible();
@@ -285,6 +289,17 @@ test.describe('Chat code review (Apply / Revert / Highlighted Diff) & User Revie
     // Verify syntax highlighting tokens (.hljs-keyword etc.) exist inside rendered diff code
     await expect(diffModal.locator('.hljs-keyword').first()).toBeVisible();
     await expect(diffModal.getByText('const trimmed = name.trim();')).toBeVisible();
+
+    // Switch to another file (.env) from the sidebar file list inside the Diff modal
+    await diffModal.getByRole('button', { name: /\.env/ }).click();
+    await expect(diffModal.getByText('OPENAI_API_KEY=sk-secret-value')).toBeVisible();
+    await expect(diffModal.getByText(/自動フィルタにより Apply \/ コミット対象から除外されています/)).toBeVisible();
+    await expect(diffModal.getByRole('button', { name: /Apply/ })).toBeDisabled();
+
+    // Switch back to src/greet.ts from the sidebar file list
+    await diffModal.getByRole('button', { name: /src\/greet\.ts/ }).click();
+    await expect(diffModal.getByText('const trimmed = name.trim();')).toBeVisible();
+    await expect(diffModal.getByRole('button', { name: /Apply/ })).toBeEnabled();
 
     // Close modal
     await diffModal.getByRole('button', { name: /閉じる|Close/ }).click();
@@ -601,5 +616,209 @@ test.describe('Chat code review (Apply / Revert / Highlighted Diff) & User Revie
       work_dir: '/home/dev/workspace/repo-beta',
       paths: ['cmd/main.go'],
     });
+
+    // After all session-touched files are applied/reverted, unrelated dirty files must not jump into view
+    await expect(reviewPanel.getByText(/cmd\/main\.go.*Revert/)).toBeVisible();
+    await expect(reviewPanel.getByText('src/unrelated.ts')).toBeHidden();
+  });
+
+  test('hides review panel while a newly sent session is running without any edits in a dirty repo', async ({
+    page,
+  }) => {
+    await setupBaseMocks(page);
+
+    const runningSession = {
+      id: 'sess-running-new-1',
+      agent_id: 'agent-1',
+      provider: 'agy',
+      model: 'gemini-4-neon',
+      title: 'agentlessモードを実装した場合の懸念',
+      status: 'running',
+      prompt: 'agentlessモードを実装した場合の懸念とかってありますか？',
+      work_dir: '/home/dev/workspace',
+      created_at: '2026-12-16T14:27:00Z',
+      updated_at: '2026-12-16T14:27:00Z',
+    };
+
+    let gitChangesCalls = 0;
+
+    await page.route('**/api/v1/sessions', (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ sessions: [runningSession] }),
+      })
+    );
+    await page.route('**/api/v1/sessions/sess-running-new-1/events**', (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          events: [
+            {
+              id: 1,
+              session_id: 'sess-running-new-1',
+              kind: 'user_prompt',
+              payload: { text: 'agentlessモードを実装した場合の懸念とかってありますか？' },
+              created_at: '2026-12-16T14:27:00Z',
+            },
+          ],
+        }),
+      })
+    );
+    await page.route('**/api/v1/settings/user', (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ review: defaultUserReviewSettings, presets: mockPresets }),
+      })
+    );
+    await page.route('**/api/v1/agents/agent-1/git/changes**', (route) => {
+      gitChangesCalls++;
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          is_git_repo: true,
+          repo_root: '/home/dev/workspace',
+          branch: 'main',
+          files: [
+            {
+              path: 'docs/security/README.md',
+              status: 'modified',
+              staged: false,
+              unstaged: true,
+              is_new: false,
+              additions: 1,
+              deletions: 1,
+              patch: sampleTSPatch,
+              blocked: false,
+            },
+          ],
+        }),
+      });
+    });
+
+    await page.goto('/#chat/s/sess-running-new-1');
+
+    // User prompt and processing indicator are visible
+    await expect(page.getByText('agentlessモードを実装した場合の懸念とかってありますか？')).toBeVisible();
+    await expect(page.getByText(/応答を処理中/)).toBeVisible();
+
+    // Review panel must stay hidden while running with zero writes in this conversation
+    await expect(page.getByTestId('chat-review-panel')).toBeHidden();
+    expect(gitChangesCalls).toBe(0);
+  });
+
+  test('starts collapsed for completed Q&A sessions with only unrelated working-tree changes', async ({
+    page,
+  }) => {
+    await setupBaseMocks(page);
+
+    const qaSession = {
+      id: 'sess-qa-readonly-1',
+      agent_id: 'agent-1',
+      provider: 'agy',
+      model: 'gemini-4-neon',
+      title: 'agentlessモードの懸念',
+      status: 'completed',
+      prompt: 'agentlessモードを実装した場合の懸念とかってありますか？',
+      work_dir: '/home/dev/workspace',
+      created_at: '2026-12-16T14:27:00Z',
+      updated_at: '2026-12-16T14:28:00Z',
+    };
+
+    await page.route('**/api/v1/sessions', (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ sessions: [qaSession] }),
+      })
+    );
+    await page.route('**/api/v1/sessions/sess-qa-readonly-1/events**', (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          events: [
+            {
+              id: 1,
+              session_id: 'sess-qa-readonly-1',
+              kind: 'user_prompt',
+              payload: { text: 'agentlessモードを実装した場合の懸念とかってありますか？' },
+              created_at: '2026-12-16T14:27:00Z',
+            },
+            {
+              id: 2,
+              session_id: 'sess-qa-readonly-1',
+              kind: 'tool_call',
+              payload: {
+                tool: 'read_file',
+                kind: 'read',
+                command: '/home/dev/workspace/internal/agent/client.go',
+                paths: ['/home/dev/workspace/internal/agent/client.go'],
+              },
+              created_at: '2026-12-16T14:27:05Z',
+            },
+            {
+              id: 3,
+              session_id: 'sess-qa-readonly-1',
+              kind: 'assistant_message',
+              payload: { text: 'SSH によるエージェントレスモードには鍵管理やネットワーク到達性などの懸念があります。' },
+              created_at: '2026-12-16T14:28:00Z',
+            },
+          ],
+        }),
+      })
+    );
+    await page.route('**/api/v1/settings/user', (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ review: defaultUserReviewSettings, presets: mockPresets }),
+      })
+    );
+    await page.route('**/api/v1/agents/agent-1/git/changes**', (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          is_git_repo: true,
+          repo_root: '/home/dev/workspace',
+          branch: 'main',
+          files: [
+            {
+              path: 'docs/security/README.md',
+              status: 'modified',
+              staged: false,
+              unstaged: true,
+              is_new: false,
+              additions: 1,
+              deletions: 1,
+              patch: sampleTSPatch,
+              blocked: false,
+            },
+          ],
+        }),
+      })
+    );
+
+    await page.goto('/#chat/s/sess-qa-readonly-1');
+
+    const reviewPanel = page.getByTestId('chat-review-panel');
+    await expect(reviewPanel).toBeVisible();
+
+    // Starts collapsed into a single compact working-tree bar (no file rows or bulk actions visible)
+    const toggle = reviewPanel.getByTestId('review-panel-toggle');
+    await expect(toggle).toHaveAttribute('aria-expanded', 'false');
+    await expect(reviewPanel.getByText('docs/security/README.md')).toBeHidden();
+    await expect(reviewPanel.getByRole('button', { name: /Apply All/ })).toBeHidden();
+    await expect(reviewPanel.getByRole('button', { name: /Revert All/ })).toBeHidden();
+
+    // Expanding reveals the working-tree files and bulk actions on demand
+    await toggle.click();
+    await expect(toggle).toHaveAttribute('aria-expanded', 'true');
+    await expect(reviewPanel.getByText('docs/security/README.md')).toBeVisible();
+    await expect(reviewPanel.getByRole('button', { name: /Apply All/ })).toBeVisible();
   });
 });
