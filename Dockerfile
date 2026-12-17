@@ -2,7 +2,7 @@
 
 FROM golang:1.27-bookworm AS go-builder
 WORKDIR /src
-ARG VERSION=0.1.24
+ARG VERSION=0.1.25
 ARG COMMIT=""
 ARG BUILD_TIME=""
 COPY go.mod go.sum ./
