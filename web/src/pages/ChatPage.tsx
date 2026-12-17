@@ -269,23 +269,31 @@ function ActiveTurnElapsed({ startedAt }: { startedAt?: string }) {
   );
 }
 
-function useIsMobileViewport(): boolean {
-  const [isMobile, setIsMobile] = useState(() =>
+function useMediaQuery(query: string): boolean {
+  const [matches, setMatches] = useState(() =>
     typeof window !== 'undefined' && typeof window.matchMedia === 'function'
-      ? window.matchMedia('(max-width: 639px)').matches
+      ? window.matchMedia(query).matches
       : false
   );
 
   useEffect(() => {
     if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
-    const mq = window.matchMedia('(max-width: 639px)');
-    const onChange = (e: MediaQueryListEvent) => setIsMobile(e.matches);
-    setIsMobile(mq.matches);
+    const mq = window.matchMedia(query);
+    const onChange = (e: MediaQueryListEvent) => setMatches(e.matches);
+    setMatches(mq.matches);
     mq.addEventListener('change', onChange);
     return () => mq.removeEventListener('change', onChange);
-  }, []);
+  }, [query]);
 
-  return isMobile;
+  return matches;
+}
+
+function useIsMobileViewport(): boolean {
+  return useMediaQuery('(max-width: 639px)');
+}
+
+function useIsCoarsePointer(): boolean {
+  return useMediaQuery('(pointer: coarse)');
 }
 
 function relativeTime(iso?: string): string {
@@ -545,6 +553,8 @@ export function ChatPage({
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const mobileSettingsRef = useRef<HTMLDivElement | null>(null);
   const isMobileViewport = useIsMobileViewport();
+  const isCoarsePointer = useIsCoarsePointer();
+  const isDesktopEnterToSend = !isMobileViewport && !isCoarsePointer;
   const [mobileSettingsOpen, setMobileSettingsOpen] = useState(false);
   const newChatScrollRef = useRef<HTMLDivElement | null>(null);
   const newChatScrollTrackerRef = useRef<ScrollDirectionTracker>(new ScrollDirectionTracker());
@@ -2902,7 +2912,7 @@ export function ChatPage({
       }
     }
 
-    if (e.key === 'Enter' && !e.shiftKey && !e.altKey) {
+    if (isDesktopEnterToSend && e.key === 'Enter' && !e.shiftKey && !e.altKey) {
       e.preventDefault();
       if (autocompleteTokenKey) setDismissedAutocompleteKey(autocompleteTokenKey);
       handleSubmitMessage();
@@ -4415,6 +4425,7 @@ export function ChatPage({
                 <textarea
                   ref={textareaRef}
                   rows={1}
+                  enterKeyHint={isDesktopEnterToSend ? 'send' : 'enter'}
                   value={prompt}
                   onChange={(e) => {
                     setPrompt(e.target.value);
