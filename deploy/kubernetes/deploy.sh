@@ -28,8 +28,16 @@ if [[ -f "$ENV_FILE" ]]; then
 fi
 
 VP_NAMESPACE="${_OVERRIDE_NAMESPACE:-${VP_NAMESPACE:-vibe-planet}}"
-VP_REGISTRY="${_OVERRIDE_REGISTRY:-${VP_REGISTRY:-}}"
-VP_IMAGE_REPO="${_OVERRIDE_IMAGE_REPO:-${VP_IMAGE_REPO:-${VP_REGISTRY:+${VP_REGISTRY}/library/vibe-planet}}}"
+VP_REGISTRY="${_OVERRIDE_REGISTRY:-${VP_REGISTRY:-ghcr.io}}"
+if [[ -n "${_OVERRIDE_IMAGE_REPO}" ]]; then
+  VP_IMAGE_REPO="${_OVERRIDE_IMAGE_REPO}"
+elif [[ -z "${VP_IMAGE_REPO:-}" ]]; then
+  if [[ "$VP_REGISTRY" == "ghcr.io" ]]; then
+    VP_IMAGE_REPO="ghcr.io/elda27/vibe-planet"
+  else
+    VP_IMAGE_REPO="${VP_REGISTRY}/library/vibe-planet"
+  fi
+fi
 VP_IMAGE_TAG="${_OVERRIDE_IMAGE_TAG:-${VP_IMAGE_TAG:-v0.1.25}}"
 VIBE_PLANET_IMAGE="${_OVERRIDE_IMAGE:-${VIBE_PLANET_IMAGE:-${VP_IMAGE_REPO:+${VP_IMAGE_REPO}:${VP_IMAGE_TAG}}}}"
 VP_BASE_URL="${_OVERRIDE_BASE_URL:-${VP_BASE_URL:-}}"

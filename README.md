@@ -53,30 +53,32 @@ Vibe Planet は、**Paseo** のマルチエージェント管理と **Vibe Kanba
 | Agent リレー URL | `https://vibe-planet-agent.example.com` (PoP フォールバック用) |
 | Namespace | `vibe-planet` (`VP_NAMESPACE` で変更可能) |
 | データベース | CloudNativePG PostgreSQL 17 (`vibe-planet-db`, TLS `verify-full`, RLS 強制) |
-| コンテナレジストリ | `registry.example.com/library/vibe-planet:v0.1.25` |
+| コンテナレジストリ | `ghcr.io/elda27/vibe-planet:v0.1.25` (GitHub Actions で自動公開) |
 
 ### 環境設定ファイル (`deploy.env`) の作成
 
-環境固有のドメイン・メールアドレス・ノード名・レジストリ設定は Git 管理外の `deploy/kubernetes/deploy.env` に外出ししています。初回デプロイ前にテンプレートをコピーして編集してください。
+環境固有のドメイン・メールアドレス・ノード名・イメージ設定は Git 管理外の `deploy/kubernetes/deploy.env` に外出ししています。初回デプロイ前にテンプレートをコピーして編集してください。
 
 ```bash
 cp deploy/kubernetes/deploy.env.example deploy/kubernetes/deploy.env
 $EDITOR deploy/kubernetes/deploy.env
 ```
 
-### ビルド & デプロイ
+### デプロイ
+
+通常は GitHub Actions (`.github/workflows/container.yml`) で `ghcr.io/elda27/vibe-planet` に公開されたイメージをそのままデプロイします。
 
 ```bash
-# 1. テスト・フロントエンドビルド・Kaniko イメージビルド & Push
-./deploy/kubernetes/build-kaniko.sh v0.1.25
-
-# 2. 適用されるマニフェストの確認（任意）
+# 1. 適用されるマニフェストの確認（任意）
 ./deploy/kubernetes/deploy.sh --render
 
-# 3. Kubernetes へデプロイ
+# 2. Kubernetes へデプロイ
 ./deploy/kubernetes/deploy.sh
 # イメージタグを一時的に上書きする場合:
-# VIBE_PLANET_IMAGE=registry.example.com/library/vibe-planet:v0.1.26 ./deploy/kubernetes/deploy.sh
+# VIBE_PLANET_IMAGE=ghcr.io/elda27/vibe-planet:v0.1.26 ./deploy/kubernetes/deploy.sh
+
+# （任意）プライベートレジストリ向けにローカルから Kaniko ビルド & Push する場合:
+# ./deploy/kubernetes/build-kaniko.sh v0.1.25
 ```
 
 ### エージェントの接続 (ゼロフリクション mTLS)
