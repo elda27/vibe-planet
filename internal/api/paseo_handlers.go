@@ -27,12 +27,73 @@ import (
 
 // Projects
 
+func validateProjectRepoURL(raw string) error {
+	if raw == "" {
+		return nil
+	}
+	if strings.HasPrefix(raw, "-") {
+		return errors.New("repo_url must not start with '-'")
+	}
+	for _, r := range raw {
+		if r < 0x20 || r == 0x7f || r == ' ' || r == '\t' || r == '\r' || r == '\n' {
+			return errors.New("repo_url contains invalid whitespace or control characters")
+		}
+	}
+	lower := strings.ToLower(raw)
+	if strings.HasPrefix(lower, "javascript:") ||
+		strings.HasPrefix(lower, "data:") ||
+		strings.HasPrefix(lower, "vbscript:") ||
+		strings.HasPrefix(lower, "file:") {
+		return errors.New("repo_url uses an unsupported or unsafe scheme")
+	}
+	return nil
+}
+
+func validateProjectDefaultBranch(raw string) error {
+	if raw == "" {
+		return nil
+	}
+	if strings.HasPrefix(raw, "-") || strings.Contains(raw, "..") {
+		return errors.New("invalid default_branch")
+	}
+	for _, r := range raw {
+		if r <= 0x20 || r == 0x7f || r == '~' || r == '^' || r == ':' || r == '?' || r == '*' || r == '[' || r == '\\' {
+			return errors.New("invalid default_branch")
+		}
+	}
+	return nil
+}
+
+func normalizeAndValidateProjectRequest(req *store.Project) error {
+	req.Name = strings.TrimSpace(req.Name)
+	if req.Name == "" {
+		return errors.New("project name is required")
+	}
+	req.Description = strings.TrimSpace(req.Description)
+	req.AgentID = strings.TrimSpace(req.AgentID)
+	req.RepoPath = strings.TrimSpace(req.RepoPath)
+	req.RepoURL = strings.TrimSpace(req.RepoURL)
+	req.DefaultBranch = strings.TrimSpace(req.DefaultBranch)
+	req.DefaultProvider = strings.TrimSpace(req.DefaultProvider)
+
+	if err := validateProjectRepoURL(req.RepoURL); err != nil {
+		return err
+	}
+	if err := validateProjectDefaultBranch(req.DefaultBranch); err != nil {
+		return err
+	}
+	return nil
+}
+
 func (s *Server) handleListProjects(w http.ResponseWriter, r *http.Request) {
 	p, _ := auth.PrincipalFrom(r.Context())
-	items, err := s.store.ListProjects(r.Context(), p.User.ID)
+	items, err := s.resources.ListProjects(r.Context(), p.User.ID)
 	if err != nil {
 		handleStoreErr(w, err)
 		return
+	}
+	if items == nil {
+		items = []store.Project{}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"projects": items})
 }
@@ -43,43 +104,52 @@ func (s *Server) handleCreateProject(w http.ResponseWriter, r *http.Request) {
 	if !readJSON(w, r, &req) {
 		return
 	}
-	req.Name = strings.TrimSpace(req.Name)
-	if req.Name == "" {
-		writeError(w, http.StatusBadRequest, "project name is required")
+	if err := normalizeAndValidateProjectRequest(&req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	req.AgentID = strings.TrimSpace(req.AgentID)
 	if req.AgentID != "" {
 		if _, err := s.resources.GetAgent(r.Context(), p.User.ID, req.AgentID); err != nil {
 			writeError(w, http.StatusBadRequest, "agent not found")
 			return
 		}
-		if strings.TrimSpace(req.RepoURL) == "" && strings.TrimSpace(req.RepoPath) != "" && s.rpc != nil {
+		if req.RepoURL == "" && req.RepoPath != "" && s.rpc != nil {
 			rpcCtx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
 			var remoteRes hub.GitRemoteResult
-			if err := s.rpc.Call(rpcCtx, p.User.ID, req.AgentID, "git.remote", hub.GitRemoteParams{RepoPath: strings.TrimSpace(req.RepoPath)}, &remoteRes); err == nil {
-				if strings.TrimSpace(remoteRes.RepoURL) != "" {
-					req.RepoURL = strings.TrimSpace(remoteRes.RepoURL)
+			if err := s.rpc.Call(rpcCtx, p.User.ID, req.AgentID, "git.remote", hub.GitRemoteParams{RepoPath: req.RepoPath}, &remoteRes); err == nil {
+				if candidate := strings.TrimSpace(remoteRes.RepoURL); candidate != "" && validateProjectRepoURL(candidate) == nil {
+					req.RepoURL = candidate
 				}
-				if strings.TrimSpace(req.DefaultBranch) == "" && strings.TrimSpace(remoteRes.DefaultBranch) != "" {
-					req.DefaultBranch = strings.TrimSpace(remoteRes.DefaultBranch)
+				if req.DefaultBranch == "" {
+					if candidateBranch := strings.TrimSpace(remoteRes.DefaultBranch); candidateBranch != "" && validateProjectDefaultBranch(candidateBranch) == nil {
+						req.DefaultBranch = candidateBranch
+					}
 				}
 			}
 			cancel()
 		}
+	}
+	if req.DefaultBranch == "" {
+		req.DefaultBranch = "main"
+	}
+	if req.DefaultProvider == "" {
+		req.DefaultProvider = "claude"
 	}
 	proj, err := s.resources.CreateProject(r.Context(), p.User.ID, req)
 	if err != nil {
 		handleStoreErr(w, err)
 		return
 	}
-	s.store.RecordAudit(r.Context(), p.User.ID, "user", "project.create", "project", proj.ID, s.clientIP(r), map[string]any{"name": proj.Name})
+	s.recordAudit(r.Context(), p.User.ID, "user", "project.create", "project", proj.ID, s.clientIP(r), map[string]any{"name": proj.Name})
+	if s.hub != nil {
+		s.hub.Events().Publish(p.User.ID, "project.created", proj)
+	}
 	writeJSON(w, http.StatusCreated, proj)
 }
 
 func (s *Server) handleGetProject(w http.ResponseWriter, r *http.Request) {
 	p, _ := auth.PrincipalFrom(r.Context())
-	proj, err := s.store.GetProject(r.Context(), p.User.ID, r.PathValue("id"))
+	proj, err := s.resources.GetProject(r.Context(), p.User.ID, r.PathValue("id"))
 	if err != nil {
 		handleStoreErr(w, err)
 		return
@@ -94,39 +164,59 @@ func (s *Server) handleUpdateProject(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	req.ID = r.PathValue("id")
-	req.AgentID = strings.TrimSpace(req.AgentID)
+	if err := normalizeAndValidateProjectRequest(&req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	if req.AgentID != "" {
 		if _, err := s.resources.GetAgent(r.Context(), p.User.ID, req.AgentID); err != nil {
 			writeError(w, http.StatusBadRequest, "agent not found")
 			return
 		}
-		if strings.TrimSpace(req.RepoURL) == "" && strings.TrimSpace(req.RepoPath) != "" && s.rpc != nil {
+		if req.RepoURL == "" && req.RepoPath != "" && s.rpc != nil {
 			rpcCtx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
 			var remoteRes hub.GitRemoteResult
-			if err := s.rpc.Call(rpcCtx, p.User.ID, req.AgentID, "git.remote", hub.GitRemoteParams{RepoPath: strings.TrimSpace(req.RepoPath)}, &remoteRes); err == nil {
-				if strings.TrimSpace(remoteRes.RepoURL) != "" {
-					req.RepoURL = strings.TrimSpace(remoteRes.RepoURL)
+			if err := s.rpc.Call(rpcCtx, p.User.ID, req.AgentID, "git.remote", hub.GitRemoteParams{RepoPath: req.RepoPath}, &remoteRes); err == nil {
+				if candidate := strings.TrimSpace(remoteRes.RepoURL); candidate != "" && validateProjectRepoURL(candidate) == nil {
+					req.RepoURL = candidate
 				}
-				if strings.TrimSpace(req.DefaultBranch) == "" && strings.TrimSpace(remoteRes.DefaultBranch) != "" {
-					req.DefaultBranch = strings.TrimSpace(remoteRes.DefaultBranch)
+				if req.DefaultBranch == "" {
+					if candidateBranch := strings.TrimSpace(remoteRes.DefaultBranch); candidateBranch != "" && validateProjectDefaultBranch(candidateBranch) == nil {
+						req.DefaultBranch = candidateBranch
+					}
 				}
 			}
 			cancel()
 		}
+	}
+	if req.DefaultBranch == "" {
+		req.DefaultBranch = "main"
+	}
+	if req.DefaultProvider == "" {
+		req.DefaultProvider = "claude"
 	}
 	proj, err := s.resources.UpdateProject(r.Context(), p.User.ID, req)
 	if err != nil {
 		handleStoreErr(w, err)
 		return
 	}
+	s.recordAudit(r.Context(), p.User.ID, "user", "project.update", "project", proj.ID, s.clientIP(r), map[string]any{"name": proj.Name})
+	if s.hub != nil {
+		s.hub.Events().Publish(p.User.ID, "project.updated", proj)
+	}
 	writeJSON(w, http.StatusOK, proj)
 }
 
 func (s *Server) handleDeleteProject(w http.ResponseWriter, r *http.Request) {
 	p, _ := auth.PrincipalFrom(r.Context())
-	if err := s.store.DeleteProject(r.Context(), p.User.ID, r.PathValue("id")); err != nil {
+	projectID := r.PathValue("id")
+	if err := s.resources.DeleteProject(r.Context(), p.User.ID, projectID); err != nil {
 		handleStoreErr(w, err)
 		return
+	}
+	s.recordAudit(r.Context(), p.User.ID, "user", "project.delete", "project", projectID, s.clientIP(r), nil)
+	if s.hub != nil {
+		s.hub.Events().Publish(p.User.ID, "project.deleted", map[string]string{"id": projectID})
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
