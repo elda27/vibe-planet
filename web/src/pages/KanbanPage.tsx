@@ -1,9 +1,8 @@
-import { Fragment, useCallback, useEffect, useMemo, useState } from 'react';
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   AlertTriangle,
   BookOpen,
-  Bot,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
@@ -15,13 +14,13 @@ import {
   ExternalLink,
   Eye,
   Filter,
-  FolderKanban,
   FolderPlus,
   GitBranch,
   Layers,
   LayoutGrid,
   List,
   Loader2,
+  MoreHorizontal,
   Pencil,
   Play,
   Plus,
@@ -167,6 +166,9 @@ export function KanbanPage({
   );
   const [celFilter, setCelFilter] = useState('');
   const [showCelBuilder, setShowCelBuilder] = useState(false);
+  const [showFilterPanel, setShowFilterPanel] = useState(false);
+  const [showMoreMenu, setShowMoreMenu] = useState(false);
+  const moreMenuRef = useRef<HTMLDivElement | null>(null);
   const [groupByParent, setGroupByParent] = useState(false);
   const [collapsedParentGroups, setCollapsedParentGroups] = useState<Record<string, boolean>>({});
   const [showWorkspaceModal, setShowWorkspaceModal] = useState(false);
@@ -787,6 +789,33 @@ export function KanbanPage({
     ((activeKanbanWorkspace?.filter_cel || '').trim() !== celFilter.trim() ||
       Boolean(activeKanbanWorkspace?.group_by_parent) !== groupByParent);
 
+  const activeFilterCount =
+    (celFilter.trim() ? 1 : 0) + (priorityFilter ? 1 : 0) + (groupByParent ? 1 : 0);
+  const hasAutomationActivity =
+    automationStats.working > 0 ||
+    automationStats.needsAttention > 0 ||
+    automationStats.waitingPermission > 0 ||
+    automationStats.inReview > 0;
+  const filterPanelOpen = showFilterPanel || Boolean(compiledCEL.error);
+
+  useEffect(() => {
+    if (!showMoreMenu) return;
+    const handlePointerDown = (e: MouseEvent) => {
+      if (moreMenuRef.current && !moreMenuRef.current.contains(e.target as Node)) {
+        setShowMoreMenu(false);
+      }
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setShowMoreMenu(false);
+    };
+    document.addEventListener('mousedown', handlePointerDown);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handlePointerDown);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [showMoreMenu]);
+
   const renderAutomationBadge = (t: Task) => {
     const as = (t.agent_status || '').toLowerCase();
     const needsAttn = computeTaskNeedsAttention(t.status, as);
@@ -950,25 +979,21 @@ export function KanbanPage({
   };
 
   return (
-    <div className="flex flex-col h-full gap-3">
-      {/* KANBAN WORKSPACE BAR */}
+    <div className="flex flex-col h-full gap-2.5">
+      {/* ROW 1: COMPACT WORKSPACE BAR + PRIMARY CTA + OVERFLOW MENU */}
       <div
         data-testid="kanban-workspace-bar"
-        className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-800/90"
+        className="flex items-center justify-between gap-2 pb-2 border-b border-slate-800/80"
       >
-        <div className="flex flex-wrap items-center gap-1.5 min-w-0">
-          <span className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-400 mr-1">
-            <FolderKanban className="w-3.5 h-3.5 text-indigo-400" />
-            Workspace:
-          </span>
+        <div className="flex items-center gap-1 min-w-0 flex-1 overflow-x-auto no-scrollbar">
           <button
             type="button"
             data-testid="kanban-workspace-tab-all"
             onClick={() => selectKanbanWorkspace(null)}
-            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs border transition ${
+            className={`shrink-0 whitespace-nowrap inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs transition ${
               !activeKanbanWorkspaceId
-                ? 'bg-indigo-600 border-indigo-500 text-white font-medium'
-                : 'bg-slate-900 border-slate-800 text-slate-300 hover:bg-slate-800'
+                ? 'bg-indigo-600 text-white font-medium shadow-sm shadow-indigo-950/50'
+                : 'text-slate-300 hover:bg-slate-800/80 hover:text-white'
             }`}
           >
             <span>All Workspaces</span>
@@ -979,6 +1004,7 @@ export function KanbanPage({
             const active = activeKanbanWorkspaceId === kw.id;
             const stats = workspaceStats[kw.id] ?? { projectCount: 0, taskCount: 0 };
             const tooltipParts = [
+              `${stats.projectCount} projects`,
               kw.project_cel ? `Project CEL: ${kw.project_cel}` : '',
               kw.filter_cel ? `Task CEL: ${kw.filter_cel}` : '',
               kw.description || '',
@@ -989,19 +1015,14 @@ export function KanbanPage({
                 type="button"
                 data-testid={`kanban-workspace-tab-${kw.id}`}
                 onClick={() => selectKanbanWorkspace(kw)}
-                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs border transition ${
+                className={`shrink-0 whitespace-nowrap inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs transition ${
                   active
-                    ? 'bg-indigo-600 border-indigo-500 text-white font-medium'
-                    : 'bg-slate-900 border-slate-800 text-slate-300 hover:bg-slate-800'
+                    ? 'bg-indigo-600 text-white font-medium shadow-sm shadow-indigo-950/50'
+                    : 'text-slate-300 hover:bg-slate-800/80 hover:text-white'
                 }`}
-                title={tooltipParts.join(' | ') || kw.name}
+                title={tooltipParts.join(' · ') || kw.name}
               >
                 <span>{kw.name}</span>
-                {(kw.project_cel || kw.filter_cel) && <Filter className="w-3 h-3 opacity-75" />}
-                {kw.group_by_parent && <Layers className="w-3 h-3 opacity-75" />}
-                <span className="text-[10px] px-1.5 rounded-full bg-black/20 font-mono" title="包含プロジェクト数">
-                  {stats.projectCount}P
-                </span>
                 <span className="text-[10px] px-1.5 rounded-full bg-black/25" title="タスク数">
                   {stats.taskCount}
                 </span>
@@ -1016,108 +1037,246 @@ export function KanbanPage({
               setEditingWorkspace(null);
               setShowWorkspaceModal(true);
             }}
-            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs bg-slate-900 hover:bg-slate-800 border border-dashed border-slate-700 text-indigo-300"
+            title="New Workspace"
+            aria-label="New Workspace"
+            className="shrink-0 inline-flex items-center gap-1 px-2 py-1 rounded-lg text-xs text-slate-400 hover:text-indigo-300 hover:bg-slate-800/80 transition"
           >
-            <Plus className="w-3.5 h-3.5" /> Workspace
+            <Plus className="w-3.5 h-3.5" />
+            <span className="hidden sm:inline">Workspace</span>
           </button>
         </div>
 
-        <div className="flex flex-wrap items-center gap-1.5">
+        <div className="flex items-center gap-1.5 shrink-0">
           {activeKanbanWorkspace && workspaceDirty && (
             <button
               type="button"
               onClick={handleQuickSaveWorkspaceFilter}
               disabled={busy || Boolean(compiledCEL.error)}
-              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-600/20 hover:bg-emerald-600/30 border border-emerald-500/40 text-emerald-300 text-xs"
+              title="変更をWorkspaceに保存"
+              className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg bg-emerald-600/20 hover:bg-emerald-600/30 border border-emerald-500/40 text-emerald-300 text-xs"
             >
-              <Save className="w-3.5 h-3.5" /> 変更をWorkspaceに保存
+              <Save className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">保存</span>
             </button>
           )}
-          {activeKanbanWorkspace && (
-            <button
-              type="button"
-              data-testid="kanban-edit-workspace-btn"
-              onClick={() => {
-                setEditingWorkspace(activeKanbanWorkspace);
-                setShowWorkspaceModal(true);
-              }}
-              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-200 text-xs"
-            >
-              <SlidersHorizontal className="w-3.5 h-3.5 text-indigo-400" /> Workspace編集
-            </button>
-          )}
+
           <button
             type="button"
-            data-testid="kanban-github-sync-btn"
-            onClick={() => setShowGitHubSync(true)}
-            disabled={projects.length === 0}
-            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 disabled:opacity-50 border border-slate-700 text-slate-200 text-xs"
+            onClick={() => openNewTaskModal()}
+            className="inline-flex items-center gap-1 px-2.5 sm:px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium shadow-sm shadow-indigo-950/40 transition"
           >
-            <RefreshCw className="w-3.5 h-3.5 text-emerald-400" /> GitHub Issues同期
+            <Plus className="w-3.5 h-3.5" />
+            <span>New Task</span>
+          </button>
+
+          <div className="relative" ref={moreMenuRef}>
+            <button
+              type="button"
+              data-testid="kanban-more-menu-btn"
+              aria-label="その他の操作"
+              aria-expanded={showMoreMenu}
+              aria-haspopup="menu"
+              onClick={() => setShowMoreMenu((v) => !v)}
+              className={`inline-flex items-center justify-center p-1.5 rounded-lg border text-xs transition ${
+                showMoreMenu
+                  ? 'bg-slate-800 border-slate-600 text-white'
+                  : 'bg-slate-900/90 hover:bg-slate-800 border-slate-800 text-slate-300 hover:text-white'
+              }`}
+              title="その他の操作"
+            >
+              <MoreHorizontal className="w-4 h-4" />
+            </button>
+
+            {showMoreMenu && (
+              <div
+                data-testid="kanban-more-menu"
+                role="menu"
+                className="absolute right-0 mt-1.5 w-52 rounded-xl bg-slate-900 border border-slate-700/90 shadow-xl shadow-black/50 py-1.5 z-40 text-xs"
+              >
+                {activeKanbanWorkspace && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    data-testid="kanban-edit-workspace-btn"
+                    onClick={() => {
+                      setShowMoreMenu(false);
+                      setEditingWorkspace(activeKanbanWorkspace);
+                      setShowWorkspaceModal(true);
+                    }}
+                    className="w-full flex items-center gap-2 px-3 py-2 text-left text-slate-200 hover:bg-slate-800 transition"
+                  >
+                    <SlidersHorizontal className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
+                    <span>Workspace編集</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  role="menuitem"
+                  data-testid="kanban-github-sync-btn"
+                  disabled={projects.length === 0}
+                  onClick={() => {
+                    setShowMoreMenu(false);
+                    setShowGitHubSync(true);
+                  }}
+                  className="w-full flex items-center gap-2 px-3 py-2 text-left text-slate-200 hover:bg-slate-800 disabled:opacity-40 transition"
+                >
+                  <RefreshCw className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                  <span>GitHub Issues同期</span>
+                </button>
+                <div className="my-1 border-t border-slate-800" />
+                <button
+                  type="button"
+                  role="menuitem"
+                  data-testid="kanban-new-project-btn"
+                  onClick={() => {
+                    setShowMoreMenu(false);
+                    setShowNewProject(true);
+                  }}
+                  className="w-full flex items-center gap-2 px-3 py-2 text-left text-slate-200 hover:bg-slate-800 transition"
+                >
+                  <FolderPlus className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                  <span>New Project</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  data-testid="kanban-import-projects-btn"
+                  onClick={() => {
+                    setShowMoreMenu(false);
+                    setShowImportProjects(true);
+                  }}
+                  title="Antigravity / Codex / Claude Code のプロジェクトをインポート"
+                  className="w-full flex items-center gap-2 px-3 py-2 text-left text-slate-200 hover:bg-slate-800 transition"
+                >
+                  <Download className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                  <span>Import Projects</span>
+                </button>
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+
+      {/* ROW 2: COMPACT TOOLBAR (SEARCH + FILTER TOGGLE + VIEW + COLLAPSE) */}
+      <div data-testid="kanban-toolbar" className="flex items-center gap-1.5">
+        <div className="relative flex-1 min-w-0 sm:max-w-xs">
+          <Search className="w-3.5 h-3.5 text-slate-500 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+          <input
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            placeholder="Filter tasks..."
+            className="w-full pl-8 pr-7 py-1.5 bg-slate-900/90 border border-slate-800 rounded-lg text-xs text-slate-200 placeholder:text-slate-500 focus:outline-none focus:border-indigo-500"
+          />
+          {search && (
+            <button
+              type="button"
+              onClick={() => setSearch('')}
+              aria-label="検索をクリア"
+              className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          )}
+        </div>
+
+        <button
+          type="button"
+          data-testid="kanban-filter-toggle"
+          aria-expanded={filterPanelOpen}
+          onClick={() => setShowFilterPanel((v) => !v)}
+          title="フィルタ・CEL・表示設定"
+          className={`shrink-0 inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs border transition ${
+            filterPanelOpen
+              ? 'bg-indigo-600/20 border-indigo-500/60 text-indigo-200'
+              : activeFilterCount > 0
+              ? 'bg-slate-900 border-indigo-500/50 text-indigo-300 hover:bg-slate-800'
+              : 'bg-slate-900/90 border-slate-800 text-slate-300 hover:bg-slate-800 hover:text-white'
+          }`}
+        >
+          <Filter className="w-3.5 h-3.5" />
+          <span className="hidden sm:inline">Filter</span>
+          {compiledCEL.error ? (
+            <span className="w-2 h-2 rounded-full bg-rose-400" />
+          ) : activeFilterCount > 0 ? (
+            <span className="text-[10px] px-1.5 rounded-full bg-indigo-500/30 text-indigo-200 font-mono">
+              {activeFilterCount}
+            </span>
+          ) : null}
+        </button>
+
+        <div className="flex-1 hidden sm:block" />
+
+        {projects.length > 0 && viewMode === 'kanban' && !groupByParent && (
+          <div className="flex items-center gap-1 shrink-0">
+            {collapsedCount > 0 && !allColumnsCollapsed && (
+              <button
+                type="button"
+                onClick={expandAllColumns}
+                data-testid="kanban-expand-all"
+                className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg bg-slate-900/90 hover:bg-slate-800 text-slate-300 hover:text-white text-xs border border-slate-800 transition"
+                title="すべてのカラムを展開"
+              >
+                <ChevronsUpDown className="w-3.5 h-3.5 text-indigo-400" />
+                <span className="sr-only sm:not-sr-only">すべて展開 ({collapsedCount})</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={allColumnsCollapsed ? expandAllColumns : collapseAllColumns}
+              data-testid="kanban-toggle-all"
+              className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg bg-slate-900/90 hover:bg-slate-800 text-slate-300 hover:text-white text-xs border border-slate-800 transition"
+              title={allColumnsCollapsed ? 'すべてのカラムを展開' : 'すべてのカラムを折りたたむ'}
+            >
+              {allColumnsCollapsed ? (
+                <>
+                  <ChevronsUpDown className="w-3.5 h-3.5 text-indigo-400" />
+                  <span className="sr-only sm:not-sr-only">すべて展開</span>
+                </>
+              ) : (
+                <>
+                  <ChevronsDownUp className="w-3.5 h-3.5 text-slate-400" />
+                  <span className="sr-only sm:not-sr-only">すべて折りたたむ</span>
+                </>
+              )}
+            </button>
+          </div>
+        )}
+
+        <div className="flex bg-slate-900/90 p-0.5 rounded-lg border border-slate-800 shrink-0">
+          <button
+            type="button"
+            aria-label="Kanban"
+            title="Kanban"
+            onClick={() => setViewMode('kanban')}
+            className={`inline-flex items-center gap-1 px-2 py-1 rounded-md text-xs transition ${
+              viewMode === 'kanban' ? 'bg-indigo-600 text-white font-medium' : 'text-slate-400 hover:text-white'
+            }`}
+          >
+            <LayoutGrid className="w-3.5 h-3.5" />
+            <span className="hidden sm:inline">Kanban</span>
+          </button>
+          <button
+            type="button"
+            aria-label="Task List"
+            title="Task List"
+            onClick={() => setViewMode('list')}
+            className={`inline-flex items-center gap-1 px-2 py-1 rounded-md text-xs transition ${
+              viewMode === 'list' ? 'bg-indigo-600 text-white font-medium' : 'text-slate-400 hover:text-white'
+            }`}
+          >
+            <List className="w-3.5 h-3.5" />
+            <span className="hidden sm:inline">Task List</span>
           </button>
         </div>
       </div>
 
-      {/* WORKSPACE CONTAINED PROJECTS SCOPE BAR */}
-      {projects.length > 0 && (
-        <div
-          data-testid="kanban-workspace-scope"
-          className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-xl bg-slate-900/60 border border-slate-800/90 text-xs"
-        >
-          <div className="flex flex-wrap items-center gap-1.5 min-w-0">
-            <span className="text-[11px] font-medium text-slate-400 shrink-0">
-              包含プロジェクト ({workspaceScopedProjects.length}/{projects.length}):
-            </span>
-            {workspaceScopedProjects.length === 0 ? (
-              <span className="text-[11px] text-amber-300">
-                一致するプロジェクトがありません
-              </span>
-            ) : (
-              workspaceScopedProjects.map((p) => {
-                const remoteDisplay = extractRemoteDisplay(p.repo_url);
-                return (
-                  <span
-                    key={p.id}
-                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-sky-500/10 border border-sky-500/30 text-sky-200 text-[11px]"
-                    title={[p.repo_path, p.repo_url].filter(Boolean).join(' · ') || p.name}
-                  >
-                    <span>{p.name}</span>
-                    {remoteDisplay && (
-                      <span className="font-mono text-[10px] text-emerald-300/90">({remoteDisplay})</span>
-                    )}
-                  </span>
-                );
-              })
-            )}
-          </div>
-          {activeKanbanWorkspace?.project_cel && (
-            <button
-              type="button"
-              onClick={() => {
-                setEditingWorkspace(activeKanbanWorkspace);
-                setShowWorkspaceModal(true);
-              }}
-              className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-indigo-500/15 hover:bg-indigo-500/25 border border-indigo-500/30 text-[11px] font-mono text-indigo-300 max-w-full truncate"
-              title="Project CEL を編集"
-            >
-              <span>Project CEL:</span>
-              <span className="truncate">{activeKanbanWorkspace.project_cel}</span>
-            </button>
-          )}
-        </div>
-      )}
-
-      {/* AGENT AUTOMATION STATE SUMMARY STRIP */}
-      {projects.length > 0 && (
+      {/* SLIM INLINE AGENT AUTOMATION STATUS STRIP (ONLY WHEN ACTIVE) */}
+      {projects.length > 0 && hasAutomationActivity && (
         <div
           data-testid="kanban-automation-summary"
-          className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-xl bg-slate-900/70 border border-slate-800/90 text-xs"
+          className="flex items-center gap-1.5 overflow-x-auto no-scrollbar text-[11px]"
         >
-          <div className="flex flex-wrap items-center gap-2">
-            <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-slate-300">
-              <Bot className="w-3.5 h-3.5 text-indigo-400" />
-              エージェント状態:
-            </span>
+          {automationStats.working > 0 && (
             <button
               type="button"
               data-testid="kanban-summary-working"
@@ -1128,13 +1287,15 @@ export function KanbanPage({
                     : '(status in ["in_progress", "applying", "investigating"] || agent_status == "running") && !needs_attention'
                 )
               }
-              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-indigo-500/15 hover:bg-indigo-500/25 border border-indigo-500/35 text-indigo-200 transition"
+              className="shrink-0 inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-indigo-500/15 hover:bg-indigo-500/25 border border-indigo-500/35 text-indigo-200 transition"
               title="エージェント作業中のタスクのみ表示"
             >
-              <Loader2 className={`w-3 h-3 ${automationStats.working > 0 ? 'animate-spin' : ''}`} />
+              <Loader2 className="w-3 h-3 animate-spin" />
               <span>作業中</span>
               <span className="font-mono font-semibold">{automationStats.working}</span>
             </button>
+          )}
+          {automationStats.needsAttention > 0 && (
             <button
               type="button"
               data-testid="kanban-summary-needs-attention"
@@ -1143,36 +1304,34 @@ export function KanbanPage({
                   prev.trim() === 'needs_attention' ? '' : 'needs_attention'
                 )
               }
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border transition ${
-                automationStats.needsAttention > 0
-                  ? 'bg-rose-500/20 hover:bg-rose-500/30 border-rose-500/50 text-rose-200 font-medium'
-                  : 'bg-slate-950/80 hover:bg-slate-800 border-slate-800 text-slate-400'
-              }`}
+              className="shrink-0 inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-rose-500/20 hover:bg-rose-500/30 border border-rose-500/50 text-rose-200 font-medium transition"
               title="エージェントが処理できなかった・承認待ち・要対応タスクのみ表示"
             >
               <AlertTriangle className="w-3 h-3" />
               <span>未処理・要対応</span>
               <span className="font-mono font-semibold">{automationStats.needsAttention}</span>
             </button>
-            {automationStats.waitingPermission > 0 && (
-              <button
-                type="button"
-                data-testid="kanban-summary-waiting-permission"
-                onClick={() =>
-                  setCelFilter((prev) =>
-                    prev.trim() === 'agent_status == "waiting_permission"'
-                      ? ''
-                      : 'agent_status == "waiting_permission"'
-                  )
-                }
-                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/50 text-amber-200 font-medium transition"
-                title="承認・回答待ちのエージェントタスクのみ表示"
-              >
-                <ShieldAlert className="w-3 h-3" />
-                <span>承認待ち</span>
-                <span className="font-mono font-semibold">{automationStats.waitingPermission}</span>
-              </button>
-            )}
+          )}
+          {automationStats.waitingPermission > 0 && (
+            <button
+              type="button"
+              data-testid="kanban-summary-waiting-permission"
+              onClick={() =>
+                setCelFilter((prev) =>
+                  prev.trim() === 'agent_status == "waiting_permission"'
+                    ? ''
+                    : 'agent_status == "waiting_permission"'
+                )
+              }
+              className="shrink-0 inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/50 text-amber-200 font-medium transition"
+              title="承認・回答待ちのエージェントタスクのみ表示"
+            >
+              <ShieldAlert className="w-3 h-3" />
+              <span>承認待ち</span>
+              <span className="font-mono font-semibold">{automationStats.waitingPermission}</span>
+            </button>
+          )}
+          {automationStats.inReview > 0 && (
             <button
               type="button"
               data-testid="kanban-summary-in-review"
@@ -1183,214 +1342,232 @@ export function KanbanPage({
                     : 'status in ["in_review", "verifying", "mitigated"]'
                 )
               }
-              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-amber-500/10 hover:bg-amber-500/20 border border-amber-500/35 text-amber-200 transition"
+              className="shrink-0 inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-500/10 hover:bg-amber-500/20 border border-amber-500/35 text-amber-200 transition"
               title="レビュー・検証待ちタスクのみ表示"
             >
               <Eye className="w-3 h-3" />
               <span>レビュー待ち</span>
               <span className="font-mono font-semibold">{automationStats.inReview}</span>
             </button>
-          </div>
+          )}
           {celFilter.trim() && (
             <button
               type="button"
               onClick={() => setCelFilter('')}
-              className="text-[11px] text-slate-400 hover:text-white"
+              className="shrink-0 text-[11px] text-slate-400 hover:text-white px-1"
             >
-              絞り込み解除
+              解除
             </button>
           )}
         </div>
       )}
 
-      {/* CEL FILTER BAR + AUTO-GENERATOR */}
-      <div className="space-y-2">
-        <div className="flex flex-wrap items-center gap-2">
-          <div className="relative flex-1 min-w-[260px]">
-            <Filter className="w-3.5 h-3.5 text-indigo-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
-            <input
-              data-testid="kanban-cel-input"
-              value={celFilter}
-              onChange={(e) => setCelFilter(e.target.value)}
-              placeholder='CELフィルタ (例: "bug" in labels && !("wontfix" in labels) / labels.exists(l, l.startsWith("area:")))'
-              className={`w-full pl-8 pr-8 py-1.5 bg-slate-900 border rounded-lg text-xs font-mono text-slate-100 focus:outline-none ${
-                compiledCEL.error
-                  ? 'border-rose-500 focus:border-rose-400'
-                  : celFilter.trim()
-                  ? 'border-indigo-500/70'
-                  : 'border-slate-800 focus:border-indigo-500'
-              }`}
-            />
-            {celFilter && (
+      {/* ACTIVE FILTER CHIPS (WHEN FILTER PANEL IS COLLAPSED) */}
+      {!filterPanelOpen && activeFilterCount > 0 && (
+        <div
+          data-testid="kanban-active-filters"
+          className="flex flex-wrap items-center gap-1.5 text-[11px]"
+        >
+          {priorityFilter && (
+            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-slate-800/90 border border-slate-700 text-slate-200">
+              <span>Priority: {priorityFilter}</span>
               <button
                 type="button"
-                data-testid="kanban-cel-clear"
-                onClick={() => setCelFilter('')}
-                className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white"
-                title="CELフィルタをクリア"
+                data-testid="kanban-active-filter-priority-clear"
+                onClick={() => setPriorityFilter('')}
+                aria-label="優先度フィルタを解除"
+                className="text-slate-400 hover:text-white"
               >
-                <X className="w-3.5 h-3.5" />
+                <X className="w-3 h-3" />
               </button>
+            </span>
+          )}
+          {groupByParent && (
+            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-500/15 border border-emerald-500/35 text-emerald-200">
+              <Layers className="w-3 h-3" />
+              <span>親Issue集約</span>
+              <button
+                type="button"
+                data-testid="kanban-active-filter-group-clear"
+                onClick={() => setGroupByParent(false)}
+                aria-label="親Issue集約を解除"
+                className="text-emerald-300/80 hover:text-white"
+              >
+                <X className="w-3 h-3" />
+              </button>
+            </span>
+          )}
+          {celFilter.trim() && (
+            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-indigo-500/15 border border-indigo-500/35 text-indigo-200 max-w-full">
+              <Filter className="w-3 h-3 shrink-0" />
+              <span className="font-mono truncate max-w-[220px] sm:max-w-[360px]">{celFilter.trim()}</span>
+              <button
+                type="button"
+                data-testid="kanban-active-filter-cel-clear"
+                onClick={() => setCelFilter('')}
+                aria-label="CELフィルタを解除"
+                className="text-indigo-300/80 hover:text-white shrink-0"
+              >
+                <X className="w-3 h-3" />
+              </button>
+            </span>
+          )}
+        </div>
+      )}
+
+      {/* COLLAPSIBLE FILTER, CEL & WORKSPACE SCOPE PANEL */}
+      {filterPanelOpen && (
+        <div
+          data-testid="kanban-filter-panel"
+          className="p-2.5 rounded-xl bg-slate-900/75 border border-slate-800/90 space-y-2.5 text-xs"
+        >
+          <div className="flex flex-wrap items-center gap-1.5">
+            <select
+              aria-label="優先度フィルタ"
+              value={priorityFilter}
+              onChange={(e) => setPriorityFilter(e.target.value)}
+              className="bg-slate-950/80 border border-slate-800 rounded-lg px-2.5 py-1.5 text-xs text-slate-300"
+            >
+              <option value="">All Priorities</option>
+              <option value="urgent">Urgent</option>
+              <option value="high">High</option>
+              <option value="medium">Medium</option>
+              <option value="low">Low</option>
+            </select>
+
+            <button
+              type="button"
+              data-testid="kanban-group-by-parent-toggle"
+              aria-pressed={groupByParent}
+              onClick={() => setGroupByParent((v) => !v)}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium border transition ${
+                groupByParent
+                  ? 'bg-emerald-600/25 border-emerald-500/60 text-emerald-200'
+                  : 'bg-slate-950/80 hover:bg-slate-800 border-slate-800 text-slate-300'
+              }`}
+            >
+              <Layers className="w-3.5 h-3.5" /> 親Issue集約
+            </button>
+
+            <button
+              type="button"
+              data-testid="kanban-cel-autogen-toggle"
+              onClick={() => setShowCelBuilder((v) => !v)}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium border transition ${
+                showCelBuilder
+                  ? 'bg-indigo-600 border-indigo-500 text-white'
+                  : 'bg-slate-950/80 hover:bg-slate-800 border-indigo-500/40 text-indigo-300'
+              }`}
+            >
+              <Sparkles className="w-3.5 h-3.5" /> CEL自動生成
+            </button>
+
+            <a
+              href={CEL_DOCS_URL}
+              target="_blank"
+              rel="noreferrer"
+              data-testid="kanban-cel-docs-link"
+              title="利用可能なCEL式のドキュメントを開く"
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs bg-slate-950/80 hover:bg-slate-800 border border-slate-800 text-slate-300 hover:text-indigo-300 transition"
+            >
+              <BookOpen className="w-3.5 h-3.5" />
+              <span>CEL Docs</span>
+              <ExternalLink className="w-3 h-3 opacity-70" />
+            </a>
+          </div>
+
+          <div className="space-y-2">
+            <div className="relative">
+              <Filter className="w-3.5 h-3.5 text-indigo-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+              <input
+                data-testid="kanban-cel-input"
+                value={celFilter}
+                onChange={(e) => setCelFilter(e.target.value)}
+                placeholder='CELフィルタ (例: "bug" in labels && !("wontfix" in labels))'
+                className={`w-full pl-8 pr-8 py-1.5 bg-slate-950/80 border rounded-lg text-xs font-mono text-slate-100 focus:outline-none ${
+                  compiledCEL.error
+                    ? 'border-rose-500 focus:border-rose-400'
+                    : celFilter.trim()
+                    ? 'border-indigo-500/70'
+                    : 'border-slate-800 focus:border-indigo-500'
+                }`}
+              />
+              {celFilter && (
+                <button
+                  type="button"
+                  data-testid="kanban-cel-clear"
+                  onClick={() => setCelFilter('')}
+                  className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white"
+                  title="CELフィルタをクリア"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </div>
+
+            {compiledCEL.error && (
+              <div
+                data-testid="kanban-cel-error"
+                className="px-3 py-1.5 rounded-lg bg-rose-500/10 border border-rose-500/30 text-rose-300 text-xs font-mono"
+              >
+                CELエラー: {compiledCEL.error}
+              </div>
+            )}
+
+            {showCelBuilder && (
+              <KanbanCelBuilder tasks={workspaceScopedTasks} value={celFilter} onChange={setCelFilter} />
             )}
           </div>
 
-          <button
-            type="button"
-            data-testid="kanban-cel-autogen-toggle"
-            onClick={() => setShowCelBuilder((v) => !v)}
-            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border transition ${
-              showCelBuilder
-                ? 'bg-indigo-600 border-indigo-500 text-white'
-                : 'bg-slate-900 hover:bg-slate-800 border-indigo-500/40 text-indigo-300'
-            }`}
-          >
-            <Sparkles className="w-3.5 h-3.5" /> CEL自動生成
-          </button>
-
-          <a
-            href={CEL_DOCS_URL}
-            target="_blank"
-            rel="noreferrer"
-            data-testid="kanban-cel-docs-link"
-            title="利用可能なCEL式のドキュメントを開く"
-            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs bg-slate-900 hover:bg-slate-800 border border-slate-800 text-slate-300 hover:text-indigo-300 transition"
-          >
-            <BookOpen className="w-3.5 h-3.5" />
-            <span>CEL Docs</span>
-            <ExternalLink className="w-3 h-3 opacity-70" />
-          </a>
-
-          <button
-            type="button"
-            data-testid="kanban-group-by-parent-toggle"
-            aria-pressed={groupByParent}
-            onClick={() => setGroupByParent((v) => !v)}
-            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border transition ${
-              groupByParent
-                ? 'bg-emerald-600/25 border-emerald-500/60 text-emerald-200'
-                : 'bg-slate-900 hover:bg-slate-800 border-slate-800 text-slate-300'
-            }`}
-          >
-            <Layers className="w-3.5 h-3.5" /> 親Issue集約
-          </button>
-        </div>
-
-        {compiledCEL.error && (
-          <div
-            data-testid="kanban-cel-error"
-            className="px-3 py-1.5 rounded-lg bg-rose-500/10 border border-rose-500/30 text-rose-300 text-xs font-mono"
-          >
-            CELエラー: {compiledCEL.error}
-          </div>
-        )}
-
-        {showCelBuilder && (
-          <KanbanCelBuilder tasks={workspaceScopedTasks} value={celFilter} onChange={setCelFilter} />
-        )}
-      </div>
-
-      {/* Main Toolbar */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex flex-wrap items-center gap-2">
-          <button
-            onClick={() => setShowNewProject(true)}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium border border-slate-700"
-          >
-            <FolderPlus className="w-3.5 h-3.5" /> New Project
-          </button>
-          <button
-            onClick={() => setShowImportProjects(true)}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium border border-slate-700"
-            title="Antigravity / Codex / Claude Code のプロジェクトをインポート"
-          >
-            <Download className="w-3.5 h-3.5 text-emerald-400" /> Import
-          </button>
-
-          <div className="relative">
-            <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
-            <input
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              placeholder="Filter tasks..."
-              className="pl-8 pr-3 py-1.5 bg-slate-900 border border-slate-800 rounded-lg text-xs text-slate-200 w-44 focus:outline-none focus:border-indigo-500"
-            />
-          </div>
-
-          <select
-            value={priorityFilter}
-            onChange={(e) => setPriorityFilter(e.target.value)}
-            className="bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-1.5 text-xs text-slate-300"
-          >
-            <option value="">All Priorities</option>
-            <option value="urgent">Urgent</option>
-            <option value="high">High</option>
-            <option value="medium">Medium</option>
-            <option value="low">Low</option>
-          </select>
-        </div>
-
-        <div className="flex flex-wrap items-center gap-2">
-          {projects.length > 0 && viewMode === 'kanban' && !groupByParent && (
-            <div className="flex items-center gap-1.5">
-              {collapsedCount > 0 && !allColumnsCollapsed && (
+          {projects.length > 0 && (
+            <div
+              data-testid="kanban-workspace-scope"
+              className="flex flex-wrap items-center justify-between gap-1.5 pt-2 border-t border-slate-800/80"
+            >
+              <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                <span className="text-[11px] font-medium text-slate-400 shrink-0">
+                  包含プロジェクト ({workspaceScopedProjects.length}/{projects.length}):
+                </span>
+                {workspaceScopedProjects.length === 0 ? (
+                  <span className="text-[11px] text-amber-300">
+                    一致するプロジェクトがありません
+                  </span>
+                ) : (
+                  workspaceScopedProjects.map((p) => {
+                    const remoteDisplay = extractRemoteDisplay(p.repo_url);
+                    return (
+                      <span
+                        key={p.id}
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-sky-500/10 border border-sky-500/30 text-sky-200 text-[11px]"
+                        title={[p.repo_path, p.repo_url].filter(Boolean).join(' · ') || p.name}
+                      >
+                        <span>{p.name}</span>
+                        {remoteDisplay && (
+                          <span className="font-mono text-[10px] text-emerald-300/90">({remoteDisplay})</span>
+                        )}
+                      </span>
+                    );
+                  })
+                )}
+              </div>
+              {activeKanbanWorkspace?.project_cel && (
                 <button
                   type="button"
-                  onClick={expandAllColumns}
-                  data-testid="kanban-expand-all"
-                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-slate-300 hover:text-white text-xs border border-slate-800 transition"
-                  title="すべてのカラムを展開"
+                  onClick={() => {
+                    setEditingWorkspace(activeKanbanWorkspace);
+                    setShowWorkspaceModal(true);
+                  }}
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-indigo-500/15 hover:bg-indigo-500/25 border border-indigo-500/30 text-[11px] font-mono text-indigo-300 max-w-full truncate"
+                  title="Project CEL を編集"
                 >
-                  <ChevronsUpDown className="w-3.5 h-3.5 text-indigo-400" />
-                  <span>すべて展開 ({collapsedCount})</span>
+                  <span>Project CEL:</span>
+                  <span className="truncate">{activeKanbanWorkspace.project_cel}</span>
                 </button>
               )}
-              <button
-                type="button"
-                onClick={allColumnsCollapsed ? expandAllColumns : collapseAllColumns}
-                data-testid="kanban-toggle-all"
-                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-slate-300 hover:text-white text-xs border border-slate-800 transition"
-                title={allColumnsCollapsed ? 'すべてのカラムを展開' : 'すべてのカラムを折りたたむ'}
-              >
-                {allColumnsCollapsed ? (
-                  <>
-                    <ChevronsUpDown className="w-3.5 h-3.5 text-indigo-400" />
-                    <span>すべて展開</span>
-                  </>
-                ) : (
-                  <>
-                    <ChevronsDownUp className="w-3.5 h-3.5 text-slate-400" />
-                    <span>すべて折りたたむ</span>
-                  </>
-                )}
-              </button>
             </div>
           )}
-          <div className="flex bg-slate-900 p-1 rounded-lg border border-slate-800">
-            <button
-              onClick={() => setViewMode('kanban')}
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded text-xs ${
-                viewMode === 'kanban' ? 'bg-indigo-600 text-white font-medium' : 'text-slate-400 hover:text-white'
-              }`}
-            >
-              <LayoutGrid className="w-3.5 h-3.5" /> Kanban
-            </button>
-            <button
-              onClick={() => setViewMode('list')}
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded text-xs ${
-                viewMode === 'list' ? 'bg-indigo-600 text-white font-medium' : 'text-slate-400 hover:text-white'
-              }`}
-            >
-              <List className="w-3.5 h-3.5" /> Task List
-            </button>
-          </div>
-          <button
-            onClick={() => openNewTaskModal()}
-            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium shadow-lg shadow-indigo-900/30"
-          >
-            <Plus className="w-4 h-4" /> New Task
-          </button>
         </div>
-      </div>
+      )}
 
       {notice && (
         <div className="p-2.5 rounded-lg bg-emerald-500/10 border border-emerald-500/30 text-emerald-300 text-xs flex justify-between">

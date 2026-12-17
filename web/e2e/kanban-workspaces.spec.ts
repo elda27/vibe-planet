@@ -442,6 +442,7 @@ test.describe('Kanban Workspaces, CEL Filtering, Editing & Parent Issue Grouping
     await expect(page.getByTestId('kanban-col-backlog')).toHaveCount(0);
 
     // Edit active workspace (rename)
+    await page.getByTestId('kanban-more-menu-btn').click();
     await page.getByTestId('kanban-edit-workspace-btn').click();
     await expect(page.getByTestId('kanban-workspace-modal')).toBeVisible();
     await page.getByTestId('workspace-name-input').fill('Backend Sprint v2');
@@ -449,6 +450,7 @@ test.describe('Kanban Workspaces, CEL Filtering, Editing & Parent Issue Grouping
     await expect(page.getByTestId('kanban-workspace-bar')).toContainText('Backend Sprint v2');
 
     // Delete active workspace
+    await page.getByTestId('kanban-more-menu-btn').click();
     await page.getByTestId('kanban-edit-workspace-btn').click();
     await page.getByTestId('workspace-delete-btn').click();
     await expect(page.getByTestId('kanban-workspace-bar')).not.toContainText('Backend Sprint v2');
@@ -459,6 +461,7 @@ test.describe('Kanban Workspaces, CEL Filtering, Editing & Parent Issue Grouping
     await setupKanbanWorkspaceRoutes(page);
 
     await page.goto('/#kanban');
+    await page.getByTestId('kanban-filter-toggle').click();
     await expect(page.getByTestId('kanban-cel-input')).toBeVisible();
 
     // Direct CEL syntax error feedback
@@ -493,6 +496,7 @@ test.describe('Kanban Workspaces, CEL Filtering, Editing & Parent Issue Grouping
     await setupKanbanWorkspaceRoutes(page);
 
     await page.goto('/#kanban');
+    await page.getByTestId('kanban-more-menu-btn').click();
     await page.getByTestId('kanban-github-sync-btn').click();
     await expect(page.getByTestId('github-sync-modal')).toBeVisible();
 
@@ -537,6 +541,7 @@ test.describe('Kanban Workspaces, CEL Filtering, Editing & Parent Issue Grouping
     const { movedRequests } = await setupKanbanWorkspaceRoutes(page);
 
     await page.goto('/#kanban');
+    await page.getByTestId('kanban-filter-toggle').click();
     await page.getByTestId('kanban-group-by-parent-toggle').click();
 
     // Parent Issue #42 group appears with aggregated progress (1/2 done = 50%)
@@ -759,7 +764,8 @@ test.describe('Kanban Workspaces, CEL Filtering, Editing & Parent Issue Grouping
     await page.goto('/#kanban');
     await expect(page.getByTestId('kanban-workspace-bar')).toBeVisible();
 
-    // Workspace scope bar is visible and shows all 3 projects under default All Workspaces
+    // Open filter panel to inspect contained workspace projects scope
+    await page.getByTestId('kanban-filter-toggle').click();
     await expect(page.getByTestId('kanban-workspace-scope')).toBeVisible();
     await expect(page.getByText('Build checkout page')).toBeVisible();
     await expect(page.getByText('Add billing webhook')).toBeVisible();
