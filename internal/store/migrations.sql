@@ -483,6 +483,7 @@ CREATE TABLE IF NOT EXISTS notifications (
 CREATE INDEX IF NOT EXISTS idx_notifications_owner_created ON notifications(owner_user_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_notifications_owner_unread ON notifications(owner_user_id, read_at) WHERE read_at IS NULL;
 CREATE INDEX IF NOT EXISTS idx_notifications_owner_session ON notifications(owner_user_id, session_id) WHERE session_id <> '';
+CREATE INDEX IF NOT EXISTS idx_notifications_owner_task ON notifications(owner_user_id, task_id) WHERE task_id <> '';
 
 DO $$
 BEGIN

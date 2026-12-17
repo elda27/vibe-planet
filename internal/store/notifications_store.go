@@ -233,6 +233,71 @@ func (s *Store) MarkAllNotificationsRead(ctx context.Context, userID string) (in
 	return affected, err
 }
 
+// SanitizeNotificationTargetIDs normalizes, deduplicates, and bounds target session/task IDs.
+func SanitizeNotificationTargetIDs(ids []string, max int) []string {
+	if len(ids) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(ids))
+	out := make([]string, 0, len(ids))
+	for _, raw := range ids {
+		id := strings.TrimSpace(raw)
+		if id == "" || len(id) > 128 {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+		if max > 0 && len(out) >= max {
+			break
+		}
+	}
+	return out
+}
+
+func (s *Store) MarkNotificationsReadByTarget(ctx context.Context, userID string, sessionIDs, taskIDs []string) ([]string, error) {
+	cleanSessions := SanitizeNotificationTargetIDs(sessionIDs, 50)
+	cleanTasks := SanitizeNotificationTargetIDs(taskIDs, 50)
+	if len(cleanSessions) == 0 && len(cleanTasks) == 0 {
+		return nil, nil
+	}
+	if cleanSessions == nil {
+		cleanSessions = []string{}
+	}
+	if cleanTasks == nil {
+		cleanTasks = []string{}
+	}
+	marked := make([]string, 0)
+	err := s.WithUserTx(ctx, userID, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, `
+			UPDATE notifications
+			SET read_at = NOW()
+			WHERE owner_user_id = $1
+			  AND read_at IS NULL
+			  AND (
+				(cardinality($2::text[]) > 0 AND session_id = ANY($2::text[]))
+				OR (cardinality($3::text[]) > 0 AND task_id = ANY($3::text[]))
+			  )
+			RETURNING id
+		`, userID, cleanSessions, cleanTasks)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var id string
+			if err := rows.Scan(&id); err != nil {
+				return err
+			}
+			marked = append(marked, id)
+		}
+		return rows.Err()
+	})
+	return marked, err
+}
+
 func (s *Store) MarkSessionPermissionNotificationsRead(ctx context.Context, userID, sessionID string) (int64, error) {
 	if strings.TrimSpace(sessionID) == "" {
 		return 0, nil

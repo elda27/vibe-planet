@@ -200,6 +200,7 @@ func (s *Server) authedMux() *http.ServeMux {
 	// Notifications & Web Push (RFC 8291 / VAPID, tenant-isolated via RLS)
 	authed.HandleFunc("GET /api/v1/notifications", requireScope("workspace:read", s.handleListNotifications))
 	authed.HandleFunc("POST /api/v1/notifications/read-all", requireInteractive(s.handleMarkAllNotificationsRead))
+	authed.HandleFunc("POST /api/v1/notifications/read-by-target", requireInteractive(s.handleMarkNotificationsReadByTarget))
 	authed.HandleFunc("POST /api/v1/notifications/{id}/read", requireInteractive(s.handleMarkNotificationRead))
 	authed.HandleFunc("DELETE /api/v1/notifications/{id}", requireInteractive(s.handleDeleteNotification))
 	authed.HandleFunc("DELETE /api/v1/notifications", requireInteractive(s.handleClearNotifications))

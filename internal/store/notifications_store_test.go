@@ -83,4 +83,17 @@ func TestNotificationTablesPresentWithRLSInMigrations(t *testing.T) {
 			t.Errorf("migrations.sql missing tenant_isolation policy for %q", tbl)
 		}
 	}
+	if !strings.Contains(migrationsSQL, "idx_notifications_owner_task") {
+		t.Errorf("migrations.sql missing task_id index idx_notifications_owner_task")
+	}
+}
+
+func TestSanitizeNotificationTargetIDs(t *testing.T) {
+	got := SanitizeNotificationTargetIDs([]string{"  sess-1 ", "", "sess-1", "sess-2", strings.Repeat("x", 200), "sess-3"}, 2)
+	if len(got) != 2 || got[0] != "sess-1" || got[1] != "sess-2" {
+		t.Fatalf("unexpected sanitized target IDs: %+v", got)
+	}
+	if empty := SanitizeNotificationTargetIDs([]string{"", "   "}, 10); len(empty) != 0 {
+		t.Fatalf("expected empty slice, got %+v", empty)
+	}
 }

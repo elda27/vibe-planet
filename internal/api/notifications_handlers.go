@@ -29,6 +29,7 @@ type notificationStore interface {
 	CountUnreadNotifications(ctx context.Context, userID string) (int, error)
 	MarkNotificationRead(ctx context.Context, userID, id string) (store.Notification, error)
 	MarkAllNotificationsRead(ctx context.Context, userID string) (int64, error)
+	MarkNotificationsReadByTarget(ctx context.Context, userID string, sessionIDs, taskIDs []string) ([]string, error)
 	MarkSessionPermissionNotificationsRead(ctx context.Context, userID, sessionID string) (int64, error)
 	DeleteNotification(ctx context.Context, userID, id string) error
 	ClearNotifications(ctx context.Context, userID string, readOnly bool) (int64, error)
@@ -433,6 +434,78 @@ func (s *Server) handleMarkAllNotificationsRead(w http.ResponseWriter, r *http.R
 	writeJSON(w, http.StatusOK, map[string]any{
 		"updated":      updated,
 		"unread_count": 0,
+	})
+}
+
+func (s *Server) markNotificationsReadByTargetAndSync(ctx context.Context, userID string, sessionIDs, taskIDs []string) ([]string, int, error) {
+	if s.notifications == nil || userID == "" {
+		return []string{}, 0, nil
+	}
+	markedIDs, err := s.notifications.MarkNotificationsReadByTarget(ctx, userID, sessionIDs, taskIDs)
+	if err != nil {
+		return nil, 0, err
+	}
+	if markedIDs == nil {
+		markedIDs = []string{}
+	}
+	unreadCount, err := s.notifications.CountUnreadNotifications(ctx, userID)
+	if err != nil {
+		return markedIDs, 0, err
+	}
+	if len(markedIDs) > 0 && s.hub != nil {
+		s.hub.Events().Publish(userID, "notification.read_batch", map[string]any{
+			"ids":          markedIDs,
+			"unread_count": unreadCount,
+		})
+	}
+	return markedIDs, unreadCount, nil
+}
+
+func (s *Server) handleMarkNotificationsReadByTarget(w http.ResponseWriter, r *http.Request) {
+	p, _ := auth.PrincipalFrom(r.Context())
+	var req struct {
+		SessionID  string   `json:"session_id"`
+		SessionIDs []string `json:"session_ids"`
+		TaskID     string   `json:"task_id"`
+		TaskIDs    []string `json:"task_ids"`
+	}
+	if !readJSONLimit(w, r, &req, 16*1024) {
+		return
+	}
+	rawSessions := make([]string, 0, len(req.SessionIDs)+1)
+	if req.SessionID != "" {
+		rawSessions = append(rawSessions, req.SessionID)
+	}
+	rawSessions = append(rawSessions, req.SessionIDs...)
+	rawTasks := make([]string, 0, len(req.TaskIDs)+1)
+	if req.TaskID != "" {
+		rawTasks = append(rawTasks, req.TaskID)
+	}
+	rawTasks = append(rawTasks, req.TaskIDs...)
+
+	cleanSessions := store.SanitizeNotificationTargetIDs(rawSessions, 50)
+	cleanTasks := store.SanitizeNotificationTargetIDs(rawTasks, 50)
+	if len(cleanSessions) == 0 && len(cleanTasks) == 0 {
+		writeError(w, http.StatusBadRequest, "session_ids or task_ids is required")
+		return
+	}
+	if s.notifications == nil {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"marked_ids":   []string{},
+			"updated":      0,
+			"unread_count": 0,
+		})
+		return
+	}
+	markedIDs, unreadCount, err := s.markNotificationsReadByTargetAndSync(r.Context(), p.User.ID, cleanSessions, cleanTasks)
+	if err != nil {
+		handleStoreErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"marked_ids":   markedIDs,
+		"updated":      len(markedIDs),
+		"unread_count": unreadCount,
 	})
 }
 

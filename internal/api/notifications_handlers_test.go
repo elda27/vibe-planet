@@ -115,6 +115,41 @@ func (f *fakeNotificationStore) MarkAllNotificationsRead(ctx context.Context, us
 	return n, nil
 }
 
+func (f *fakeNotificationStore) MarkNotificationsReadByTarget(ctx context.Context, userID string, sessionIDs, taskIDs []string) ([]string, error) {
+	cleanSessions := store.SanitizeNotificationTargetIDs(sessionIDs, 50)
+	cleanTasks := store.SanitizeNotificationTargetIDs(taskIDs, 50)
+	if len(cleanSessions) == 0 && len(cleanTasks) == 0 {
+		return nil, nil
+	}
+	sessSet := make(map[string]struct{}, len(cleanSessions))
+	for _, id := range cleanSessions {
+		sessSet[id] = struct{}{}
+	}
+	taskSet := make(map[string]struct{}, len(cleanTasks))
+	for _, id := range cleanTasks {
+		taskSet[id] = struct{}{}
+	}
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	now := time.Now().UTC()
+	marked := make([]string, 0)
+	list := f.notifs[userID]
+	for i := range list {
+		if list[i].ReadAt != nil {
+			continue
+		}
+		_, matchSess := sessSet[list[i].SessionID]
+		_, matchTask := taskSet[list[i].TaskID]
+		if (list[i].SessionID != "" && matchSess) || (list[i].TaskID != "" && matchTask) {
+			list[i].ReadAt = &now
+			marked = append(marked, list[i].ID)
+		}
+	}
+	f.notifs[userID] = list
+	return marked, nil
+}
+
 func (f *fakeNotificationStore) MarkSessionPermissionNotificationsRead(ctx context.Context, userID, sessionID string) (int64, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -542,5 +577,179 @@ func TestNotificationPreferencesAndTestPushDeliveryWithAutoPrune(t *testing.T) {
 	_ = json.NewDecoder(testRec.Body).Decode(&testResp)
 	if testResp.PushSent != 1 || testResp.PushFailed != 0 {
 		t.Fatalf("expected push_sent=1 push_failed=0, got %+v", testResp)
+	}
+}
+
+// @owasp OWASP-A01-02, ASVS-V08-01
+func TestMarkNotificationsReadByTargetAndTenantIsolation(t *testing.T) {
+	srv, ns, h := newNotificationTestServer(t, false)
+	authed := srv.authedMux()
+
+	alice := auth.Principal{User: store.User{ID: "u-alice", Username: "alice", Role: "member"}, AuthMethod: "session"}
+	bob := auth.Principal{User: store.User{ID: "u-bob", Username: "bob", Role: "member"}, AuthMethod: "session"}
+
+	// Seed unread notifications for Alice across two sessions/tasks + a test notification
+	n1, _ := ns.CreateNotification(context.Background(), "u-alice", store.Notification{
+		ID:        "n-alice-s1-done",
+		Kind:      "session.completed",
+		Severity:  "success",
+		Title:     "Done S1",
+		SessionID: "sess-1",
+		TaskID:    "task-1",
+		URL:       "/#chat/s/sess-1",
+	})
+	n2, _ := ns.CreateNotification(context.Background(), "u-alice", store.Notification{
+		ID:        "n-alice-s1-perm",
+		Kind:      "permission.requested",
+		Severity:  "warning",
+		Title:     "Perm S1",
+		SessionID: "sess-1",
+		TaskID:    "task-1",
+		URL:       "/#chat/s/sess-1",
+	})
+	n3, _ := ns.CreateNotification(context.Background(), "u-alice", store.Notification{
+		ID:        "n-alice-s2-fail",
+		Kind:      "session.failed",
+		Severity:  "error",
+		Title:     "Fail S2",
+		SessionID: "sess-2",
+		TaskID:    "task-2",
+		URL:       "/#chat/s/sess-2",
+	})
+	_, _ = ns.CreateNotification(context.Background(), "u-alice", store.Notification{
+		ID:       "n-alice-test",
+		Kind:     "notification.test",
+		Severity: "info",
+		Title:    "Test",
+		URL:      "/#settings/notifications",
+	})
+	// Bob also has an unread notification referencing the same session/task IDs
+	_, _ = ns.CreateNotification(context.Background(), "u-bob", store.Notification{
+		ID:        "n-bob-s1-done",
+		Kind:      "session.completed",
+		Severity:  "success",
+		Title:     "Bob Done S1",
+		SessionID: "sess-1",
+		TaskID:    "task-1",
+		URL:       "/#chat/s/sess-1",
+	})
+
+	aliceCh, unsubAlice := h.Events().Subscribe("u-alice")
+	defer unsubAlice()
+	bobCh, unsubBob := h.Events().Subscribe("u-bob")
+	defer unsubBob()
+
+	// Empty target payload is rejected with 400
+	badReq := httptest.NewRequest(http.MethodPost, "/api/v1/notifications/read-by-target", bytes.NewReader([]byte(`{}`)))
+	badReq = badReq.WithContext(auth.WithPrincipal(badReq.Context(), alice))
+	badRec := httptest.NewRecorder()
+	authed.ServeHTTP(badRec, badReq)
+	if badRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for empty target payload, got %d: %s", badRec.Code, badRec.Body.String())
+	}
+
+	// Alice views sess-1 via Chat History -> marks both sess-1 notifications read
+	req1 := httptest.NewRequest(http.MethodPost, "/api/v1/notifications/read-by-target", bytes.NewReader([]byte(`{"session_ids":["sess-1"]}`)))
+	req1 = req1.WithContext(auth.WithPrincipal(req1.Context(), alice))
+	rec1 := httptest.NewRecorder()
+	authed.ServeHTTP(rec1, req1)
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", rec1.Code, rec1.Body.String())
+	}
+	var resp1 struct {
+		MarkedIDs   []string `json:"marked_ids"`
+		Updated     int      `json:"updated"`
+		UnreadCount int      `json:"unread_count"`
+	}
+	if err := json.NewDecoder(rec1.Body).Decode(&resp1); err != nil {
+		t.Fatalf("decode resp1: %v", err)
+	}
+	if resp1.Updated != 2 || len(resp1.MarkedIDs) != 2 || resp1.UnreadCount != 2 {
+		t.Fatalf("expected updated=2 unread_count=2, got %+v", resp1)
+	}
+	markedSet := map[string]bool{}
+	for _, id := range resp1.MarkedIDs {
+		markedSet[id] = true
+	}
+	if !markedSet[n1.ID] || !markedSet[n2.ID] {
+		t.Fatalf("expected %q and %q to be marked read, got %+v", n1.ID, n2.ID, resp1.MarkedIDs)
+	}
+
+	// Alice receives notification.read_batch over WS; Bob receives nothing and Bob's notification stays unread
+	select {
+	case ev := <-aliceCh:
+		if ev.Type != "notification.read_batch" {
+			t.Fatalf("expected notification.read_batch, got %q", ev.Type)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for alice notification.read_batch event")
+	}
+	select {
+	case ev := <-bobCh:
+		t.Fatalf("tenant leak! bob received alice's read_batch event: %+v", ev)
+	default:
+	}
+	if bobCnt, _ := ns.CountUnreadNotifications(context.Background(), "u-bob"); bobCnt != 1 {
+		t.Fatalf("tenant isolation violation: bob unread count changed to %d", bobCnt)
+	}
+
+	// Bob calling read-by-target for sess-2 / task-2 cannot affect Alice's unread notification
+	bobReq := httptest.NewRequest(http.MethodPost, "/api/v1/notifications/read-by-target", bytes.NewReader([]byte(`{"session_ids":["sess-2"],"task_id":"task-2"}`)))
+	bobReq = bobReq.WithContext(auth.WithPrincipal(bobReq.Context(), bob))
+	bobRec := httptest.NewRecorder()
+	authed.ServeHTTP(bobRec, bobReq)
+	if bobRec.Code != http.StatusOK {
+		t.Fatalf("bob read-by-target expected 200 (0 updated), got %d: %s", bobRec.Code, bobRec.Body.String())
+	}
+	if aliceCnt, _ := ns.CountUnreadNotifications(context.Background(), "u-alice"); aliceCnt != 2 {
+		t.Fatalf("tenant isolation violation: bob affected alice unread count=%d", aliceCnt)
+	}
+
+	// Repeating read-by-target for sess-1 is idempotent (updated=0, no extra WS event)
+	reqRepeat := httptest.NewRequest(http.MethodPost, "/api/v1/notifications/read-by-target", bytes.NewReader([]byte(`{"session_id":"sess-1"}`)))
+	reqRepeat = reqRepeat.WithContext(auth.WithPrincipal(reqRepeat.Context(), alice))
+	recRepeat := httptest.NewRecorder()
+	authed.ServeHTTP(recRepeat, reqRepeat)
+	if recRepeat.Code != http.StatusOK {
+		t.Fatalf("repeat expected 200, got %d", recRepeat.Code)
+	}
+	var respRepeat struct {
+		Updated     int `json:"updated"`
+		UnreadCount int `json:"unread_count"`
+	}
+	_ = json.NewDecoder(recRepeat.Body).Decode(&respRepeat)
+	if respRepeat.Updated != 0 || respRepeat.UnreadCount != 2 {
+		t.Fatalf("expected updated=0 unread_count=2 on repeat, got %+v", respRepeat)
+	}
+	select {
+	case ev := <-aliceCh:
+		t.Fatalf("unexpected WS event on no-op read-by-target: %+v", ev)
+	default:
+	}
+
+	// Alice opens task-2 in Kanban -> marks n3 read, leaving only notification.test unread (unread_count=1)
+	reqTask := httptest.NewRequest(http.MethodPost, "/api/v1/notifications/read-by-target", bytes.NewReader([]byte(`{"task_id":"task-2"}`)))
+	reqTask = reqTask.WithContext(auth.WithPrincipal(reqTask.Context(), alice))
+	recTask := httptest.NewRecorder()
+	authed.ServeHTTP(recTask, reqTask)
+	if recTask.Code != http.StatusOK {
+		t.Fatalf("task read-by-target expected 200, got %d: %s", recTask.Code, recTask.Body.String())
+	}
+	var respTask struct {
+		MarkedIDs   []string `json:"marked_ids"`
+		Updated     int      `json:"updated"`
+		UnreadCount int      `json:"unread_count"`
+	}
+	_ = json.NewDecoder(recTask.Body).Decode(&respTask)
+	if respTask.Updated != 1 || len(respTask.MarkedIDs) != 1 || respTask.MarkedIDs[0] != n3.ID || respTask.UnreadCount != 1 {
+		t.Fatalf("expected updated=1 marked=%q unread_count=1, got %+v", n3.ID, respTask)
+	}
+	select {
+	case ev := <-aliceCh:
+		if ev.Type != "notification.read_batch" {
+			t.Fatalf("expected notification.read_batch for task-2, got %q", ev.Type)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for alice task-2 notification.read_batch event")
 	}
 }
