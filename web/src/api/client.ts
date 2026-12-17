@@ -625,8 +625,108 @@ export interface UserReviewSettings {
   custom_allow_patterns: string[];
 }
 
+export type WorktreeLocationMode = 'agent_default' | 'managed' | 'repo_dotdir' | 'sibling' | 'custom';
+
+export interface UserWorktreeSettings {
+  location_mode: WorktreeLocationMode;
+  custom_base_dir: string;
+  default_branch_prefix: string;
+  default_merge_strategy: 'merge' | 'squash' | 'rebase';
+  auto_delete_branch_on_remove: boolean;
+}
+
+export interface GitWorktreeInfo {
+  path: string;
+  head?: string;
+  branch?: string;
+  base_branch?: string;
+  detached?: boolean;
+  bare?: boolean;
+  locked?: boolean;
+  prunable?: boolean;
+  is_main: boolean;
+  is_current?: boolean;
+  is_managed?: boolean;
+  dirty?: boolean;
+  changed_files?: number;
+  ahead?: number;
+  behind?: number;
+}
+
+export interface GitWorktreeListResult {
+  is_git_repo: boolean;
+  repo_root?: string;
+  current_path?: string;
+  default_branch?: string;
+  remote_url?: string;
+  branches: string[];
+  worktrees: GitWorktreeInfo[];
+  agent_worktree_mode?: string;
+  agent_worktree_base_dir?: string;
+  has_gh_cli?: boolean;
+}
+
+export interface GitWorktreeCreateResult {
+  worktree: GitWorktreeInfo;
+  repo_root: string;
+  location_mode: string;
+  setup_output?: string;
+}
+
+export interface GitWorktreeRemoveResult {
+  removed_path: string;
+  deleted_branch?: string;
+  pruned: boolean;
+}
+
+export interface GitWorktreeCompareResult {
+  repo_root: string;
+  worktree_path: string;
+  branch: string;
+  base_branch: string;
+  ahead: number;
+  behind: number;
+  dirty: boolean;
+  commits: { hash: string; message: string; author: string; date: string }[];
+  files: { path: string; additions: number; deletions: number; patch: string }[];
+  raw_diff: string;
+}
+
+export interface GitWorktreeMergeResult {
+  merged: boolean;
+  target_branch: string;
+  source_branch: string;
+  strategy: string;
+  commit_hash?: string;
+  target_worktree_path?: string;
+  removed_worktree?: boolean;
+  deleted_branch?: string;
+  conflict_files?: string[];
+  output?: string;
+}
+
+export interface GitWorktreePushResult {
+  remote: string;
+  branch: string;
+  remote_url?: string;
+  output?: string;
+}
+
+export interface GitWorktreePRResult {
+  url: string;
+  number?: number;
+  title: string;
+  base_branch: string;
+  head_branch: string;
+  draft?: boolean;
+  via: 'github_api' | 'gh_cli' | string;
+  pushed?: boolean;
+  output?: string;
+}
+
 export interface UserSettingsResponse {
   review: UserReviewSettings;
+  worktree?: UserWorktreeSettings;
   presets: FilterPresetCategory[];
 }
 

@@ -8,10 +8,18 @@ import {
   Folder,
   FolderGit2,
   FolderOpen,
+  GitBranch,
   Loader2,
   X,
 } from 'lucide-react';
-import { Agent, BrowseDirEntry, BrowseDirResult, apiFetch } from '../api/client';
+import {
+  Agent,
+  BrowseDirEntry,
+  BrowseDirResult,
+  GitWorktreeInfo,
+  GitWorktreeListResult,
+  apiFetch,
+} from '../api/client';
 
 export interface WorkDirSuggestion {
   path: string;
@@ -69,6 +77,7 @@ export function WorkDirAutocomplete({
 }: Props) {
   const [open, setOpen] = useState(false);
   const [result, setResult] = useState<BrowseDirResult | null>(null);
+  const [detectedWorktrees, setDetectedWorktrees] = useState<GitWorktreeInfo[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [activeIdx, setActiveIdx] = useState(-1);
@@ -92,6 +101,7 @@ export function WorkDirAutocomplete({
   // Reset cached browse result when agent changes
   useEffect(() => {
     setResult(null);
+    setDetectedWorktrees([]);
     setError('');
     setLoading(false);
     dirCacheRef.current.clear();
@@ -242,6 +252,35 @@ export function WorkDirAutocomplete({
     }, delay);
     return () => window.clearTimeout(timer);
   }, [open, agent, isOnline, value, fetchDir]);
+
+  useEffect(() => {
+    if (!open || !agent || !isOnline) {
+      return;
+    }
+    const probePath = (result?.is_git_repo && result.path) || (value.trim().startsWith('/') ? value.trim() : '');
+    if (!probePath) {
+      setDetectedWorktrees([]);
+      return;
+    }
+    let cancelled = false;
+    apiFetch<GitWorktreeListResult>(
+      `/api/v1/agents/${encodeURIComponent(agent.id)}/git/worktrees?work_dir=${encodeURIComponent(probePath)}`
+    )
+      .then((res) => {
+        if (cancelled) return;
+        if (res.is_git_repo && Array.isArray(res.worktrees) && res.worktrees.length > 0) {
+          setDetectedWorktrees(res.worktrees);
+        } else {
+          setDetectedWorktrees([]);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setDetectedWorktrees([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [open, agent?.id, isOnline, result?.is_git_repo, result?.path, value]);
 
   const { fsCandidates, quickCandidates, allCandidates } = useMemo(() => {
     const seen = new Set<string>();
@@ -647,6 +686,44 @@ export function WorkDirAutocomplete({
                 })}
               </div>
             )}
+
+          {/* Detected Git Worktrees for current repository */}
+          {detectedWorktrees.length > 0 && (
+            <div
+              data-testid="workdir-detected-worktrees"
+              className="px-2.5 py-2 bg-indigo-950/30 border-b border-slate-800/90 space-y-1.5"
+            >
+              <div className="text-[10px] font-medium text-indigo-300/90 uppercase tracking-wider flex items-center gap-1">
+                <GitBranch className="w-3 h-3" />
+                Git Worktrees ({detectedWorktrees.length})
+              </div>
+              <div className="flex flex-wrap gap-1">
+                {detectedWorktrees.map((wt) => {
+                  const activeWt = normalizePath(value) === normalizePath(wt.path);
+                  return (
+                    <button
+                      key={wt.path}
+                      type="button"
+                      data-testid={`workdir-wt-option-${wt.branch || 'detached'}`}
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => handleSelect(wt.path)}
+                      title={wt.path}
+                      className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[10px] font-mono transition max-w-full ${
+                        activeWt
+                          ? 'bg-indigo-600/30 border-indigo-400 text-indigo-100'
+                          : 'bg-slate-950/80 border-slate-700/80 text-slate-300 hover:border-indigo-500/60 hover:text-white'
+                      }`}
+                    >
+                      <GitBranch className="w-2.5 h-2.5 text-indigo-400 shrink-0" />
+                      <span className="truncate max-w-[140px]">{wt.branch || '(detached)'}</span>
+                      {wt.is_main && <span className="text-[9px] text-slate-400">main</span>}
+                      {wt.dirty && <span className="w-1.5 h-1.5 rounded-full bg-amber-400 shrink-0" title="未コミット変更あり" />}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
 
           {/* Candidate List */}
           <div ref={listRef} className="max-h-48 sm:max-h-56 overflow-y-auto">

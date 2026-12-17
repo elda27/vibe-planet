@@ -50,6 +50,7 @@ interface Props {
   /** Optional short title/intent of the current conversation (used as commit-message context). */
   contextHint?: string;
   onOpenReviewSettings?: () => void;
+  onOpenWorktreeActions?: (initialTab?: 'compare' | 'merge' | 'pr' | 'manage') => void;
 }
 
 interface RepoReviewSection {
@@ -114,6 +115,7 @@ export function ChatReviewPanel({
   sessionProvider,
   contextHint,
   onOpenReviewSettings,
+  onOpenWorktreeActions,
 }: Props) {
   const isMobile = useIsMobileViewport();
   const [repos, setRepos] = useState<GitReviewChangesResult[]>([]);
@@ -1390,6 +1392,18 @@ export function ChatReviewPanel({
 
               {/* Bulk Actions */}
               <div className="flex items-center gap-1.5 shrink-0">
+                {onOpenWorktreeActions && (
+                  <button
+                    type="button"
+                    data-testid="review-open-worktree-actions"
+                    onClick={() => onOpenWorktreeActions('pr')}
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-indigo-600/20 hover:bg-indigo-600/35 border border-indigo-500/40 text-indigo-200 text-[11px] font-medium transition"
+                    title="ベース比較・ローカルマージ・Push / PR 作成"
+                  >
+                    <GitBranch className="w-3 h-3" />
+                    <span>Worktree / PR</span>
+                  </button>
+                )}
                 {expanded && totalVisibleFiles > 0 && (
                   <>
                     {singleRepo && (

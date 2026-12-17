@@ -11,7 +11,15 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { Agent, LiveEvent, TerminalSession, Workspace, apiFetch } from '../api/client';
+import {
+  Agent,
+  GitWorktreeInfo,
+  GitWorktreeListResult,
+  LiveEvent,
+  TerminalSession,
+  Workspace,
+  apiFetch,
+} from '../api/client';
 import { TerminalPane, TerminalStatus } from '../components/TerminalPane';
 import { WorkDirAutocomplete, WorkDirSuggestion } from '../components/WorkDirAutocomplete';
 
@@ -420,6 +428,34 @@ export function ShellPage({
   };
 
   const selectedModalAgent = onlineAgents.find((a) => a.id === selectedAgentId) || onlineAgents[0] || null;
+  const [modalWorktrees, setModalWorktrees] = useState<GitWorktreeInfo[]>([]);
+
+  useEffect(() => {
+    if (!showNewModal || !selectedModalAgent) {
+      setModalWorktrees([]);
+      return;
+    }
+    const probe = customWorkDir.trim() || selectedModalAgent.allowed_roots?.[0] || '';
+    if (!probe) {
+      setModalWorktrees([]);
+      return;
+    }
+    let cancelled = false;
+    apiFetch<GitWorktreeListResult>(
+      `/api/v1/agents/${encodeURIComponent(selectedModalAgent.id)}/git/worktrees?work_dir=${encodeURIComponent(probe)}`
+    )
+      .then((res) => {
+        if (!cancelled) {
+          setModalWorktrees(res.is_git_repo && Array.isArray(res.worktrees) ? res.worktrees : []);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setModalWorktrees([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [showNewModal, selectedModalAgent?.id, customWorkDir]);
 
   const modalRecentDirs = useMemo<WorkDirSuggestion[]>(() => {
     const out: WorkDirSuggestion[] = [];
@@ -772,6 +808,37 @@ export function ShellPage({
                   size="md"
                 />
               </div>
+
+              {modalWorktrees.length > 0 && (
+                <div className="space-y-1.5" data-testid="shell-modal-worktrees">
+                  <div className="text-[11px] text-slate-400 flex items-center gap-1">
+                    <GitBranch className="w-3 h-3 text-indigo-400" />
+                    検出された Git Worktree ({modalWorktrees.length})
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {modalWorktrees.map((wt) => {
+                      const active = customWorkDir.trim() === wt.path;
+                      return (
+                        <button
+                          key={wt.path}
+                          type="button"
+                          onClick={() => setCustomWorkDir(wt.path)}
+                          title={wt.path}
+                          className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg border text-[11px] font-mono transition ${
+                            active
+                              ? 'bg-indigo-600/25 border-indigo-500 text-indigo-100'
+                              : 'bg-slate-950 border-slate-800 text-slate-300 hover:border-indigo-500/60'
+                          }`}
+                        >
+                          <GitBranch className="w-3 h-3 text-indigo-400 shrink-0" />
+                          <span>{wt.branch || '(detached)'}</span>
+                          {wt.is_main && <span className="text-[9px] text-slate-500">main</span>}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
             </div>
 
             <div className="flex justify-end gap-2 pt-1">

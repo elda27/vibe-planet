@@ -27,12 +27,14 @@ import {
   RefreshCw,
   Search,
   Send,
+  Settings,
   Shield,
   ShieldAlert,
   SlidersHorizontal,
   Sparkles,
   Square,
   Terminal as TerminalIcon,
+  Trash2,
   X,
   XCircle,
 } from 'lucide-react';
@@ -42,6 +44,8 @@ import {
   AgentSession,
   AutocompleteTrigger,
   FileEntry,
+  GitWorktreeInfo,
+  GitWorktreeListResult,
   LiveEvent,
   LocalHistoryDetailResponse,
   LocalHistoryEvent,
@@ -52,6 +56,7 @@ import {
   SessionEvent,
   Task,
   Workspace,
+  WorktreeLocationMode,
   apiFetch,
 } from '../api/client';
 import { ChatReviewPanel } from '../components/ChatReviewPanel';
@@ -65,6 +70,7 @@ import { PromptQueuePanel } from '../components/PromptQueuePanel';
 import { ProviderLoginModal } from '../components/ProviderLoginModal';
 import { WorkDirAutocomplete, WorkDirSuggestion } from '../components/WorkDirAutocomplete';
 import { WorkspaceStudio } from '../components/WorkspaceStudio';
+import { WorktreeActionModal, WorktreeModalTab } from '../components/WorktreeActionModal';
 import {
   HistoryViewMode,
   ProjectConversationGroup,
@@ -114,6 +120,7 @@ import {
   getFallbackCommandsForProvider,
   getTriggersForProvider,
   insertTriggerIntoPrompt,
+  mergeCommandsWithFallback,
 } from '../utils/composerAutocomplete';
 
 export type ChatSelection =
@@ -150,6 +157,7 @@ interface Props {
   onOpenTask: (task: Task) => void;
   onNavigateAgents: () => void;
   onOpenReviewSettings?: () => void;
+  onOpenWorktreeSettings?: () => void;
   liveEvents: LiveEvent[];
   wsConnected: boolean;
   syncGeneration: number;
@@ -421,6 +429,7 @@ export function ChatPage({
   onOpenTask,
   onNavigateAgents,
   onOpenReviewSettings,
+  onOpenWorktreeSettings,
   liveEvents,
   wsConnected,
   syncGeneration,
@@ -469,6 +478,8 @@ export function ChatPage({
   );
   const [commandsLoading, setCommandsLoading] = useState(false);
   const [commandsRefreshEpoch, setCommandsRefreshEpoch] = useState(0);
+  const lastHandledCommandsRefreshRef = useRef(0);
+  const [modelPickerOpenEpoch, setModelPickerOpenEpoch] = useState(0);
   const [mentionFiles, setMentionFiles] = useState<FileEntry[]>([]);
   const [mentionFilesLoading, setMentionFilesLoading] = useState(false);
   const [autocompleteActiveIndex, setAutocompleteActiveIndex] = useState(0);
@@ -480,6 +491,23 @@ export function ChatPage({
   const [selectedProjectId, setSelectedProjectId] = useState<string>(() => initialLastSettings?.projectId || '');
   const [selectedAgentId, setSelectedAgentId] = useState<string>(() => initialLastSettings?.agentId || '');
   const [workDir, setWorkDir] = useState<string>(() => initialLastSettings?.workDir || '');
+  const [chatExecMode, setChatExecMode] = useState<'local' | 'worktree'>('local');
+  const [worktreeAction, setWorktreeAction] = useState<'create' | 'existing'>('create');
+  const [newWtBranch, setNewWtBranch] = useState('');
+  const [newWtBaseBranch, setNewWtBaseBranch] = useState('');
+  const [newWtLocationMode, setNewWtLocationMode] = useState<WorktreeLocationMode>('agent_default');
+  const [newWtCustomBaseDir, setNewWtCustomBaseDir] = useState('');
+  const [selectedExistingWorktreePath, setSelectedExistingWorktreePath] = useState('');
+  const [repoWorktreesData, setRepoWorktreesData] = useState<GitWorktreeListResult | null>(null);
+  const [repoWorktreesLoading, setRepoWorktreesLoading] = useState(false);
+  const [worktreeRefreshEpoch, setWorktreeRefreshEpoch] = useState(0);
+  const [removingWtPath, setRemovingWtPath] = useState('');
+  const [worktreeModal, setWorktreeModal] = useState<{
+    agentId: string;
+    workDir: string;
+    initialTab: WorktreeModalTab;
+    defaultTitle?: string;
+  } | null>(null);
   const [provider, setProvider] = useState<string>(() => initialLastSettings?.provider || 'agy');
   const [providerTouched, setProviderTouched] = useState<boolean>(() => Boolean(initialLastSettings?.provider));
   const [model, setModel] = useState<string>(() => initialLastSettings?.model || '');
@@ -589,6 +617,66 @@ export function ChatPage({
   }, [selectedAgentId, agentMap, agents]);
 
   const installedProviders = useMemo(() => new Set(targetAgent?.providers || []), [targetAgent]);
+
+  // Discover existing git worktrees & branches for the selected repository on New Chat screen
+  const effectiveNewChatRepoProbe = workDir.trim() || targetAgent?.allowed_roots?.[0] || '';
+  useEffect(() => {
+    if (selection !== null || !targetAgent || targetAgent.status !== 'online' || !effectiveNewChatRepoProbe) {
+      setRepoWorktreesData(null);
+      return;
+    }
+    let cancelled = false;
+    setRepoWorktreesLoading(true);
+    apiFetch<GitWorktreeListResult>(
+      `/api/v1/agents/${encodeURIComponent(targetAgent.id)}/git/worktrees?work_dir=${encodeURIComponent(effectiveNewChatRepoProbe)}`
+    )
+      .then((res) => {
+        if (cancelled) return;
+        setRepoWorktreesData(res);
+        if (res.is_git_repo) {
+          setNewWtBaseBranch((prev) => prev || res.default_branch || 'main');
+          setSelectedExistingWorktreePath((prev) => {
+            if (prev && res.worktrees.some((w) => w.path === prev)) return prev;
+            const nonMain = res.worktrees.find((w) => !w.is_main);
+            return nonMain?.path || res.worktrees[0]?.path || '';
+          });
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setRepoWorktreesData(null);
+      })
+      .finally(() => {
+        if (!cancelled) setRepoWorktreesLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [selection, targetAgent?.id, targetAgent?.status, effectiveNewChatRepoProbe, worktreeRefreshEpoch]);
+
+  const handleRemoveInlineWorktree = useCallback(
+    async (wt: GitWorktreeInfo) => {
+      if (!targetAgent || wt.is_main) return;
+      setRemovingWtPath(wt.path);
+      setErrMsg('');
+      try {
+        await apiFetch(`/api/v1/agents/${encodeURIComponent(targetAgent.id)}/git/worktrees`, {
+          method: 'DELETE',
+          body: JSON.stringify({
+            repo_path: repoWorktreesData?.repo_root || effectiveNewChatRepoProbe,
+            worktree_path: wt.path,
+            force: false,
+            prune: true,
+          }),
+        });
+        setWorktreeRefreshEpoch((n) => n + 1);
+      } catch (e: any) {
+        setErrMsg(e.message || 'Worktree の削除に失敗しました');
+      } finally {
+        setRemovingWtPath('');
+      }
+    },
+    [targetAgent, repoWorktreesData?.repo_root, effectiveNewChatRepoProbe]
+  );
 
   // Build quick working-directory suggestions (projects + recent session folders for the target agent)
   const recentWorkDirs = useMemo<WorkDirSuggestion[]>(() => {
@@ -1789,13 +1877,24 @@ export function ChatPage({
         },
       };
     }
+    const resolvedWorkDir =
+      chatExecMode === 'worktree' && worktreeAction === 'existing' && selectedExistingWorktreePath
+        ? selectedExistingWorktreePath
+        : workDir.trim();
+    const shouldCreateWorktree = chatExecMode === 'worktree' && worktreeAction === 'create';
     return {
       targetKey: 'new',
       target: {
         source: 'new',
         agentId: selectedAgentId,
         projectId: selectedProjectId,
-        workDir: workDir.trim(),
+        workDir: resolvedWorkDir,
+        createWorktree: shouldCreateWorktree,
+        worktreeBranch: shouldCreateWorktree ? newWtBranch.trim() : undefined,
+        worktreeBaseBranch: shouldCreateWorktree ? newWtBaseBranch.trim() : undefined,
+        worktreeLocationMode: shouldCreateWorktree ? newWtLocationMode : undefined,
+        worktreeCustomBaseDir:
+          shouldCreateWorktree && newWtLocationMode === 'custom' ? newWtCustomBaseDir.trim() : undefined,
         provider,
         model: provider === 'shell' ? '' : effectiveModel,
         reasoningEffort: provider === 'shell' ? '' : effectiveEffort,
@@ -1812,6 +1911,13 @@ export function ChatPage({
     selectedAgentId,
     selectedProjectId,
     workDir,
+    chatExecMode,
+    worktreeAction,
+    selectedExistingWorktreePath,
+    newWtBranch,
+    newWtBaseBranch,
+    newWtLocationMode,
+    newWtCustomBaseDir,
     provider,
     model,
     reasoningEffort,
@@ -1873,6 +1979,13 @@ export function ChatPage({
         };
         if (target.agentId) payload.agent_id = target.agentId;
         if (target.workDir?.trim()) payload.work_dir = target.workDir.trim();
+        if (target.createWorktree) {
+          payload.create_worktree = true;
+          if (target.worktreeBranch?.trim()) payload.worktree_branch = target.worktreeBranch.trim();
+          if (target.worktreeBaseBranch?.trim()) payload.worktree_base_branch = target.worktreeBaseBranch.trim();
+          if (target.worktreeLocationMode?.trim()) payload.worktree_location_mode = target.worktreeLocationMode.trim();
+          if (target.worktreeCustomBaseDir?.trim()) payload.worktree_custom_base_dir = target.worktreeCustomBaseDir.trim();
+        }
         const created = await apiFetch<AgentSession>('/api/v1/sessions', {
           method: 'POST',
           body: JSON.stringify(payload),
@@ -2296,6 +2409,26 @@ export function ChatPage({
     e?.preventDefault();
     if (!canSend) return;
 
+    const trimmedPrompt = prompt.trim();
+    if (attachments.length === 0 && activeProvider !== 'shell') {
+      const modelCmdMatch = trimmedPrompt.match(/^\/model(?:\s+(.*))?$/i);
+      if (modelCmdMatch) {
+        const nextModelArg = (modelCmdMatch[1] || '').trim();
+        setPrompt('');
+        setCursorPos(0);
+        setDismissedAutocompleteKey('');
+        if (nextModelArg) {
+          modelTouchedKeyRef.current = selectionKey || 'new';
+          setModel(nextModelArg);
+          setReasoningEffort('');
+          setQueueNotice(`モデルを ${nextModelArg} に切り替えました`);
+        } else {
+          setModelPickerOpenEpoch((n) => n + 1);
+        }
+        return;
+      }
+    }
+
     if (composerQueueReason !== null) {
       handleQueueCurrentDraft(composerQueueReason);
       return;
@@ -2304,13 +2437,14 @@ export function ChatPage({
     setBusy(true);
     setErrMsg('');
     setQueueNotice('');
-    const text = prompt.trim();
+    const text = trimmedPrompt;
     const currentAttachments = [...attachments];
     const { targetKey, target } = buildCurrentQueueTarget();
 
     try {
       await sendTargetPayload(targetKey, target, text, currentAttachments);
       setPrompt('');
+      setCursorPos(0);
       setAttachments([]);
     } catch (e: any) {
       const msg = e?.message || 'メッセージの送信に失敗しました';
@@ -2326,6 +2460,7 @@ export function ChatPage({
           classified.detail
         );
         setPrompt('');
+        setCursorPos(0);
         setAttachments([]);
         setQueueNotice('送信できなかったためキューに追加しました');
       } else {
@@ -2551,7 +2686,10 @@ export function ChatPage({
     }
 
     const cacheKey = `${activeModelAgentId || 'none'}::${activeProvider}::${activeComposerWorkDir}`;
-    const forceRefresh = commandsRefreshEpoch > 0;
+    const forceRefresh = commandsRefreshEpoch > lastHandledCommandsRefreshRef.current;
+    if (forceRefresh) {
+      lastHandledCommandsRefreshRef.current = commandsRefreshEpoch;
+    }
     const cached = !forceRefresh ? commandsCacheRef.current.get(cacheKey) : undefined;
     if (cached) {
       setHarnessCommands(cached.commands);
@@ -2575,11 +2713,15 @@ export function ChatPage({
     apiFetch<AgentCommandsResponse>(`/api/v1/agents/${activeModelAgentId}/commands?${qs.toString()}`)
       .then((res) => {
         if (cancelled) return;
-        const nextCmds = Array.isArray(res.commands) && res.commands.length > 0 ? res.commands : fallbackCmds;
-        const nextTrigs =
-          Array.isArray(res.triggers)
-            ? res.triggers.filter((t): t is AutocompleteTrigger => t === '/' || t === '$' || t === '@')
-            : defaultTriggers;
+        const parsedTrigs = Array.isArray(res.triggers)
+          ? res.triggers.filter((t): t is AutocompleteTrigger => t === '/' || t === '$' || t === '@')
+          : [];
+        const nextTrigs = parsedTrigs.length > 0 ? parsedTrigs : defaultTriggers;
+        const nextCmds = mergeCommandsWithFallback(
+          Array.isArray(res.commands) ? res.commands : [],
+          fallbackCmds,
+          nextTrigs
+        );
         commandsCacheRef.current.set(cacheKey, { commands: nextCmds, triggers: nextTrigs });
         setHarnessCommands(nextCmds);
         setHarnessTriggers(nextTrigs);
@@ -2721,6 +2863,10 @@ export function ChatPage({
   }, [autocompleteOpen, activeAutocompleteToken?.trigger, effectiveTriggers, prompt, harnessCommands]);
 
   const handleComposerKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.nativeEvent.isComposing || e.keyCode === 229) {
+      return;
+    }
+
     if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
       e.preventDefault();
       if (autocompleteTokenKey) setDismissedAutocompleteKey(autocompleteTokenKey);
@@ -2728,7 +2874,7 @@ export function ChatPage({
       return;
     }
 
-    if (autocompleteOpen && !e.nativeEvent.isComposing) {
+    if (autocompleteOpen) {
       if (e.key === 'Escape') {
         e.preventDefault();
         setDismissedAutocompleteKey(autocompleteTokenKey);
@@ -2754,6 +2900,12 @@ export function ChatPage({
           return;
         }
       }
+    }
+
+    if (e.key === 'Enter' && !e.shiftKey && !e.altKey) {
+      e.preventDefault();
+      if (autocompleteTokenKey) setDismissedAutocompleteKey(autocompleteTokenKey);
+      handleSubmitMessage();
     }
   };
 
@@ -3447,6 +3599,271 @@ export function ChatPage({
                   </button>
                 </div>
 
+                {/* Execution Environment Toggle: Local vs Git Worktree */}
+                <div className="space-y-2.5 pt-1 border-t border-slate-800/80">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div
+                      role="group"
+                      aria-label="Execution Mode"
+                      className="inline-flex items-center gap-0.5 p-0.5 rounded-lg bg-slate-950 border border-slate-800 text-[11px]"
+                    >
+                      <button
+                        type="button"
+                        data-testid="chat-mode-local"
+                        aria-pressed={chatExecMode === 'local'}
+                        onClick={() => setChatExecMode('local')}
+                        className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md font-medium transition ${
+                          chatExecMode === 'local'
+                            ? 'bg-slate-800 text-white'
+                            : 'text-slate-400 hover:text-slate-200'
+                        }`}
+                      >
+                        <Folder className="w-3 h-3" />
+                        Local
+                      </button>
+                      <button
+                        type="button"
+                        data-testid="chat-mode-worktree"
+                        aria-pressed={chatExecMode === 'worktree'}
+                        onClick={() => setChatExecMode('worktree')}
+                        className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md font-medium transition ${
+                          chatExecMode === 'worktree'
+                            ? 'bg-indigo-600 text-white'
+                            : 'text-slate-400 hover:text-slate-200'
+                        }`}
+                      >
+                        <GitBranch className="w-3 h-3" />
+                        Git Worktree
+                        {repoWorktreesData?.is_git_repo && repoWorktreesData.worktrees.length > 1 && (
+                          <span className="px-1 rounded bg-indigo-500/30 text-[10px]">
+                            {repoWorktreesData.worktrees.length}
+                          </span>
+                        )}
+                      </button>
+                    </div>
+
+                    <div className="flex items-center gap-1.5 text-[11px]">
+                      {repoWorktreesLoading && <Loader2 className="w-3 h-3 animate-spin text-indigo-400" />}
+                      {targetAgent && effectiveNewChatRepoProbe && repoWorktreesData?.is_git_repo && (
+                        <button
+                          type="button"
+                          data-testid="newchat-open-worktree-manager"
+                          onClick={() =>
+                            setWorktreeModal({
+                              agentId: targetAgent.id,
+                              workDir:
+                                chatExecMode === 'worktree' &&
+                                worktreeAction === 'existing' &&
+                                selectedExistingWorktreePath
+                                  ? selectedExistingWorktreePath
+                                  : effectiveNewChatRepoProbe,
+                              initialTab: 'manage',
+                            })
+                          }
+                          className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-slate-950 hover:bg-slate-800 border border-slate-700 text-slate-300 hover:text-white transition"
+                        >
+                          <FolderGit2 className="w-3 h-3 text-indigo-400" />
+                          管理・マージ・PR
+                        </button>
+                      )}
+                      {onOpenWorktreeSettings && (
+                        <button
+                          type="button"
+                          onClick={onOpenWorktreeSettings}
+                          className="p-1 rounded-md bg-slate-950 hover:bg-slate-800 border border-slate-800 text-slate-400 hover:text-white transition"
+                          title="Worktree 作成先・運用設定"
+                        >
+                          <Settings className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {chatExecMode === 'worktree' && (
+                    <div
+                      data-testid="chat-worktree-panel"
+                      className="rounded-xl bg-slate-950/70 border border-indigo-500/30 p-3 space-y-2.5 text-xs"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="inline-flex items-center gap-1">
+                          <button
+                            type="button"
+                            data-testid="chat-wt-action-create"
+                            onClick={() => setWorktreeAction('create')}
+                            className={`px-2.5 py-1 rounded-md text-[11px] font-medium border transition ${
+                              worktreeAction === 'create'
+                                ? 'bg-indigo-600/25 border-indigo-500 text-indigo-100'
+                                : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-slate-200'
+                            }`}
+                          >
+                            + 新規 Worktree を作成
+                          </button>
+                          <button
+                            type="button"
+                            data-testid="chat-wt-action-existing"
+                            onClick={() => setWorktreeAction('existing')}
+                            className={`px-2.5 py-1 rounded-md text-[11px] font-medium border transition ${
+                              worktreeAction === 'existing'
+                                ? 'bg-indigo-600/25 border-indigo-500 text-indigo-100'
+                                : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-slate-200'
+                            }`}
+                          >
+                            既存 Worktree を選択 ({repoWorktreesData?.worktrees?.length || 0})
+                          </button>
+                        </div>
+                        {repoWorktreesData?.is_git_repo && (
+                          <span className="text-[10px] text-slate-500 font-mono">
+                            base: {repoWorktreesData.default_branch || 'main'} · mode:{' '}
+                            {newWtLocationMode === 'agent_default'
+                              ? repoWorktreesData.agent_worktree_mode || 'managed'
+                              : newWtLocationMode}
+                          </span>
+                        )}
+                      </div>
+
+                      {worktreeAction === 'create' ? (
+                        <div className="space-y-2">
+                          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                            <div>
+                              <label className="block text-[10px] text-slate-400 mb-1">
+                                ブランチ名（空欄で自動生成）
+                              </label>
+                              <input
+                                data-testid="chat-wt-branch-input"
+                                value={newWtBranch}
+                                onChange={(e) => setNewWtBranch(e.target.value)}
+                                placeholder="vp/feat-name"
+                                className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs font-mono text-slate-100"
+                              />
+                            </div>
+                            <div>
+                              <label className="block text-[10px] text-slate-400 mb-1">ベースブランチ</label>
+                              {repoWorktreesData?.branches?.length ? (
+                                <select
+                                  data-testid="chat-wt-base-select"
+                                  aria-label="ベースブランチ"
+                                  value={newWtBaseBranch || repoWorktreesData.default_branch || 'main'}
+                                  onChange={(e) => setNewWtBaseBranch(e.target.value)}
+                                  className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs font-mono text-slate-200"
+                                >
+                                  {repoWorktreesData.branches.map((b) => (
+                                    <option key={b} value={b}>
+                                      {b}
+                                    </option>
+                                  ))}
+                                </select>
+                              ) : (
+                                <input
+                                  data-testid="chat-wt-base-input"
+                                  value={newWtBaseBranch}
+                                  onChange={(e) => setNewWtBaseBranch(e.target.value)}
+                                  placeholder="main"
+                                  className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs font-mono text-slate-100"
+                                />
+                              )}
+                            </div>
+                            <div>
+                              <label className="block text-[10px] text-slate-400 mb-1">作成先ポリシー</label>
+                              <select
+                                data-testid="chat-wt-location-select"
+                                aria-label="Worktree 作成先ポリシー"
+                                value={newWtLocationMode}
+                                onChange={(e) => setNewWtLocationMode(e.target.value as WorktreeLocationMode)}
+                                className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-slate-200"
+                              >
+                                <option value="agent_default">設定/エージェント既定</option>
+                                <option value="managed">管理ディレクトリ (~/.vibe-planet/worktrees)</option>
+                                <option value="repo_dotdir">リポジトリ内 (.worktrees/)</option>
+                                <option value="sibling">隣接 (&lt;repo&gt;-worktrees/)</option>
+                                <option value="custom">カスタムディレクトリ</option>
+                              </select>
+                            </div>
+                          </div>
+                          {newWtLocationMode === 'custom' && (
+                            <input
+                              data-testid="chat-wt-custom-dir-input"
+                              value={newWtCustomBaseDir}
+                              onChange={(e) => setNewWtCustomBaseDir(e.target.value)}
+                              placeholder="カスタムベースディレクトリ（例: /home/user/worktrees）"
+                              className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs font-mono text-slate-100"
+                            />
+                          )}
+                        </div>
+                      ) : (
+                        <div className="space-y-1.5 max-h-40 overflow-y-auto" data-testid="chat-existing-worktree-list">
+                          {repoWorktreesData?.worktrees?.length ? (
+                            repoWorktreesData.worktrees.map((wt) => {
+                              const selected = selectedExistingWorktreePath === wt.path;
+                              return (
+                                <div
+                                  key={wt.path}
+                                  onClick={() => setSelectedExistingWorktreePath(wt.path)}
+                                  data-testid={`chat-existing-wt-${wt.branch || 'detached'}`}
+                                  className={`px-2.5 py-2 rounded-lg border cursor-pointer flex items-center justify-between gap-2 transition ${
+                                    selected
+                                      ? 'bg-indigo-600/20 border-indigo-500 text-white'
+                                      : 'bg-slate-900/70 border-slate-800 text-slate-300 hover:border-slate-700'
+                                  }`}
+                                >
+                                  <div className="min-w-0 flex-1">
+                                    <div className="flex flex-wrap items-center gap-1.5">
+                                      <GitBranch className="w-3 h-3 text-indigo-400 shrink-0" />
+                                      <span className="font-mono text-[11px] font-medium">
+                                        {wt.branch || '(detached)'}
+                                      </span>
+                                      {wt.is_main && (
+                                        <span className="px-1 rounded bg-slate-800 text-[9px] text-slate-400">
+                                          MAIN
+                                        </span>
+                                      )}
+                                      {wt.dirty && (
+                                        <span className="px-1 rounded bg-amber-500/15 text-[9px] text-amber-300">
+                                          dirty
+                                        </span>
+                                      )}
+                                      {((wt.ahead ?? 0) > 0 || (wt.behind ?? 0) > 0) && (
+                                        <span className="text-[10px] font-mono text-slate-400">
+                                          ↑{wt.ahead || 0} ↓{wt.behind || 0}
+                                        </span>
+                                      )}
+                                    </div>
+                                    <div className="text-[10px] font-mono text-slate-500 truncate mt-0.5">
+                                      {wt.path}
+                                    </div>
+                                  </div>
+                                  {!wt.is_main && (
+                                    <button
+                                      type="button"
+                                      data-testid={`chat-existing-wt-remove-${wt.branch || 'detached'}`}
+                                      disabled={removingWtPath === wt.path}
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        void handleRemoveInlineWorktree(wt);
+                                      }}
+                                      className="p-1 rounded text-slate-500 hover:text-rose-400 hover:bg-rose-500/10 transition shrink-0"
+                                      title="この Worktree を削除"
+                                    >
+                                      {removingWtPath === wt.path ? (
+                                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                      ) : (
+                                        <Trash2 className="w-3.5 h-3.5" />
+                                      )}
+                                    </button>
+                                  )}
+                                </div>
+                              );
+                            })
+                          ) : (
+                            <div className="text-[11px] text-slate-500 py-2 text-center">
+                              Git リポジトリを指定すると既存の Worktree が自動的に検出されます。
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+
                 {/* Provider Pills */}
                 <div role="group" aria-label="Provider" className="flex flex-wrap items-center gap-1.5">
                   {PROVIDERS.map((p) => {
@@ -3550,32 +3967,54 @@ export function ChatPage({
                 )}
               </ConversationHeading>
 
-              {activeWorkspace && (
-                <div className="flex items-center gap-0.5 bg-slate-900 p-0.5 rounded-lg border border-slate-800 text-xs shrink-0">
-                  {(
-                    [
-                      ['chat', 'Chat', MessageSquare],
-                      ['diff', 'Diff', GitCommit],
-                      ['terminal', 'Terminal', TerminalIcon],
-                      ['files', 'Files', FileCode2],
-                    ] as const
-                  ).map(([id, label, Icon]) => (
-                    <button
-                      key={id}
-                      type="button"
-                      onClick={() => setManagedSubView(id)}
-                      className={`inline-flex items-center gap-1 px-2 sm:px-2.5 py-1 rounded-md transition ${
-                        managedSubView === id
-                          ? 'bg-indigo-600 text-white font-medium'
-                          : 'text-slate-400 hover:text-slate-200'
-                      }`}
-                    >
-                      <Icon className="w-3.5 h-3.5" />
-                      <span className="hidden sm:inline">{label}</span>
-                    </button>
-                  ))}
-                </div>
-              )}
+              <div className="flex items-center gap-1.5 shrink-0">
+                {activeManagedSession && (activeWorkspace?.worktree_path || activeManagedSession.work_dir) && (
+                  <button
+                    type="button"
+                    data-testid="chat-open-worktree-modal"
+                    onClick={() =>
+                      setWorktreeModal({
+                        agentId: activeManagedSession.agent_id,
+                        workDir: activeWorkspace?.worktree_path || activeManagedSession.work_dir || '',
+                        initialTab: 'compare',
+                        defaultTitle: activeManagedSession.title || '',
+                      })
+                    }
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-slate-900 hover:bg-indigo-600/25 border border-slate-700 hover:border-indigo-500/60 text-indigo-200 text-xs transition"
+                    title="Git Worktree の比較・ローカルマージ・Push / PR 作成・削除"
+                  >
+                    <GitBranch className="w-3.5 h-3.5 text-indigo-400" />
+                    <span className="hidden sm:inline">Worktree</span>
+                  </button>
+                )}
+
+                {activeWorkspace && (
+                  <div className="flex items-center gap-0.5 bg-slate-900 p-0.5 rounded-lg border border-slate-800 text-xs shrink-0">
+                    {(
+                      [
+                        ['chat', 'Chat', MessageSquare],
+                        ['diff', 'Diff', GitCommit],
+                        ['terminal', 'Terminal', TerminalIcon],
+                        ['files', 'Files', FileCode2],
+                      ] as const
+                    ).map(([id, label, Icon]) => (
+                      <button
+                        key={id}
+                        type="button"
+                        onClick={() => setManagedSubView(id)}
+                        className={`inline-flex items-center gap-1 px-2 sm:px-2.5 py-1 rounded-md transition ${
+                          managedSubView === id
+                            ? 'bg-indigo-600 text-white font-medium'
+                            : 'text-slate-400 hover:text-slate-200'
+                        }`}
+                      >
+                        <Icon className="w-3.5 h-3.5" />
+                        <span className="hidden sm:inline">{label}</span>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
             </div>
 
             {!activeManagedSession ? (
@@ -3671,25 +4110,47 @@ export function ChatPage({
                 )}
               </ConversationHeading>
 
-              <button
-                type="button"
-                onClick={() => {
-                  clearLocalHandoffTimers();
-                  if (isActiveRunning && localContinueSessionId) {
-                    syncLocalLiveTurnEvents(localContinueSessionId, false);
-                  } else {
-                    localLiveEventsRef.current = [];
-                    setLocalLiveEvents([]);
-                  }
-                  loadLocalDetail(selection.agentId, selection.id, { ignoreVersion: true });
-                }}
-                className="inline-flex items-center gap-1 p-1.5 sm:px-2.5 sm:py-1.5 rounded-lg bg-transparent sm:bg-slate-900 hover:bg-slate-800 border border-transparent sm:border-slate-800 text-xs text-slate-400 hover:text-slate-200 shrink-0 transition"
-                title="最新のローカルログを再読み込み"
-                aria-busy={localDetailLoading}
-              >
-                <RefreshCw className={`w-3.5 h-3.5 ${localDetailLoading ? 'text-indigo-400' : ''}`} />
-                <span className="hidden sm:inline">Refresh</span>
-              </button>
+              <div className="flex items-center gap-1.5 shrink-0">
+                {localDetail?.cwd && (
+                  <button
+                    type="button"
+                    data-testid="chat-open-worktree-modal"
+                    onClick={() =>
+                      setWorktreeModal({
+                        agentId: selection.agentId,
+                        workDir: localDetail.cwd || '',
+                        initialTab: 'compare',
+                        defaultTitle: localDetail.title || '',
+                      })
+                    }
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-slate-900 hover:bg-indigo-600/25 border border-slate-700 hover:border-indigo-500/60 text-indigo-200 text-xs transition"
+                    title="Git Worktree の比較・ローカルマージ・Push / PR 作成・削除"
+                  >
+                    <GitBranch className="w-3.5 h-3.5 text-indigo-400" />
+                    <span className="hidden sm:inline">Worktree</span>
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    clearLocalHandoffTimers();
+                    if (isActiveRunning && localContinueSessionId) {
+                      syncLocalLiveTurnEvents(localContinueSessionId, false);
+                    } else {
+                      localLiveEventsRef.current = [];
+                      setLocalLiveEvents([]);
+                    }
+                    loadLocalDetail(selection.agentId, selection.id, { ignoreVersion: true });
+                  }}
+                  className="inline-flex items-center gap-1 p-1.5 sm:px-2.5 sm:py-1.5 rounded-lg bg-transparent sm:bg-slate-900 hover:bg-slate-800 border border-transparent sm:border-slate-800 text-xs text-slate-400 hover:text-slate-200 shrink-0 transition"
+                  title="最新のローカルログを再読み込み"
+                  aria-busy={localDetailLoading}
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${localDetailLoading ? 'text-indigo-400' : ''}`} />
+                  <span className="hidden sm:inline">Refresh</span>
+                </button>
+              </div>
             </div>
 
             {localDetailErr ? (
@@ -3742,6 +4203,22 @@ export function ChatPage({
                     : ''
               }
               onOpenReviewSettings={onOpenReviewSettings}
+              onOpenWorktreeActions={
+                activeReviewAgentId && activeReviewWorkDir
+                  ? (initialTab = 'compare') =>
+                      setWorktreeModal({
+                        agentId: activeReviewAgentId,
+                        workDir: activeReviewWorkDir,
+                        initialTab,
+                        defaultTitle:
+                          selection?.source === 'managed'
+                            ? activeManagedSession?.title || ''
+                            : selection?.source === 'local'
+                              ? localDetail?.title || ''
+                              : '',
+                      })
+                  : undefined
+              }
             />
           )}
 
@@ -4026,6 +4503,7 @@ export function ChatPage({
                       agentId={activeModelAgentId}
                       value={model}
                       effort={reasoningEffort}
+                      openTrigger={modelPickerOpenEpoch}
                       onChange={(nextModel, nextEffort) => {
                         modelTouchedKeyRef.current = selectionKey || 'new';
                         setModel(nextModel);
@@ -4240,6 +4718,28 @@ export function ChatPage({
             </div>
           </form>
         </div>
+      )}
+
+      {/* Git Worktree Action Modal (Compare / Local Merge / Push & PR / Manage) */}
+      {worktreeModal && (
+        <WorktreeActionModal
+          open={Boolean(worktreeModal)}
+          onClose={() => setWorktreeModal(null)}
+          agentId={worktreeModal.agentId}
+          workDir={worktreeModal.workDir}
+          initialTab={worktreeModal.initialTab}
+          defaultTitle={worktreeModal.defaultTitle}
+          onWorktreeChanged={() => {
+            setWorktreeRefreshEpoch((n) => n + 1);
+            setReviewRefreshSignal((n) => n + 1);
+            onRefreshAll();
+          }}
+          onSelectWorktree={(wt) => {
+            setWorkDir(wt.path);
+            setSelectedExistingWorktreePath(wt.path);
+          }}
+          onOpenWorktreeSettings={onOpenWorktreeSettings}
+        />
       )}
 
       {/* Auto-Discover & Import Local Projects Modal */}

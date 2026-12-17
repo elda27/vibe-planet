@@ -12,6 +12,7 @@ import {
   Download,
   FileDiff,
   Fingerprint,
+  GitBranch,
   GitCommit,
   Globe,
   Key,
@@ -44,18 +45,21 @@ import {
   UserNotificationSettings,
   UserReviewSettings,
   UserSettingsResponse,
+  UserWorktreeSettings,
+  WorktreeLocationMode,
   apiFetch,
   registerPasskey,
 } from '../api/client';
 import { NotificationSettingsPanel } from '../components/NotificationSettingsPanel';
 import { evaluateFilterPreview } from '../utils/reviewFilterPreview';
 
-export type SettingsTab = 'account' | 'notifications' | 'review' | 'security' | 'mcp' | 'auth' | 'system';
+export type SettingsTab = 'account' | 'notifications' | 'review' | 'worktree' | 'security' | 'mcp' | 'auth' | 'system';
 
 export const VALID_SETTINGS_TABS = new Set<SettingsTab>([
   'account',
   'notifications',
   'review',
+  'worktree',
   'security',
   'mcp',
   'auth',
@@ -233,6 +237,18 @@ export function SettingsPage({
   const [reviewMsg, setReviewMsg] = useState('');
   const [reviewErr, setReviewErr] = useState('');
 
+  // Git Worktree settings
+  const [worktreeSettings, setWorktreeSettings] = useState<UserWorktreeSettings>({
+    location_mode: 'agent_default',
+    custom_base_dir: '',
+    default_branch_prefix: 'vp/',
+    default_merge_strategy: 'merge',
+    auto_delete_branch_on_remove: false,
+  });
+  const [worktreeBusy, setWorktreeBusy] = useState(false);
+  const [worktreeMsg, setWorktreeMsg] = useState('');
+  const [worktreeErr, setWorktreeErr] = useState('');
+
   useEffect(() => {
     setDisplayName(user.display_name || '');
     setEmail(user.email || '');
@@ -314,6 +330,15 @@ export function SettingsPage({
         setCustomDenyText((res.review.custom_deny_patterns || []).join('\n'));
         setCustomAllowText((res.review.custom_allow_patterns || []).join('\n'));
       }
+      if (res.worktree) {
+        setWorktreeSettings({
+          location_mode: res.worktree.location_mode || 'agent_default',
+          custom_base_dir: res.worktree.custom_base_dir || '',
+          default_branch_prefix: res.worktree.default_branch_prefix || 'vp/',
+          default_merge_strategy: res.worktree.default_merge_strategy || 'merge',
+          auto_delete_branch_on_remove: Boolean(res.worktree.auto_delete_branch_on_remove),
+        });
+      }
       if (Array.isArray(res.presets)) {
         setFilterPresets(res.presets);
       }
@@ -325,7 +350,7 @@ export function SettingsPage({
   }, []);
 
   useEffect(() => {
-    if (activeTab === 'review') {
+    if (activeTab === 'review' || activeTab === 'worktree') {
       loadUserReviewSettings().catch(() => {});
     } else if (activeTab === 'security') {
       loadSecurityData().catch(() => {});
@@ -571,6 +596,27 @@ export function SettingsPage({
     }
   };
 
+  const handleSaveUserWorktreeSettings = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setWorktreeBusy(true);
+    setWorktreeMsg('');
+    setWorktreeErr('');
+    try {
+      const res = await apiFetch<UserSettingsResponse>('/api/v1/settings/user', {
+        method: 'PUT',
+        body: JSON.stringify({ worktree: worktreeSettings }),
+      });
+      if (res.worktree) {
+        setWorktreeSettings(res.worktree);
+      }
+      setWorktreeMsg('Git Worktree 設定を保存しました。');
+    } catch (err: any) {
+      setWorktreeErr(err.message || 'Worktree 設定の保存に失敗しました');
+    } finally {
+      setWorktreeBusy(false);
+    }
+  };
+
   const togglePresetCategory = (categoryId: string, enabled: boolean) => {
     setReviewSettings((prev) => {
       const cur = new Set(prev.disabled_preset_categories || []);
@@ -602,6 +648,13 @@ export function SettingsPage({
       desc: 'Apply 自動コミット・機密フィルタ',
       icon: FileDiff,
       badge: reviewSettings.auto_commit_on_apply ? 'AUTO' : undefined,
+    },
+    {
+      id: 'worktree',
+      label: 'Git Worktree',
+      desc: '作成先ディレクトリ・既定ブランチ・マージ',
+      icon: GitBranch,
+      badge: worktreeSettings.location_mode !== 'agent_default' ? worktreeSettings.location_mode.toUpperCase() : undefined,
     },
     { id: 'security', label: 'セキュリティ', desc: 'Passkey・PAT・セッション・監査', icon: Shield },
     { id: 'mcp', label: 'MCP サーバー', desc: '外部エージェント連携', icon: Terminal },
@@ -2011,6 +2064,178 @@ export function SettingsPage({
                 >
                   <Save className="w-3.5 h-3.5" />
                   <span>{reviewBusy ? '保存中...' : '設定を保存'}</span>
+                </button>
+              </div>
+            </form>
+          )}
+
+          {activeTab === 'worktree' && (
+            <form
+              onSubmit={handleSaveUserWorktreeSettings}
+              data-testid="worktree-settings-panel"
+              className="space-y-5"
+            >
+              <div className="bg-slate-900/60 border border-slate-800 rounded-xl p-5 space-y-4">
+                <div className="flex items-start justify-between gap-3">
+                  <div>
+                    <h2 className="text-sm font-semibold text-white flex items-center gap-2">
+                      <GitBranch className="w-4 h-4 text-indigo-400" />
+                      Git Worktree 作成先・運用ポリシー
+                    </h2>
+                    <p className="text-xs text-slate-400 mt-1">
+                      Chat / Kanban から新規 Worktree を作成する際の配置先、ブランチ接頭辞、ローカルマージ戦略を設定します。
+                    </p>
+                  </div>
+                </div>
+
+                {worktreeErr && (
+                  <div className="p-3 rounded-lg bg-rose-500/10 border border-rose-500/35 text-rose-200 text-xs">
+                    {worktreeErr}
+                  </div>
+                )}
+                {worktreeMsg && (
+                  <div
+                    data-testid="worktree-settings-saved"
+                    className="p-3 rounded-lg bg-emerald-500/10 border border-emerald-500/35 text-emerald-200 text-xs flex items-center gap-2"
+                  >
+                    <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+                    <span>{worktreeMsg}</span>
+                  </div>
+                )}
+
+                <div className="space-y-2">
+                  <label className="block text-xs font-medium text-slate-300">Worktree 作成先モード</label>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    {(
+                      [
+                        {
+                          id: 'agent_default',
+                          title: 'エージェント既定を使用',
+                          desc: '各エージェントの --worktree-mode / VP_WORKTREE_MODE（未指定時は管理ディレクトリ）に従います。',
+                        },
+                        {
+                          id: 'managed',
+                          title: 'エージェント管理下',
+                          desc: '~/.vibe-planet/worktrees/<name> に隔離して作成します。',
+                        },
+                        {
+                          id: 'repo_dotdir',
+                          title: 'リポジトリ内 (.worktrees/)',
+                          desc: '<repo>/.worktrees/<name> に作成し、.git/info/exclude へ自動除外します。',
+                        },
+                        {
+                          id: 'sibling',
+                          title: 'リポジトリ隣接',
+                          desc: '<parent>/<repo>-worktrees/<name> に作成します（allowed_roots 内）。',
+                        },
+                        {
+                          id: 'custom',
+                          title: 'カスタムベースディレクトリ',
+                          desc: '指定したベースディレクトリ配下に作成します（allowed_roots 内厳格検証）。',
+                        },
+                      ] as { id: WorktreeLocationMode; title: string; desc: string }[]
+                    ).map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        data-testid={`wt-location-mode-${opt.id}`}
+                        onClick={() => setWorktreeSettings((prev) => ({ ...prev, location_mode: opt.id }))}
+                        className={`p-3 rounded-xl border text-left transition ${
+                          worktreeSettings.location_mode === opt.id
+                            ? 'bg-indigo-600/20 border-indigo-500 text-white'
+                            : 'bg-slate-950/60 border-slate-800 text-slate-300 hover:border-slate-700'
+                        }`}
+                      >
+                        <div className="text-xs font-semibold">{opt.title}</div>
+                        <div className="text-[11px] text-slate-400 mt-1">{opt.desc}</div>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {worktreeSettings.location_mode === 'custom' && (
+                  <div>
+                    <label className="block text-xs text-slate-300 mb-1">カスタムベースディレクトリ</label>
+                    <input
+                      data-testid="wt-custom-base-dir"
+                      value={worktreeSettings.custom_base_dir}
+                      onChange={(e) =>
+                        setWorktreeSettings((prev) => ({ ...prev, custom_base_dir: e.target.value }))
+                      }
+                      placeholder="/home/user/worktrees"
+                      className="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-xs font-mono text-slate-100"
+                    />
+                  </div>
+                )}
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-1">
+                  <div>
+                    <label className="block text-xs text-slate-300 mb-1">既定ブランチプレフィックス</label>
+                    <input
+                      data-testid="wt-branch-prefix"
+                      value={worktreeSettings.default_branch_prefix}
+                      onChange={(e) =>
+                        setWorktreeSettings((prev) => ({ ...prev, default_branch_prefix: e.target.value }))
+                      }
+                      placeholder="vp/"
+                      className="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-xs font-mono text-slate-100"
+                    />
+                    <p className="text-[11px] text-slate-500 mt-1">
+                      ブランチ名を空欄で Worktree 作成した場合に自動付与されます（例: vp/a1b2c3d4）。
+                    </p>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs text-slate-300 mb-1">既定のローカルマージ戦略</label>
+                    <select
+                      data-testid="wt-merge-strategy"
+                      value={worktreeSettings.default_merge_strategy}
+                      onChange={(e) =>
+                        setWorktreeSettings((prev) => ({
+                          ...prev,
+                          default_merge_strategy: e.target.value as 'merge' | 'squash' | 'rebase',
+                        }))
+                      }
+                      className="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-xs text-slate-100"
+                    >
+                      <option value="merge">Merge Commit (履歴を保持)</option>
+                      <option value="squash">Squash & Merge (1 コミットに統合)</option>
+                      <option value="rebase">Rebase & Fast-Forward</option>
+                    </select>
+                  </div>
+                </div>
+
+                <Toggle
+                  checked={worktreeSettings.auto_delete_branch_on_remove}
+                  onChange={(next) =>
+                    setWorktreeSettings((prev) => ({ ...prev, auto_delete_branch_on_remove: next }))
+                  }
+                  label="Worktree 削除時にブランチも自動削除する（既定値）"
+                  description="Worktree 削除操作時のチェックボックス初期値に反映されます。"
+                />
+
+                <div className="p-3.5 rounded-xl bg-slate-950/70 border border-slate-800 space-y-1.5">
+                  <div className="text-xs font-medium text-slate-200">エージェント側でのデフォルト指定方法</div>
+                  <p className="text-[11px] text-slate-400">
+                    各エージェントホストごとに作成先を固定したい場合は、起動フラグまたは環境変数で指定できます。
+                  </p>
+                  <pre className="text-[11px] font-mono text-indigo-300 bg-slate-900/90 border border-slate-800 rounded-lg p-2.5 overflow-x-auto">
+{`vibe-planet-agent run --worktree-mode repo_dotdir
+# またはカスタムディレクトリ:
+VP_WORKTREE_MODE=custom VP_WORKTREE_DIR=~/worktrees vibe-planet-agent run`}
+                  </pre>
+                </div>
+              </div>
+
+              <div className="flex justify-end">
+                <button
+                  type="submit"
+                  data-testid="wt-settings-save"
+                  disabled={worktreeBusy}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white text-xs font-medium transition shadow-sm"
+                >
+                  <Save className="w-3.5 h-3.5" />
+                  <span>{worktreeBusy ? '保存中...' : 'Worktree 設定を保存'}</span>
                 </button>
               </div>
             </form>

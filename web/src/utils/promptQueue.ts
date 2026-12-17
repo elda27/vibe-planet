@@ -23,6 +23,11 @@ export interface QueuedPromptTarget {
   title?: string;
   projectId?: string;
   workDir?: string;
+  createWorktree?: boolean;
+  worktreeBranch?: string;
+  worktreeBaseBranch?: string;
+  worktreeLocationMode?: string;
+  worktreeCustomBaseDir?: string;
   provider: string;
   model: string;
   reasoningEffort: string;
