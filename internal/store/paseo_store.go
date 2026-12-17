@@ -157,6 +157,12 @@ func (s *Store) GetProject(ctx context.Context, userID, projectID string) (Proje
 
 func (s *Store) UpdateProject(ctx context.Context, userID string, p Project) (Project, error) {
 	p.RepoPath = normalizeProjectRepoPath(p.RepoPath)
+	if strings.TrimSpace(p.DefaultBranch) == "" {
+		p.DefaultBranch = "main"
+	}
+	if strings.TrimSpace(p.DefaultProvider) == "" {
+		p.DefaultProvider = "claude"
+	}
 	var agentArg any
 	if p.AgentID != "" {
 		agentArg = p.AgentID

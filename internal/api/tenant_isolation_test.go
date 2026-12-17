@@ -145,6 +145,17 @@ func (f *fakeTenantResourceStore) UpdateProject(_ context.Context, userID string
 	return p, nil
 }
 
+func (f *fakeTenantResourceStore) DeleteProject(_ context.Context, userID, projectID string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	cur, ok := f.projects[projectID]
+	if !ok || cur.OwnerUserID != userID {
+		return store.ErrNotFound
+	}
+	delete(f.projects, projectID)
+	return nil
+}
+
 func (f *fakeTenantResourceStore) GetWorkspace(_ context.Context, userID, workspaceID string) (store.Workspace, error) {
 	f.mu.RLock()
 	defer f.mu.RUnlock()

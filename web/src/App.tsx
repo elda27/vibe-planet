@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Command,
   Cpu,
+  FolderGit2,
   FolderKanban,
   LogOut,
   MessageSquare,
@@ -35,9 +36,10 @@ import { CommandPalette } from './components/CommandPalette';
 import { NotificationCenter } from './components/NotificationCenter';
 import { NotificationToast } from './components/NotificationToast';
 import { AgentsPage } from './pages/AgentsPage';
-import { ChatPage, ChatSelection } from './pages/ChatPage';
+import { ChatPage, ChatProjectLaunchRequest, ChatSelection } from './pages/ChatPage';
 import { KanbanPage } from './pages/KanbanPage';
 import { LoginPage } from './pages/LoginPage';
+import { ProjectsPage } from './pages/ProjectsPage';
 import { SettingsPage, SettingsTab, VALID_SETTINGS_TABS } from './pages/SettingsPage';
 import { ShellLaunchRequest, ShellPage } from './pages/ShellPage';
 import {
@@ -65,7 +67,7 @@ import {
   saveUnreadConversations,
 } from './utils/unreadConversations';
 
-type View = 'chat' | 'shell' | 'kanban' | 'agents' | 'settings';
+type View = 'chat' | 'shell' | 'kanban' | 'projects' | 'agents' | 'settings';
 
 interface RouteState {
   view: View;
@@ -86,7 +88,7 @@ function sameChatSelection(a: ChatSelection, b: ChatSelection): boolean {
   return false;
 }
 
-const VALID_VIEWS = new Set<View>(['chat', 'shell', 'kanban', 'agents', 'settings']);
+const VALID_VIEWS = new Set<View>(['chat', 'shell', 'kanban', 'projects', 'agents', 'settings']);
 
 function parseRouteHash(hash: string): RouteState {
   const cleaned = (hash || '').replace(/^#\/?/, '');
@@ -166,6 +168,7 @@ export function App() {
   const [shellMounted, setShellMounted] = useState(initialRoute.view === 'shell');
   const [shellFullscreen, setShellFullscreen] = useState(false);
   const [shellLaunchRequest, setShellLaunchRequest] = useState<ShellLaunchRequest | null>(null);
+  const [chatProjectLaunchRequest, setChatProjectLaunchRequest] = useState<ChatProjectLaunchRequest | null>(null);
 
   const [projects, setProjects] = useState<Project[]>([]);
   const [agents, setAgents] = useState<Agent[]>([]);
@@ -1330,6 +1333,9 @@ export function App() {
             msg.type === 'task.updated' ||
             msg.type === 'task.deleted' ||
             msg.type === 'workspace.created' ||
+            msg.type === 'project.created' ||
+            msg.type === 'project.updated' ||
+            msg.type === 'project.deleted' ||
             msg.type === 'projects.synced' ||
             msg.type === 'kanban_workspace.created' ||
             msg.type === 'kanban_workspace.updated' ||
@@ -1565,6 +1571,29 @@ export function App() {
     [navigateTo]
   );
 
+  const openShellForProject = useCallback(
+    (project: Project, agent: Agent) => {
+      setShellMounted(true);
+      setShellLaunchRequest({
+        kind: 'agent',
+        agentId: agent.id,
+        workDir: project.repo_path || undefined,
+        label: project.name,
+        nonce: Date.now(),
+      });
+      navigateTo('shell', null);
+    },
+    [navigateTo]
+  );
+
+  const openChatForProject = useCallback(
+    (project: Project) => {
+      setChatProjectLaunchRequest({ project, nonce: Date.now() });
+      navigateTo('chat', null);
+    },
+    [navigateTo]
+  );
+
   const handleLogout = async () => {
     await apiFetch('/api/v1/auth/logout', { method: 'POST' }).catch(() => {});
     closePalette();
@@ -1685,6 +1714,7 @@ export function App() {
                 ['chat', runningSessionsCount > 0 ? `Chat (${runningSessionsCount})` : 'Chat', MessageSquare],
                 ['shell', 'Shell', Terminal],
                 ['kanban', 'Kanban', FolderKanban],
+                ['projects', `Projects (${projects.length})`, FolderGit2],
                 ['agents', `Agents (${onlineAgentsCount}/${agents.length})`, Cpu],
               ] as const
             ).map(([id, label, Icon]) => (
@@ -1812,6 +1842,8 @@ export function App() {
             localErrors={localErrors}
             selection={chatSelection}
             onSelect={(sel) => navigateTo('chat', sel)}
+            launchProject={chatProjectLaunchRequest}
+            onConsumeLaunchProject={() => setChatProjectLaunchRequest(null)}
             sidebarOpen={historyDrawerOpen}
             onSidebarOpenChange={setHistoryDrawerOpen}
             onScrollDirection={handleChatScrollDirection}
@@ -1839,7 +1871,7 @@ export function App() {
           />
         </main>
       ) : view !== 'shell' ? (
-        <main className="flex-1 max-w-[1600px] w-full mx-auto p-4 md:p-6">
+        <main className="flex-1 max-w-[1600px] w-full mx-auto p-3 sm:p-4 md:p-6">
           {view === 'kanban' && (
             <KanbanPage
               projects={projects}
@@ -1857,6 +1889,19 @@ export function App() {
               onRefresh={loadData}
               liveEvents={liveEvents}
               syncGeneration={syncGeneration}
+            />
+          )}
+          {view === 'projects' && (
+            <ProjectsPage
+              projects={projects}
+              agents={agents}
+              tasks={tasks}
+              workspaces={workspaces}
+              sessions={sessions}
+              onRefresh={loadData}
+              onOpenChat={openChatForProject}
+              onOpenShell={openShellForProject}
+              onOpenKanban={() => navigateTo('kanban', null)}
             />
           )}
           {view === 'agents' && (

@@ -33,6 +33,7 @@ type tenantResourceStore interface {
 	ListProjects(ctx context.Context, userID string) ([]store.Project, error)
 	CreateProject(ctx context.Context, userID string, p store.Project) (store.Project, error)
 	UpdateProject(ctx context.Context, userID string, p store.Project) (store.Project, error)
+	DeleteProject(ctx context.Context, userID, projectID string) error
 	GetWorkspace(ctx context.Context, userID, workspaceID string) (store.Workspace, error)
 	GetAgentSession(ctx context.Context, userID, sessionID string) (store.AgentSession, error)
 	ListTasks(ctx context.Context, userID, projectID, status string) ([]store.Task, error)

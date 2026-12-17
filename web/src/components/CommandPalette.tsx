@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import {
   Command,
   Cpu,
+  FolderGit2,
   FolderKanban,
   HardDrive,
   KeyRound,
@@ -57,6 +58,7 @@ export function CommandPalette({
     { id: 'chat', label: 'Chat & Conversation History (Paseo)', icon: MessageSquare },
     { id: 'shell', label: 'Shell — Interactive Mobile-Friendly Terminal', icon: Terminal },
     { id: 'kanban', label: 'Kanban Board & Tasks', icon: FolderKanban },
+    { id: 'projects', label: 'Projects — Repositories & Defaults', icon: FolderGit2 },
     { id: 'agents', label: 'mTLS Agent Fleet & Certificates', icon: Cpu },
     { id: 'settings:account', label: 'Settings: Account & Profile', icon: Settings },
     { id: 'settings:security', label: 'Settings: Security (Passkeys, PATs, Sessions, Audit Log)', icon: Shield },

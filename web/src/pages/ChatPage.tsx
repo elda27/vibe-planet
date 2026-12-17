@@ -137,6 +137,11 @@ interface DraftAttachment {
   preview_url?: string;
 }
 
+export interface ChatProjectLaunchRequest {
+  project: Project;
+  nonce: number;
+}
+
 interface Props {
   projects: Project[];
   agents: Agent[];
@@ -148,6 +153,8 @@ interface Props {
   localErrors: string[];
   selection: ChatSelection;
   onSelect: (sel: ChatSelection) => void;
+  launchProject?: ChatProjectLaunchRequest | null;
+  onConsumeLaunchProject?: () => void;
   sidebarOpen: boolean;
   onSidebarOpenChange: (open: boolean) => void;
   onScrollDirection: (dir: ScrollDirection) => void;
@@ -428,6 +435,8 @@ export function ChatPage({
   localErrors,
   selection,
   onSelect,
+  launchProject,
+  onConsumeLaunchProject,
   sidebarOpen,
   onSidebarOpenChange,
   onScrollDirection,
@@ -1268,6 +1277,40 @@ export function ChatPage({
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectionKey, loadManagedEvents, loadLocalDetail, clearLocalHandoffTimers]);
+
+  // Apply explicit project launch requests from ProjectsPage (pre-select project, agent, workDir, provider)
+  useEffect(() => {
+    if (!launchProject) return;
+    const proj = launchProject.project;
+    setSelectedProjectId(proj.id);
+    if (proj.repo_path) {
+      setWorkDir(proj.repo_path);
+    } else {
+      setWorkDir('');
+    }
+    if (proj.agent_id) {
+      setSelectedAgentId(proj.agent_id);
+    }
+    const nextProvider = proj.default_provider || 'agy';
+    setProvider(nextProvider);
+    setProviderTouched(true);
+    setModel('');
+    setReasoningEffort('');
+    setPermissionMode('default');
+    const nextSettings: LastChatSettings = {
+      agentId: proj.agent_id || selectedAgentId,
+      projectId: proj.id,
+      workDir: proj.repo_path || '',
+      provider: nextProvider,
+      model: '',
+      reasoningEffort: '',
+      permissionMode: 'default',
+    };
+    lastChatSettingsRef.current = nextSettings;
+    saveLastChatSettings(nextSettings);
+    onConsumeLaunchProject?.();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [launchProject?.nonce]);
 
   // Sync model & reasoning effort selector when managed/local session details arrive asynchronously (unless user already changed it)
   useEffect(() => {
