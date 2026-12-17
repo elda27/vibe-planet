@@ -511,4 +511,127 @@ test.describe('Harness-Specific Commands (/, $) & Mentions (@) Autocomplete', ()
     expect(createdBodies[0].model).toBe('gpt-5.4');
     expect(createdBodies[0].prompt).toBe('Line 1\nLine 2');
   });
+
+  test('inserts newline on Enter instead of submitting on mobile viewport, and submits via button or Ctrl+Enter', async ({
+    page,
+  }) => {
+    const createdBodies: any[] = [];
+    const sessions: any[] = [];
+
+    await page.setViewportSize({ width: 390, height: 844 });
+    await setupRoutes(page);
+    await page.route('**/api/v1/sessions', async (route) => {
+      if (route.request().method() === 'GET') {
+        return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ sessions }) });
+      }
+      const body = route.request().postDataJSON();
+      createdBodies.push(body);
+      const created = {
+        id: `sess-mobile-enter-${createdBodies.length}`,
+        agent_id: mockAgent.id,
+        provider: body.provider,
+        model: body.model || '',
+        title: body.prompt,
+        status: 'completed',
+        prompt: body.prompt,
+        created_at: '2026-12-17T10:00:00Z',
+        updated_at: '2026-12-17T10:00:00Z',
+      };
+      sessions.push(created);
+      return route.fulfill({ status: 201, contentType: 'application/json', body: JSON.stringify(created) });
+    });
+
+    await page.goto('/');
+
+    const textarea = page.locator('textarea');
+    await expect(textarea).toBeVisible();
+    await expect(textarea).toHaveAttribute('enterkeyhint', 'enter');
+
+    await textarea.click();
+    await textarea.type('Mobile line 1');
+    await textarea.press('Enter');
+    await textarea.type('Mobile line 2');
+
+    // Plain Enter must insert a newline and NOT submit on mobile
+    await expect(textarea).toHaveValue('Mobile line 1\nMobile line 2');
+    expect(createdBodies.length).toBe(0);
+
+    // Tapping the send/start button submits the multi-line message
+    await page.getByRole('button', { name: 'Start' }).click();
+    await expect.poll(() => createdBodies.length).toBe(1);
+    expect(createdBodies[0].prompt).toBe('Mobile line 1\nMobile line 2');
+
+    // Hardware keyboard Ctrl+Enter still submits on mobile
+    await page.route('**/api/v1/sessions/sess-mobile-enter-1/prompt', async (route) => {
+      const body = route.request().postDataJSON();
+      createdBodies.push(body);
+      return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ ok: true }) });
+    });
+    await textarea.click();
+    await textarea.fill('Follow-up via Ctrl+Enter');
+    await textarea.press('Control+Enter');
+    await expect.poll(() => createdBodies.length).toBe(2);
+    expect(createdBodies[1].prompt).toBe('Follow-up via Ctrl+Enter');
+  });
+
+  test('inserts newline on Enter instead of submitting on touch/coarse-pointer landscape & tablet screens', async ({
+    browser,
+  }) => {
+    const context = await browser.newContext({
+      viewport: { width: 844, height: 390 },
+      hasTouch: true,
+      isMobile: true,
+    });
+    const page = await context.newPage();
+    try {
+      const createdBodies: any[] = [];
+      const sessions: any[] = [];
+
+      await setupRoutes(page);
+      await page.route('**/api/v1/sessions', async (route) => {
+        if (route.request().method() === 'GET') {
+          return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ sessions }) });
+        }
+        const body = route.request().postDataJSON();
+        createdBodies.push(body);
+        const created = {
+          id: `sess-touch-enter-${createdBodies.length}`,
+          agent_id: mockAgent.id,
+          provider: body.provider,
+          model: body.model || '',
+          title: body.prompt,
+          status: 'completed',
+          prompt: body.prompt,
+          created_at: '2026-12-17T10:00:00Z',
+          updated_at: '2026-12-17T10:00:00Z',
+        };
+        sessions.push(created);
+        return route.fulfill({ status: 201, contentType: 'application/json', body: JSON.stringify(created) });
+      });
+
+      await page.goto('/');
+
+      // Confirm Chromium reports coarse pointer even when viewport width >= 640px
+      const isCoarse = await page.evaluate(() => window.matchMedia('(pointer: coarse)').matches);
+      expect(isCoarse).toBe(true);
+
+      const textarea = page.locator('textarea');
+      await expect(textarea).toBeVisible();
+      await expect(textarea).toHaveAttribute('enterkeyhint', 'enter');
+
+      await textarea.click();
+      await textarea.type('Landscape line 1');
+      await textarea.press('Enter');
+      await textarea.type('Landscape line 2');
+
+      await expect(textarea).toHaveValue('Landscape line 1\nLandscape line 2');
+      expect(createdBodies.length).toBe(0);
+
+      await page.getByRole('button', { name: 'Start' }).click();
+      await expect.poll(() => createdBodies.length).toBe(1);
+      expect(createdBodies[0].prompt).toBe('Landscape line 1\nLandscape line 2');
+    } finally {
+      await context.close();
+    }
+  });
 });
