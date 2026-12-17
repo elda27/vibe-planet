@@ -356,3 +356,111 @@ export function formatRelativeNotificationTime(iso?: string): string {
   if (diffDay < 7) return `${diffDay}日前`;
   return new Date(ms).toLocaleDateString('ja-JP', { month: 'short', day: 'numeric' });
 }
+
+export interface NotificationViewTarget {
+  sessionIds: string[];
+  taskIds: string[];
+}
+
+export function extractSessionIdFromNotificationURL(raw?: string): string {
+  const safe = sanitizeNotificationURL(raw);
+  const m = safe.match(/#chat\/s\/([^/?#]+)/);
+  if (!m) return '';
+  try {
+    return decodeURIComponent(m[1]);
+  } catch {
+    return m[1];
+  }
+}
+
+export function resolveViewingNotificationTarget(params: {
+  view: string;
+  chatSelection: { source: 'managed'; id: string } | { source: 'local'; agentId: string; id: string } | null;
+  selectedTask: { id: string; active_session_id?: string } | null;
+  activeKanbanSessionId?: string;
+  sessions: Array<{ id: string; agent_id?: string; external_session_id?: string }>;
+  localSessions: Array<{ id: string; agent_id: string; external_session_id?: string }>;
+}): NotificationViewTarget {
+  const sessionIds = new Set<string>();
+  const taskIds = new Set<string>();
+
+  if (params.view === 'chat' && params.chatSelection) {
+    if (params.chatSelection.source === 'managed') {
+      sessionIds.add(params.chatSelection.id);
+      const matched = params.sessions.find((s) => s.id === params.chatSelection!.id);
+      if (matched?.agent_id && matched.external_session_id) {
+        for (const s of params.sessions) {
+          if (s.agent_id === matched.agent_id && s.external_session_id === matched.external_session_id) {
+            sessionIds.add(s.id);
+          }
+        }
+      }
+    } else {
+      const localSel = params.chatSelection;
+      const localMatch = params.localSessions.find(
+        (ls) => ls.agent_id === localSel.agentId && ls.id === localSel.id
+      );
+      const targetExt = localMatch?.external_session_id || localSel.id;
+      for (const s of params.sessions) {
+        if (s.agent_id === localSel.agentId && s.external_session_id && s.external_session_id === targetExt) {
+          sessionIds.add(s.id);
+        }
+      }
+    }
+  } else if (params.view === 'kanban' && params.selectedTask) {
+    taskIds.add(params.selectedTask.id);
+    if (params.selectedTask.active_session_id) {
+      sessionIds.add(params.selectedTask.active_session_id);
+    }
+    if (params.activeKanbanSessionId) {
+      sessionIds.add(params.activeKanbanSessionId);
+    }
+  }
+
+  return {
+    sessionIds: Array.from(sessionIds),
+    taskIds: Array.from(taskIds),
+  };
+}
+
+export function notificationMatchesTarget(notif: NotificationRecord, target: NotificationViewTarget): boolean {
+  if (target.sessionIds.length > 0) {
+    const sid = notif.session_id || extractSessionIdFromNotificationURL(notif.url);
+    if (sid && target.sessionIds.includes(sid)) {
+      return true;
+    }
+  }
+  if (target.taskIds.length > 0 && notif.task_id && target.taskIds.includes(notif.task_id)) {
+    return true;
+  }
+  return false;
+}
+
+export function collectSessionIdsFromUnreadConversations(
+  unreadMap: Record<string, { sessionId: string; agentId?: string; externalSessionId?: string }>,
+  sessions: Array<{ id: string; agent_id?: string; external_session_id?: string }>
+): string[] {
+  const sessionIds = new Set<string>();
+  const extKeys = new Set<string>();
+  for (const entry of Object.values(unreadMap)) {
+    if (entry.sessionId) {
+      sessionIds.add(entry.sessionId);
+    }
+    if (entry.agentId && entry.externalSessionId) {
+      extKeys.add(`${entry.agentId}:${entry.externalSessionId}`);
+    }
+  }
+  for (const s of sessions) {
+    if (sessionIds.has(s.id) && s.agent_id && s.external_session_id) {
+      extKeys.add(`${s.agent_id}:${s.external_session_id}`);
+    }
+  }
+  if (extKeys.size > 0) {
+    for (const s of sessions) {
+      if (s.agent_id && s.external_session_id && extKeys.has(`${s.agent_id}:${s.external_session_id}`)) {
+        sessionIds.add(s.id);
+      }
+    }
+  }
+  return Array.from(sessionIds);
+}

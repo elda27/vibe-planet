@@ -41,8 +41,12 @@ import { LoginPage } from './pages/LoginPage';
 import { SettingsPage, SettingsTab, VALID_SETTINGS_TABS } from './pages/SettingsPage';
 import { ShellLaunchRequest, ShellPage } from './pages/ShellPage';
 import {
+  NotificationViewTarget,
+  collectSessionIdsFromUnreadConversations,
   getCurrentBrowserPushSubscription,
   isWebPushSupported,
+  notificationMatchesTarget,
+  resolveViewingNotificationTarget,
   sanitizeNotificationURL,
   showFallbackBrowserNotification,
 } from './utils/notifications';
@@ -177,6 +181,7 @@ export function App() {
 
   const [selectedKanbanWorkspaceId, setSelectedKanbanWorkspaceId] = useState('');
   const [selectedTask, setSelectedTask] = useState<Task | null>(null);
+  const [activeKanbanSessionId, setActiveKanbanSessionId] = useState('');
   const [liveEvents, setLiveEvents] = useState<LiveEvent[]>([]);
   const [wsConnected, setWsConnected] = useState(true);
   const [syncGeneration, setSyncGeneration] = useState(0);
@@ -201,6 +206,16 @@ export function App() {
   notificationSettingsRef.current = notificationSettings;
   const notificationsRef = useRef<NotificationRecord[]>(notifications);
   notificationsRef.current = notifications;
+  const notificationUnreadCountRef = useRef<number>(notificationUnreadCount);
+  notificationUnreadCountRef.current = notificationUnreadCount;
+  const unreadConversationsRef = useRef<UnreadConversationMap>(unreadConversations);
+  unreadConversationsRef.current = unreadConversations;
+  const selectedTaskRef = useRef<Task | null>(selectedTask);
+  selectedTaskRef.current = selectedTask;
+  const activeKanbanSessionIdRef = useRef<string>(activeKanbanSessionId);
+  activeKanbanSessionIdRef.current = activeKanbanSessionId;
+  const notifMutationSeqRef = useRef<number>(0);
+  const lastHiddenSyncTargetKeyRef = useRef<string>('');
   const webPushSubscribedRef = useRef(webPushSubscribed);
   webPushSubscribedRef.current = webPushSubscribed;
   const toastTimersRef = useRef<Map<string, number>>(new Map());
@@ -365,14 +380,6 @@ export function App() {
     },
     [recordSessionReadNow]
   );
-
-  const handleMarkAllRead = useCallback(() => {
-    const now = Date.now();
-    for (const s of sessionsRef.current) {
-      lastReadAtRef.current.set(s.id, now);
-    }
-    setUnreadConversations({});
-  }, []);
 
   const setAppBarVisibleImmediate = useCallback((visible: boolean) => {
     appBarVisibleRef.current = visible;
@@ -685,8 +692,12 @@ export function App() {
         apiFetch<NotificationSettingsResponse>('/api/v1/notifications/settings').catch(() => null),
         getCurrentBrowserPushSubscription(),
       ]);
-      setNotifications(listRes.notifications || []);
-      setNotificationUnreadCount(listRes.unread_count || 0);
+      const nextList = listRes.notifications || [];
+      const nextUnread = listRes.unread_count || 0;
+      notificationsRef.current = nextList;
+      notificationUnreadCountRef.current = nextUnread;
+      setNotifications(nextList);
+      setNotificationUnreadCount(nextUnread);
       if (cfgRes?.settings) {
         setNotificationSettings(cfgRes.settings);
       }
@@ -703,6 +714,19 @@ export function App() {
       toastTimersRef.current.delete(id);
     }
     setToastNotifications((prev) => prev.filter((item) => item.id !== id));
+  }, []);
+
+  const dismissToastsByIds = useCallback((ids: Iterable<string>) => {
+    const idSet = new Set<string>(ids);
+    if (idSet.size === 0) return;
+    for (const id of idSet) {
+      const timer = toastTimersRef.current.get(id);
+      if (timer !== undefined) {
+        window.clearTimeout(timer);
+        toastTimersRef.current.delete(id);
+      }
+    }
+    setToastNotifications((prev) => prev.filter((item) => !idSet.has(item.id)));
   }, []);
 
   const enqueueToast = useCallback(
@@ -740,60 +764,190 @@ export function App() {
     [navigateTo]
   );
 
+  const markNotificationReadById = useCallback(
+    (notifId: string) => {
+      if (!notifId) return;
+      const existing = notificationsRef.current.find((n) => n.id === notifId);
+      if (existing && existing.read_at) return;
+      const nowISO = new Date().toISOString();
+      if (existing) {
+        const nextList = notificationsRef.current.map((n) => (n.id === notifId ? { ...n, read_at: nowISO } : n));
+        notificationsRef.current = nextList;
+        setNotifications(nextList);
+        const nextCount = Math.max(0, notificationUnreadCountRef.current - 1);
+        notificationUnreadCountRef.current = nextCount;
+        setNotificationUnreadCount(nextCount);
+      }
+      dismissToast(notifId);
+      const seq = ++notifMutationSeqRef.current;
+      apiFetch<{ unread_count: number }>(`/api/v1/notifications/${encodeURIComponent(notifId)}/read`, {
+        method: 'POST',
+      })
+        .then((res) => {
+          if (seq === notifMutationSeqRef.current && typeof res.unread_count === 'number') {
+            notificationUnreadCountRef.current = res.unread_count;
+            setNotificationUnreadCount(res.unread_count);
+          }
+        })
+        .catch(() => {});
+    },
+    [dismissToast]
+  );
+
+  const markNotificationsReadByTarget = useCallback(
+    (target: NotificationViewTarget, opts?: { forceRequest?: boolean }) => {
+      if (target.sessionIds.length === 0 && target.taskIds.length === 0) return;
+
+      const matchedUnread = notificationsRef.current.filter(
+        (n) => !n.read_at && notificationMatchesTarget(n, target)
+      );
+      const visibleUnreadCount = notificationsRef.current.filter((n) => !n.read_at).length;
+      const hasHiddenUnread = notificationUnreadCountRef.current > visibleUnreadCount;
+
+      if (matchedUnread.length === 0 && !opts?.forceRequest) {
+        if (!hasHiddenUnread) return;
+        const targetKey = `s:${[...target.sessionIds].sort().join(',')}|t:${[...target.taskIds].sort().join(',')}`;
+        if (lastHiddenSyncTargetKeyRef.current === targetKey) return;
+        lastHiddenSyncTargetKeyRef.current = targetKey;
+      } else if (matchedUnread.length > 0) {
+        lastHiddenSyncTargetKeyRef.current = '';
+        const matchedIds = new Set(matchedUnread.map((n) => n.id));
+        const nowISO = new Date().toISOString();
+        const nextList = notificationsRef.current.map((n) =>
+          matchedIds.has(n.id) ? { ...n, read_at: nowISO } : n
+        );
+        notificationsRef.current = nextList;
+        setNotifications(nextList);
+        const nextCount = Math.max(0, notificationUnreadCountRef.current - matchedUnread.length);
+        notificationUnreadCountRef.current = nextCount;
+        setNotificationUnreadCount(nextCount);
+        dismissToastsByIds(matchedIds);
+      }
+
+      const seq = ++notifMutationSeqRef.current;
+      apiFetch<{ marked_ids?: string[]; updated?: number; unread_count?: number }>(
+        '/api/v1/notifications/read-by-target',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            session_ids: target.sessionIds,
+            task_ids: target.taskIds,
+          }),
+        }
+      )
+        .then((res) => {
+          if (Array.isArray(res.marked_ids) && res.marked_ids.length > 0) {
+            const idSet = new Set(res.marked_ids);
+            const nowISO = new Date().toISOString();
+            const nextList = notificationsRef.current.map((n) =>
+              idSet.has(n.id) && !n.read_at ? { ...n, read_at: nowISO } : n
+            );
+            notificationsRef.current = nextList;
+            setNotifications(nextList);
+            dismissToastsByIds(idSet);
+          }
+          if (seq === notifMutationSeqRef.current && typeof res.unread_count === 'number') {
+            notificationUnreadCountRef.current = res.unread_count;
+            setNotificationUnreadCount(res.unread_count);
+          }
+        })
+        .catch(() => {});
+    },
+    [dismissToastsByIds]
+  );
+
+  const syncViewingTargetNotificationsRead = useCallback(() => {
+    if (!isTabVisible()) return;
+    const target = resolveViewingNotificationTarget({
+      view: viewRef.current,
+      chatSelection: chatSelectionRef.current,
+      selectedTask: selectedTaskRef.current,
+      activeKanbanSessionId: activeKanbanSessionIdRef.current,
+      sessions: sessionsRef.current,
+      localSessions: localSessionsRef.current,
+    });
+    if (target.sessionIds.length > 0 || target.taskIds.length > 0) {
+      markNotificationsReadByTarget(target);
+    }
+  }, [markNotificationsReadByTarget]);
+
+  const handleMarkAllRead = useCallback(() => {
+    const now = Date.now();
+    for (const s of sessionsRef.current) {
+      lastReadAtRef.current.set(s.id, now);
+    }
+    const unreadSessionIds = collectSessionIdsFromUnreadConversations(
+      unreadConversationsRef.current,
+      sessionsRef.current
+    );
+    setUnreadConversations({});
+    if (unreadSessionIds.length > 0) {
+      markNotificationsReadByTarget({ sessionIds: unreadSessionIds, taskIds: [] });
+    }
+  }, [markNotificationsReadByTarget]);
+
   const handleOpenNotification = useCallback(
     (notif: NotificationRecord, safeURL: string) => {
       if (!notif.read_at) {
-        const nowISO = new Date().toISOString();
-        setNotifications((prev) => prev.map((n) => (n.id === notif.id ? { ...n, read_at: nowISO } : n)));
-        setNotificationUnreadCount((c) => Math.max(0, c - 1));
-        apiFetch<{ unread_count: number }>(`/api/v1/notifications/${encodeURIComponent(notif.id)}/read`, {
-          method: 'POST',
-        })
-          .then((res) => {
-            if (typeof res.unread_count === 'number') {
-              setNotificationUnreadCount(res.unread_count);
-            }
-          })
-          .catch(() => {});
+        markNotificationReadById(notif.id);
       }
       navigateToSafeNotificationURL(safeURL);
     },
-    [navigateToSafeNotificationURL]
+    [markNotificationReadById, navigateToSafeNotificationURL]
   );
 
   const handleMarkAllNotificationsRead = useCallback(() => {
     const nowISO = new Date().toISOString();
-    setNotifications((prev) => prev.map((n) => (n.read_at ? n : { ...n, read_at: nowISO })));
+    const nextList = notificationsRef.current.map((n) => (n.read_at ? n : { ...n, read_at: nowISO }));
+    notificationsRef.current = nextList;
+    notificationUnreadCountRef.current = 0;
+    lastHiddenSyncTargetKeyRef.current = '';
+    setNotifications(nextList);
     setNotificationUnreadCount(0);
+    setToastNotifications([]);
+    notifMutationSeqRef.current += 1;
     apiFetch('/api/v1/notifications/read-all', { method: 'POST' }).catch(() => {});
   }, []);
 
-  const handleDeleteNotification = useCallback((id: string) => {
-    const target = notificationsRef.current.find((n) => n.id === id);
-    const next = notificationsRef.current.filter((n) => n.id !== id);
-    notificationsRef.current = next;
-    setNotifications(next);
-    if (target && !target.read_at) {
-      setNotificationUnreadCount((c) => Math.max(0, c - 1));
-    }
-    apiFetch<{ unread_count: number }>(`/api/v1/notifications/${encodeURIComponent(id)}`, {
-      method: 'DELETE',
-    })
-      .then((res) => {
-        if (typeof res.unread_count === 'number') {
-          setNotificationUnreadCount(res.unread_count);
-        }
+  const handleDeleteNotification = useCallback(
+    (id: string) => {
+      const target = notificationsRef.current.find((n) => n.id === id);
+      const next = notificationsRef.current.filter((n) => n.id !== id);
+      notificationsRef.current = next;
+      setNotifications(next);
+      dismissToast(id);
+      if (target && !target.read_at) {
+        const nextCount = Math.max(0, notificationUnreadCountRef.current - 1);
+        notificationUnreadCountRef.current = nextCount;
+        setNotificationUnreadCount(nextCount);
+      }
+      const seq = ++notifMutationSeqRef.current;
+      apiFetch<{ unread_count: number }>(`/api/v1/notifications/${encodeURIComponent(id)}`, {
+        method: 'DELETE',
       })
-      .catch(() => {});
-  }, []);
+        .then((res) => {
+          if (seq === notifMutationSeqRef.current && typeof res.unread_count === 'number') {
+            notificationUnreadCountRef.current = res.unread_count;
+            setNotificationUnreadCount(res.unread_count);
+          }
+        })
+        .catch(() => {});
+    },
+    [dismissToast]
+  );
 
   const handleClearReadNotifications = useCallback(() => {
-    setNotifications((prev) => prev.filter((n) => !n.read_at));
+    const next = notificationsRef.current.filter((n) => !n.read_at);
+    notificationsRef.current = next;
+    setNotifications(next);
     apiFetch('/api/v1/notifications', { method: 'DELETE' }).catch(() => {});
   }, []);
 
   useEffect(() => {
     if (!user) {
+      notificationsRef.current = [];
+      notificationUnreadCountRef.current = 0;
+      lastHiddenSyncTargetKeyRef.current = '';
       setNotifications([]);
       setNotificationUnreadCount(0);
       setToastNotifications([]);
@@ -802,11 +956,32 @@ export function App() {
     loadNotifications();
   }, [user, loadNotifications]);
 
+  // Automatically mark notifications as read when viewing the target session/task via any route
+  useEffect(() => {
+    if (!user) return;
+    syncViewingTargetNotificationsRead();
+  }, [
+    user,
+    view,
+    chatSelection,
+    selectedTask,
+    activeKanbanSessionId,
+    sessions,
+    localSessions,
+    notifications,
+    notificationUnreadCount,
+    syncViewingTargetNotificationsRead,
+  ]);
+
   // Handle click navigation messages forwarded by the Web Push Service Worker
   useEffect(() => {
     if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) return;
     const onSWMessage = (event: MessageEvent) => {
       if (event.data?.type === 'vp:navigate' && typeof event.data.url === 'string') {
+        const notifId = typeof event.data.notificationId === 'string' ? event.data.notificationId : '';
+        if (notifId) {
+          markNotificationReadById(notifId);
+        }
         navigateToSafeNotificationURL(event.data.url);
         loadNotifications();
       }
@@ -815,7 +990,7 @@ export function App() {
     return () => {
       navigator.serviceWorker.removeEventListener('message', onSWMessage);
     };
-  }, [navigateToSafeNotificationURL, loadNotifications]);
+  }, [markNotificationReadById, navigateToSafeNotificationURL, loadNotifications]);
 
   // Clear pending toast timers on unmount
   useEffect(() => {
@@ -1169,35 +1344,84 @@ export function App() {
           } else if (msg.type === 'notification.created' && msg.payload?.id) {
             const created = msg.payload as NotificationRecord;
             const exists = notificationsRef.current.some((n) => n.id === created.id);
-            const nextList = [created, ...notificationsRef.current.filter((n) => n.id !== created.id)].slice(0, 100);
+            const currentTarget = isTabVisible()
+              ? resolveViewingNotificationTarget({
+                  view: viewRef.current,
+                  chatSelection: chatSelectionRef.current,
+                  selectedTask: selectedTaskRef.current,
+                  activeKanbanSessionId: activeKanbanSessionIdRef.current,
+                  sessions: sessionsRef.current,
+                  localSessions: localSessionsRef.current,
+                })
+              : { sessionIds: [], taskIds: [] };
+            const autoRead = !created.read_at && notificationMatchesTarget(created, currentTarget);
+            const storedRecord = autoRead ? { ...created, read_at: new Date().toISOString() } : created;
+            const nextList = [storedRecord, ...notificationsRef.current.filter((n) => n.id !== created.id)].slice(
+              0,
+              100
+            );
             notificationsRef.current = nextList;
             setNotifications(nextList);
-            if (!exists && !created.read_at) {
-              setNotificationUnreadCount((c) => c + 1);
-            }
-            if (notificationSettingsRef.current.toast_enabled) {
-              enqueueToast(created);
-            }
-            if (
-              !webPushSubscribedRef.current &&
-              notificationSettingsRef.current.browser_push_enabled &&
-              !isTabVisible()
-            ) {
-              showFallbackBrowserNotification(created, (url) => navigateToSafeNotificationURL(url));
+            if (autoRead) {
+              markNotificationsReadByTarget(currentTarget, { forceRequest: true });
+            } else {
+              if (!exists && !created.read_at) {
+                const nextCount = notificationUnreadCountRef.current + 1;
+                notificationUnreadCountRef.current = nextCount;
+                setNotificationUnreadCount(nextCount);
+              }
+              if (notificationSettingsRef.current.toast_enabled) {
+                enqueueToast(created);
+              }
+              if (
+                !webPushSubscribedRef.current &&
+                notificationSettingsRef.current.browser_push_enabled &&
+                !isTabVisible()
+              ) {
+                showFallbackBrowserNotification(created, (url) => handleOpenNotification(created, url));
+              }
             }
           } else if (msg.type === 'notification.updated' && msg.payload?.notification?.id) {
             const updated = msg.payload.notification as NotificationRecord;
-            setNotifications((prev) => prev.map((n) => (n.id === updated.id ? updated : n)));
+            const nextList = notificationsRef.current.map((n) => (n.id === updated.id ? updated : n));
+            notificationsRef.current = nextList;
+            setNotifications(nextList);
+            if (updated.read_at) {
+              dismissToast(updated.id);
+            }
             if (typeof msg.payload.unread_count === 'number') {
+              notificationUnreadCountRef.current = msg.payload.unread_count;
+              setNotificationUnreadCount(msg.payload.unread_count);
+            }
+          } else if (msg.type === 'notification.read_batch' && Array.isArray(msg.payload?.ids)) {
+            const idSet = new Set<string>(msg.payload.ids.map((v: unknown) => String(v)));
+            const nowISO = new Date().toISOString();
+            const nextList = notificationsRef.current.map((n) =>
+              idSet.has(n.id) && !n.read_at ? { ...n, read_at: nowISO } : n
+            );
+            notificationsRef.current = nextList;
+            setNotifications(nextList);
+            dismissToastsByIds(idSet);
+            if (typeof msg.payload.unread_count === 'number') {
+              notificationUnreadCountRef.current = msg.payload.unread_count;
               setNotificationUnreadCount(msg.payload.unread_count);
             }
           } else if (msg.type === 'notification.read_all') {
             const nowISO = new Date().toISOString();
-            setNotifications((prev) => prev.map((n) => (n.read_at ? n : { ...n, read_at: nowISO })));
+            const nextList = notificationsRef.current.map((n) => (n.read_at ? n : { ...n, read_at: nowISO }));
+            notificationsRef.current = nextList;
+            notificationUnreadCountRef.current = 0;
+            setNotifications(nextList);
             setNotificationUnreadCount(0);
+            setToastNotifications([]);
           } else if (msg.type === 'notification.deleted' && msg.payload?.id) {
-            setNotifications((prev) => prev.filter((n) => n.id !== msg.payload.id));
+            const delId = String(msg.payload.id);
+            const nextList = notificationsRef.current.filter((n) => n.id !== delId);
+            notificationsRef.current = nextList;
+            setNotifications(nextList);
+            dismissToast(delId);
             if (typeof msg.payload.unread_count === 'number') {
+              notificationUnreadCountRef.current = msg.payload.unread_count;
               setNotificationUnreadCount(msg.payload.unread_count);
             }
           } else if (msg.type === 'notification.sync') {
@@ -1233,6 +1457,7 @@ export function App() {
         sessionsRef.current,
         localSessionsRef.current
       );
+      syncViewingTargetNotificationsRead();
       if (!ws || (ws.readyState !== WebSocket.OPEN && ws.readyState !== WebSocket.CONNECTING)) {
         backoffMs = 1000;
         connect();
@@ -1270,7 +1495,11 @@ export function App() {
     loadLocalHistory,
     loadNotifications,
     enqueueToast,
-    navigateToSafeNotificationURL,
+    dismissToast,
+    dismissToastsByIds,
+    handleOpenNotification,
+    markNotificationsReadByTarget,
+    syncViewingTargetNotificationsRead,
     markViewingSelectionRead,
     recordSessionReadNow,
   ]);
@@ -1341,6 +1570,7 @@ export function App() {
     closePalette();
     setUser(null);
     setSelectedTask(null);
+    setActiveKanbanSessionId('');
     setChatSelection(null);
     setShellMounted(false);
     setShellFullscreen(false);
@@ -1600,6 +1830,7 @@ export function App() {
             }}
             onNavigateAgents={() => navigateTo('agents', null)}
             onOpenReviewSettings={() => navigateTo('settings', null, false, 'review')}
+            onOpenWorktreeSettings={() => navigateTo('settings', null, false, 'worktree')}
             liveEvents={liveEvents}
             wsConnected={wsConnected}
             syncGeneration={syncGeneration}
@@ -1622,6 +1853,7 @@ export function App() {
               onSelectKanbanWorkspace={setSelectedKanbanWorkspaceId}
               selectedTask={selectedTask}
               onSelectTask={setSelectedTask}
+              onViewingSessionChange={setActiveKanbanSessionId}
               onRefresh={loadData}
               liveEvents={liveEvents}
               syncGeneration={syncGeneration}

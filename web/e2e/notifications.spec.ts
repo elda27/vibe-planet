@@ -53,13 +53,24 @@ async function setupBaseRoutes(
     initialNotifications?: any[];
     initialSettings?: any;
     initialSubscriptions?: any[];
+    sessions?: any[];
+    localSessions?: any[];
+    projects?: any[];
+    tasks?: any[];
+    workspaces?: any[];
     onEventsSocket?: (ws: WebSocketRoute) => void;
     onUpdateSettings?: (body: any) => void;
     onSubscribePush?: (body: any) => void;
     onTestNotification?: () => void;
+    onReadByTarget?: (body: any) => void;
   } = {}
 ) {
   let notifications = [...(opts.initialNotifications || [])];
+  const sessions = opts.sessions || mockSessions;
+  const localSessions = opts.localSessions || [];
+  const projects = opts.projects || [];
+  const tasks = opts.tasks || [];
+  const workspaces = opts.workspaces || [];
   let settings = {
     in_app_enabled: true,
     toast_enabled: true,
@@ -83,7 +94,7 @@ async function setupBaseRoutes(
     opts.onEventsSocket?.(socket);
   });
   await page.route('**/api/v1/projects', (route) =>
-    route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ projects: [] }) })
+    route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ projects }) })
   );
   await page.route('**/api/v1/agents', (route) =>
     route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ agents: [mockAgent], releases: [] }) })
@@ -98,23 +109,43 @@ async function setupBaseRoutes(
     route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ review: {}, presets: [] }) })
   );
   await page.route('**/api/v1/workspaces', (route) =>
-    route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ workspaces: [] }) })
+    route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ workspaces }) })
   );
   await page.route('**/api/v1/tasks', (route) =>
-    route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ tasks: [] }) })
+    route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ tasks }) })
+  );
+  await page.route('**/api/v1/tasks/*/attempts', (route) =>
+    route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ attempts: [] }) })
+  );
+  await page.route('**/api/v1/tasks/*/hook-runs', (route) =>
+    route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ runs: [] }) })
   );
   await page.route('**/api/v1/kanban/workspaces', (route) =>
     route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ workspaces: [] }) })
   );
   await page.route('**/api/v1/sessions', (route) =>
-    route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ sessions: mockSessions }) })
+    route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ sessions }) })
   );
   await page.route('**/api/v1/sessions/*/events**', (route) =>
     route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ events: [] }) })
   );
   await page.route('**/api/v1/local-history**', (route) =>
-    route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ sessions: [], agents_queried: 1, errors: [] }) })
+    route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ sessions: localSessions, agents_queried: 1, errors: [] }) })
   );
+  await page.route('**/api/v1/agents/*/local-history/session**', (route) => {
+    const url = new URL(route.request().url());
+    const sid = url.searchParams.get('session_id') || '';
+    const match = localSessions.find((ls) => ls.id === sid || ls.external_session_id === sid);
+    return route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        session: match || { id: sid, external_session_id: sid, agent_id: 'agent-1', provider: 'claude', title: 'Local Session' },
+        events: [],
+        version: 'v1',
+      }),
+    });
+  });
 
   // Notification endpoints
   await page.route(/\/api\/v1\/notifications(?:\?.*)?$/, async (route) => {
@@ -144,6 +175,37 @@ async function setupBaseRoutes(
       status: 200,
       contentType: 'application/json',
       body: JSON.stringify({ updated: notifications.length, unread_count: 0 }),
+    });
+  });
+
+  await page.route('**/api/v1/notifications/read-by-target', (route) => {
+    const body = route.request().postDataJSON() || {};
+    opts.onReadByTarget?.(body);
+    const sessionIds = new Set<string>([
+      ...(body.session_id ? [String(body.session_id)] : []),
+      ...(Array.isArray(body.session_ids) ? body.session_ids.map(String) : []),
+    ]);
+    const taskIds = new Set<string>([
+      ...(body.task_id ? [String(body.task_id)] : []),
+      ...(Array.isArray(body.task_ids) ? body.task_ids.map(String) : []),
+    ]);
+    const now = new Date().toISOString();
+    const markedIds: string[] = [];
+    notifications = notifications.map((n) => {
+      if (n.read_at) return n;
+      const matchesSession = Boolean(n.session_id && sessionIds.has(n.session_id));
+      const matchesTask = Boolean(n.task_id && taskIds.has(n.task_id));
+      if (matchesSession || matchesTask) {
+        markedIds.push(n.id);
+        return { ...n, read_at: now };
+      }
+      return n;
+    });
+    const unreadCount = notifications.filter((n) => !n.read_at).length;
+    return route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({ marked_ids: markedIds, updated: markedIds.length, unread_count: unreadCount }),
     });
   });
 
@@ -252,8 +314,8 @@ test('shows real-time notification toast, unread badge, popover navigation, and 
         severity: 'success',
         title: 'セッション完了: Build API',
         body: 'すべてのテストが通過しました',
-        session_id: 'sess-deploy',
-        url: '/#chat/s/sess-deploy',
+        session_id: 'sess-build',
+        url: '/#chat/s/sess-build',
         created_at: '2026-12-16T10:00:00Z',
       },
     ],
@@ -591,4 +653,340 @@ test('safely escapes XSS payloads and blocks javascript: URLs in notifications',
   await popover.getByText('<img src=x onerror="window.__notifXSS=true">').click();
   const xssTriggered = await page.evaluate(() => Boolean((window as any).__notifXSS));
   expect(xssTriggered).toBe(false);
+});
+
+test('decrements notification badge when opening unread sessions via Chat History Drawer or Command Palette', async ({ page }) => {
+  const readTargetCalls: any[] = [];
+  await setupBaseRoutes(page, {
+    sessions: [
+      {
+        id: 'sess-alpha',
+        agent_id: 'agent-1',
+        provider: 'claude',
+        title: 'Alpha Task',
+        status: 'completed',
+        prompt: 'build alpha',
+        created_at: '2026-12-16T10:00:00Z',
+        updated_at: '2026-12-16T10:05:00Z',
+      },
+      {
+        id: 'sess-beta',
+        agent_id: 'agent-1',
+        provider: 'claude',
+        title: 'Beta Failure',
+        status: 'failed',
+        prompt: 'run beta',
+        created_at: '2026-12-16T10:01:00Z',
+        updated_at: '2026-12-16T10:06:00Z',
+      },
+    ],
+    initialNotifications: [
+      {
+        id: 'notif-alpha-done',
+        kind: 'session.completed',
+        severity: 'success',
+        title: 'セッション完了: Alpha Task',
+        body: '完了しました',
+        session_id: 'sess-alpha',
+        url: '/#chat/s/sess-alpha',
+        created_at: '2026-12-16T10:05:00Z',
+      },
+      {
+        id: 'notif-alpha-perm',
+        kind: 'permission.requested',
+        severity: 'warning',
+        title: '権限承認待ち: Alpha Task',
+        body: '承認待ち',
+        session_id: 'sess-alpha',
+        url: '/#chat/s/sess-alpha',
+        created_at: '2026-12-16T10:04:00Z',
+      },
+      {
+        id: 'notif-beta-fail',
+        kind: 'session.failed',
+        severity: 'error',
+        title: 'セッション失敗: Beta Failure',
+        body: 'エラーが発生しました',
+        session_id: 'sess-beta',
+        url: '/#chat/s/sess-beta',
+        created_at: '2026-12-16T10:06:00Z',
+      },
+    ],
+    onReadByTarget: (body) => readTargetCalls.push(body),
+  });
+
+  await page.goto('/#kanban');
+  await expect(page.getByTestId('notification-unread-badge')).toHaveText('3');
+
+  // Open Chat History Drawer (NOT the Notification Center) and click Alpha Task
+  await page.getByTitle('会話履歴を開く').click();
+  await page.getByText('Alpha Task').first().click();
+
+  await expect(page).toHaveURL(/#chat\/s\/sess-alpha/);
+  await expect(page.getByTestId('notification-unread-badge')).toHaveText('1');
+  await expect.poll(() => readTargetCalls.some((c) => Array.isArray(c.session_ids) && c.session_ids.includes('sess-alpha'))).toBe(true);
+
+  // Open Command Palette and select Beta Failure
+  await page.getByTitle('Command Palette (⌘K)').click();
+  const palette = page.getByRole('dialog', { name: 'Command Palette' });
+  await expect(palette).toBeVisible();
+  await palette.getByPlaceholder('Jump to view, task, or command...').fill('Beta Failure');
+  await palette.getByText('Beta Failure').click();
+
+  await expect(page).toHaveURL(/#chat\/s\/sess-beta/);
+  await expect(page.getByTestId('notification-unread-badge')).toHaveCount(0);
+  await expect.poll(() => readTargetCalls.some((c) => Array.isArray(c.session_ids) && c.session_ids.includes('sess-beta'))).toBe(true);
+});
+
+test('decrements notification badge when opening a linked local history session directly', async ({ page }) => {
+  const readTargetCalls: any[] = [];
+  await setupBaseRoutes(page, {
+    sessions: [
+      {
+        id: 'sess-linked',
+        agent_id: 'agent-1',
+        external_session_id: 'ext-shared-1',
+        provider: 'claude',
+        title: 'Linked Conversation',
+        status: 'completed',
+        prompt: 'hello',
+        created_at: '2026-12-16T10:00:00Z',
+        updated_at: '2026-12-16T10:05:00Z',
+      },
+    ],
+    localSessions: [
+      {
+        id: 'ext-shared-1',
+        external_session_id: 'ext-shared-1',
+        agent_id: 'agent-1',
+        provider: 'claude',
+        title: 'Linked Conversation',
+        updated_at: '2026-12-16T10:05:00Z',
+      },
+    ],
+    initialNotifications: [
+      {
+        id: 'notif-linked-1',
+        kind: 'session.completed',
+        severity: 'success',
+        title: 'セッション完了: Linked Conversation',
+        body: '完了しました',
+        session_id: 'sess-linked',
+        url: '/#chat/s/sess-linked',
+        created_at: '2026-12-16T10:05:00Z',
+      },
+    ],
+    onReadByTarget: (body) => readTargetCalls.push(body),
+  });
+
+  // Navigate directly to the local history route (not the notification URL /#chat/s/sess-linked)
+  await page.goto('/#chat/l/agent-1/ext-shared-1');
+  await expect(page.getByTestId('notification-unread-badge')).toHaveCount(0);
+  await expect.poll(() => readTargetCalls.some((c) => Array.isArray(c.session_ids) && c.session_ids.includes('sess-linked'))).toBe(true);
+});
+
+test('decrements notification badge when opening a Kanban task modal with unread notifications', async ({ page }) => {
+  const readTargetCalls: any[] = [];
+  await setupBaseRoutes(page, {
+    projects: [
+      {
+        id: 'proj-1',
+        name: 'vibe-planet',
+        repo_path: '/home/dev/workspace',
+        repo_url: '',
+        agent_id: 'agent-1',
+        default_provider: 'claude',
+        created_at: '2026-01-01T00:00:00Z',
+      },
+    ],
+    tasks: [
+      {
+        id: 'task-release',
+        project_id: 'proj-1',
+        title: 'Release v2',
+        description: 'Ship release',
+        status: 'in_progress',
+        priority: 'high',
+        target_provider: 'claude',
+        active_session_id: 'sess-release',
+        labels: [],
+        position: 0,
+        created_at: '2026-12-16T10:00:00Z',
+        updated_at: '2026-12-16T10:05:00Z',
+      },
+    ],
+    initialNotifications: [
+      {
+        id: 'notif-task-1',
+        kind: 'session.completed',
+        severity: 'success',
+        title: 'セッション完了: Release v2',
+        body: '完了しました',
+        session_id: 'sess-release',
+        task_id: 'task-release',
+        url: '/#chat/s/sess-release',
+        created_at: '2026-12-16T10:05:00Z',
+      },
+      {
+        id: 'notif-unrelated',
+        kind: 'session.failed',
+        severity: 'error',
+        title: 'セッション失敗: Other',
+        body: '失敗しました',
+        session_id: 'sess-other',
+        url: '/#chat/s/sess-other',
+        created_at: '2026-12-16T10:06:00Z',
+      },
+    ],
+    onReadByTarget: (body) => readTargetCalls.push(body),
+  });
+
+  await page.goto('/#kanban');
+  await expect(page.getByTestId('notification-unread-badge')).toHaveText('2');
+
+  // Open the Kanban task detail modal directly from the board
+  await page.getByText('Release v2').click();
+  await expect(page.getByTestId('notification-unread-badge')).toHaveText('1');
+  await expect
+    .poll(() =>
+      readTargetCalls.some(
+        (c) =>
+          (Array.isArray(c.task_ids) && c.task_ids.includes('task-release')) ||
+          (Array.isArray(c.session_ids) && c.session_ids.includes('sess-release'))
+      )
+    )
+    .toBe(true);
+});
+
+test('auto-marks real-time notification read when already viewing the session and syncs notification.read_batch', async ({ page }) => {
+  let wsRoute: WebSocketRoute | null = null;
+  const readTargetCalls: any[] = [];
+  await setupBaseRoutes(page, {
+    initialNotifications: [],
+    onEventsSocket: (ws) => {
+      wsRoute = ws;
+    },
+    onReadByTarget: (body) => readTargetCalls.push(body),
+  });
+
+  // Start directly inside sess-deploy
+  await page.goto('/#chat/s/sess-deploy');
+  await expect.poll(() => wsRoute).not.toBeNull();
+  await expect(page.getByTestId('notification-unread-badge')).toHaveCount(0);
+
+  // Notification arrives for the session currently being viewed -> auto-marked read, badge stays 0, no toast
+  wsRoute!.send(
+    JSON.stringify({
+      type: 'notification.created',
+      payload: {
+        id: 'notif-live-same',
+        kind: 'session.completed',
+        severity: 'success',
+        title: 'セッション完了: Deploy Production',
+        body: '完了しました',
+        session_id: 'sess-deploy',
+        url: '/#chat/s/sess-deploy',
+        created_at: '2026-12-16T10:10:00Z',
+      },
+    })
+  );
+
+  await expect.poll(() => readTargetCalls.some((c) => Array.isArray(c.session_ids) && c.session_ids.includes('sess-deploy'))).toBe(true);
+  await expect(page.getByTestId('notification-unread-badge')).toHaveCount(0);
+  await expect(page.getByTestId('notification-toast')).toHaveCount(0);
+
+  // Notification arrives for another session -> badge becomes 1 and toast appears
+  wsRoute!.send(
+    JSON.stringify({
+      type: 'notification.created',
+      payload: {
+        id: 'notif-live-other',
+        kind: 'session.failed',
+        severity: 'error',
+        title: 'セッション失敗: Other Session',
+        body: '失敗しました',
+        session_id: 'sess-other',
+        url: '/#chat/s/sess-other',
+        created_at: '2026-12-16T10:11:00Z',
+      },
+    })
+  );
+  await expect(page.getByTestId('notification-unread-badge')).toHaveText('1');
+  await expect(page.getByTestId('notification-toast')).toBeVisible();
+
+  // Another tab views sess-other -> server broadcasts notification.read_batch -> badge drops to 0 and toast clears
+  wsRoute!.send(
+    JSON.stringify({
+      type: 'notification.read_batch',
+      payload: {
+        ids: ['notif-live-other'],
+        unread_count: 0,
+      },
+    })
+  );
+  await expect(page.getByTestId('notification-unread-badge')).toHaveCount(0);
+  await expect(page.getByTestId('notification-toast')).toHaveCount(0);
+});
+
+test('marks unread session notifications read when clicking "すべて既読" in Chat History Drawer', async ({ page }) => {
+  const readTargetCalls: any[] = [];
+  await page.addInitScript(() => {
+    window.localStorage.setItem(
+      'vp_chat_unread_sessions:user-1',
+      JSON.stringify({
+        'sess-alpha': {
+          sessionId: 'sess-alpha',
+          status: 'completed',
+          completedAt: '2026-12-16T10:05:00Z',
+          agentId: 'agent-1',
+        },
+      })
+    );
+  });
+
+  await setupBaseRoutes(page, {
+    sessions: [
+      {
+        id: 'sess-alpha',
+        agent_id: 'agent-1',
+        provider: 'claude',
+        title: 'Alpha Task',
+        status: 'completed',
+        prompt: 'build alpha',
+        created_at: '2026-12-16T10:00:00Z',
+        updated_at: '2026-12-16T10:05:00Z',
+      },
+    ],
+    initialNotifications: [
+      {
+        id: 'notif-alpha',
+        kind: 'session.completed',
+        severity: 'success',
+        title: 'セッション完了: Alpha Task',
+        body: '完了しました',
+        session_id: 'sess-alpha',
+        url: '/#chat/s/sess-alpha',
+        created_at: '2026-12-16T10:05:00Z',
+      },
+      {
+        id: 'notif-test',
+        kind: 'notification.test',
+        severity: 'info',
+        title: 'テスト通知',
+        body: 'テスト',
+        url: '/#settings/notifications',
+        created_at: '2026-12-16T10:06:00Z',
+      },
+    ],
+    onReadByTarget: (body) => readTargetCalls.push(body),
+  });
+
+  await page.goto('/#chat');
+  await expect(page.getByTestId('notification-unread-badge')).toHaveText('2');
+
+  await page.getByTitle('会話履歴を開く').click();
+  await page.getByTitle('未読マークをすべて既読にする').click();
+
+  await expect(page.getByTestId('notification-unread-badge')).toHaveText('1');
+  await expect.poll(() => readTargetCalls.some((c) => Array.isArray(c.session_ids) && c.session_ids.includes('sess-alpha'))).toBe(true);
 });

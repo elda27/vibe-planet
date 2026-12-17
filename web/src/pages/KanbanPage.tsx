@@ -91,6 +91,7 @@ interface Props {
   onSelectKanbanWorkspace?: (id: string) => void;
   selectedTask: Task | null;
   onSelectTask: (t: Task | null) => void;
+  onViewingSessionChange?: (sessionId: string) => void;
   onRefresh: () => void;
   liveEvents: LiveEvent[];
   syncGeneration?: number;
@@ -136,10 +137,16 @@ export function KanbanPage({
   onSelectKanbanWorkspace,
   selectedTask,
   onSelectTask,
+  onViewingSessionChange,
   onRefresh,
   liveEvents,
   syncGeneration,
 }: Props) {
+  useEffect(() => {
+    if (!selectedTask) {
+      onViewingSessionChange?.('');
+    }
+  }, [selectedTask, onViewingSessionChange]);
   const [viewMode, setViewMode] = useState<'kanban' | 'list'>('kanban');
   const [search, setSearch] = useState('');
   const [priorityFilter, setPriorityFilter] = useState('');
@@ -2289,6 +2296,7 @@ export function KanbanPage({
                   initialSessionId={selectedTask.active_session_id}
                   liveEvents={liveEvents}
                   syncGeneration={syncGeneration}
+                  onActiveSessionChange={onViewingSessionChange}
                 />
               ) : (
                 <div className="h-full flex flex-col items-center justify-center rounded-xl border border-dashed border-slate-800 text-slate-500 text-xs p-8 text-center gap-2">
