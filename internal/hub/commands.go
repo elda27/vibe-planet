@@ -80,12 +80,22 @@ func FallbackCommandsForProvider(provider string) []ProviderCommand {
 
 	case "copilot":
 		return []ProviderCommand{
+			{Trigger: "/", Name: "plan", Description: "Create an implementation plan before editing code", ArgumentHint: "[task]", Kind: "command", Scope: "builtin"},
+			{Trigger: "/", Name: "compact", Description: "Compact conversation history to free up context", ArgumentHint: "[instructions]", Kind: "command", Scope: "builtin"},
+			{Trigger: "/", Name: "clear", Description: "Start a new session with empty context", Kind: "command", Scope: "builtin"},
+			{Trigger: "/", Name: "context", Description: "Show current context window and token usage", Kind: "command", Scope: "builtin"},
+			{Trigger: "/", Name: "review", Description: "Review changes in the workspace", ArgumentHint: "[target]", Kind: "command", Scope: "builtin"},
+			{Trigger: "/", Name: "diff", Description: "Inspect current git diff and summarize changes", Kind: "command", Scope: "builtin"},
+			{Trigger: "/", Name: "usage", Description: "Show session usage and premium request metrics", Kind: "command", Scope: "builtin"},
+			{Trigger: "/", Name: "model", Description: "Select or switch the active model", ArgumentHint: "[model]", Kind: "command", Scope: "builtin"},
+			{Trigger: "/", Name: "mcp", Description: "Inspect or manage configured MCP servers", Kind: "command", Scope: "builtin"},
+			{Trigger: "/", Name: "init", Description: "Generate copilot-instructions.md for this repository", Kind: "command", Scope: "builtin"},
+			{Trigger: "/", Name: "skills", Description: "List available skills in this workspace", Kind: "command", Scope: "builtin"},
+			{Trigger: "/", Name: "agents", Description: "List available custom agents", Kind: "command", Scope: "builtin"},
 			{Trigger: "/", Name: "explain", Description: "Explain selected code or repository logic", ArgumentHint: "[target]", Kind: "command", Scope: "builtin"},
 			{Trigger: "/", Name: "fix", Description: "Diagnose and fix an issue", ArgumentHint: "[issue]", Kind: "command", Scope: "builtin"},
 			{Trigger: "/", Name: "tests", Description: "Generate or update tests", ArgumentHint: "[target]", Kind: "command", Scope: "builtin"},
-			{Trigger: "/", Name: "review", Description: "Review changes in the workspace", ArgumentHint: "[target]", Kind: "command", Scope: "builtin"},
-			{Trigger: "/", Name: "plan", Description: "Outline a plan before making edits", ArgumentHint: "[task]", Kind: "command", Scope: "builtin"},
-			{Trigger: "/", Name: "compact", Description: "Compact the current conversation", Kind: "command", Scope: "builtin"},
+			{Trigger: "/", Name: "help", Description: "Show available Copilot CLI commands", Kind: "command", Scope: "builtin"},
 		}
 
 	case "gemini":

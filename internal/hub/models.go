@@ -214,8 +214,22 @@ func FallbackModelsForProvider(provider string) []ProviderModel {
 		}
 	case "copilot":
 		return []ProviderModel{
-			{ID: "claude-sonnet-4", Name: "Claude Sonnet 4", IsDefault: true},
+			{ID: "claude-sonnet-4.6", Name: "Claude Sonnet 4.6", IsDefault: true},
+			{ID: "claude-sonnet-4.5", Name: "Claude Sonnet 4.5"},
+			{ID: "claude-opus-4.6", Name: "Claude Opus 4.6"},
+			{ID: "claude-opus-4.5", Name: "Claude Opus 4.5"},
+			{ID: "claude-haiku-4.5", Name: "Claude Haiku 4.5"},
+			{ID: "claude-sonnet-4", Name: "Claude Sonnet 4"},
+			{ID: "gpt-5.4", Name: "GPT-5.4"},
+			{ID: "gpt-5.3-codex", Name: "GPT-5.3-Codex"},
+			{ID: "gpt-5.2-codex", Name: "GPT-5.2-Codex"},
+			{ID: "gpt-5.2", Name: "GPT-5.2"},
+			{ID: "gpt-5.1-codex", Name: "GPT-5.1-Codex"},
+			{ID: "gpt-5.1", Name: "GPT-5.1"},
 			{ID: "gpt-5", Name: "GPT-5"},
+			{ID: "gpt-5-mini", Name: "GPT-5 mini"},
+			{ID: "gpt-4.1", Name: "GPT-4.1"},
+			{ID: "gemini-2.5-pro", Name: "Gemini 2.5 Pro"},
 			{ID: "o4-mini", Name: "o4-mini"},
 		}
 	default:

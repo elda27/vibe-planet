@@ -357,3 +357,123 @@ func TestSearchFilesSandboxingAndRanking(t *testing.T) {
 		}
 	}
 }
+
+func TestDiscoverCopilotCommandsOnIO(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	clientR, serverW := io.Pipe()
+	serverR, clientW := io.Pipe()
+
+	go func() {
+		defer serverW.Close()
+		sc := bufio.NewScanner(serverR)
+		writeMsg := func(v any) {
+			b, _ := json.Marshal(v)
+			_, _ = serverW.Write(append(b, '\n'))
+		}
+		for sc.Scan() {
+			var msg map[string]any
+			if json.Unmarshal(sc.Bytes(), &msg) != nil {
+				continue
+			}
+			id := msg["id"]
+			switch msg["method"] {
+			case "initialize":
+				writeMsg(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"protocolVersion": 1}})
+			case "session/new":
+				writeMsg(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"sessionId": "copilot-cmd-1"}})
+				writeMsg(map[string]any{
+					"jsonrpc": "2.0",
+					"method":  "session/update",
+					"params": map[string]any{
+						"sessionId": "copilot-cmd-1",
+						"update": map[string]any{
+							"sessionUpdate": "available_commands_update",
+							"availableCommands": []map[string]any{
+								{"name": "plan", "description": "Create an implementation plan", "input": map[string]any{"hint": "<task>"}},
+								{"name": "compact", "description": "Compact conversation history"},
+								{"name": "context", "description": "Show context window usage"},
+							},
+						},
+					},
+				})
+				return
+			}
+		}
+	}()
+
+	cmds, err := discoverCopilotCommandsOnIO(ctx, clientR, clientW, "/tmp/work")
+	_ = clientW.Close()
+	if err != nil {
+		t.Fatalf("discoverCopilotCommandsOnIO failed: %v", err)
+	}
+	if len(cmds) != 3 {
+		t.Fatalf("expected 3 copilot commands, got %d (%+v)", len(cmds), cmds)
+	}
+	if cmds[0].Trigger != "/" || cmds[0].Name != "plan" || cmds[0].ArgumentHint != "<task>" {
+		t.Fatalf("unexpected first copilot command: %+v", cmds[0])
+	}
+	if cmds[2].Name != "context" {
+		t.Fatalf("unexpected third copilot command: %+v", cmds[2])
+	}
+}
+
+func TestCopilotLocalHarnessCommandsAndSlashFallback(t *testing.T) {
+	workDir := t.TempDir()
+	// .github/prompts/review-pr.prompt.md
+	promptsDir := filepath.Join(workDir, ".github", "prompts")
+	if err := os.MkdirAll(promptsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(promptsDir, "review-pr.prompt.md"), []byte("---\ndescription: Review a PR\n---\nReview\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// .github/skills/ship/SKILL.md
+	ghSkillDir := filepath.Join(workDir, ".github", "skills", "ship")
+	if err := os.MkdirAll(ghSkillDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ghSkillDir, "SKILL.md"), []byte("---\nname: ship\ndescription: Ship release\n---\nShip\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// .github/agents/security.agent.md
+	ghAgentsDir := filepath.Join(workDir, ".github", "agents")
+	if err := os.MkdirAll(ghAgentsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ghAgentsDir, "security.agent.md"), []byte("---\ndescription: Security reviewer\n---\nAudit\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	localCmds := scanLocalHarnessCommands("copilot", workDir, "")
+	byKey := make(map[string]hub.ProviderCommand)
+	for _, c := range localCmds {
+		byKey[c.Trigger+c.Name] = c
+	}
+	if _, ok := byKey["/review-pr"]; !ok {
+		t.Fatalf("expected /review-pr prompt from .github/prompts, got %+v", localCmds)
+	}
+	if _, ok := byKey["/ship"]; !ok {
+		t.Fatalf("expected /ship skill from .github/skills, got %+v", localCmds)
+	}
+	if c, ok := byKey["@security"]; !ok || c.Kind != "agent" {
+		t.Fatalf("expected @security agent from .github/agents, got %+v", localCmds)
+	}
+
+	// Ensure merging never drops `/` commands when live discovery only returns `@` agents.
+	onlyAgents := []hub.ProviderCommand{
+		{Trigger: "@", Name: "Explore", Kind: "agent", Scope: "builtin"},
+	}
+	merged := mergeHarnessCommandsWithFallback("claude", onlyAgents, nil)
+	hasSlash := false
+	for _, c := range merged {
+		if c.Trigger == "/" {
+			hasSlash = true
+			break
+		}
+	}
+	if !hasSlash {
+		t.Fatalf("expected fallback slash commands to be merged when live discovery has no '/' commands, got %+v", merged)
+	}
+}

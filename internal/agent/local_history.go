@@ -60,6 +60,7 @@ func providerHistoryRoots(home string) []localHistoryRoot {
 		{provider: "agy", baseDir: filepath.Join(home, ".gemini")},
 		{provider: "claude", baseDir: filepath.Join(home, ".claude", "projects")},
 		{provider: "codex", baseDir: filepath.Join(home, ".codex", "sessions")},
+		{provider: "copilot", baseDir: filepath.Join(home, ".copilot", "session-state")},
 		{provider: "gemini", baseDir: filepath.Join(home, ".gemini", "tmp")},
 		{provider: "opencode", baseDir: filepath.Join(home, ".local", "share", "opencode", "storage")},
 	}
@@ -271,6 +272,16 @@ func matchesHistoryFile(provider, baseDir, absPath, name string) bool {
 		return true
 	case "codex":
 		return strings.HasSuffix(lower, ".jsonl")
+	case "copilot":
+		if lower != "events.jsonl" {
+			return false
+		}
+		rel, err := filepath.Rel(baseDir, absPath)
+		if err != nil {
+			return false
+		}
+		parts := strings.Split(filepath.ToSlash(rel), "/")
+		return len(parts) == 2 && parts[0] != "" && parts[1] == "events.jsonl"
 	case "gemini":
 		if !strings.HasSuffix(lower, ".json") && !strings.HasSuffix(lower, ".jsonl") {
 			return false
@@ -366,6 +377,8 @@ func getLocalHistoryFromHome(home string, p hub.GetLocalHistoryParams) (hub.Loca
 		detail, _, err = parseClaudeHistoryFile(home, c, false)
 	case "codex":
 		detail, _, _, err = parseCodexHistoryFile(home, c, false, codexIndex)
+	case "copilot":
+		detail, _, err = parseCopilotHistoryFile(home, c, false)
 	case "gemini":
 		detail, err = parseGeminiHistoryFile(home, c, false)
 	case "opencode":
@@ -399,6 +412,8 @@ func summarizeHistoryFile(home string, c discoveredHistoryFile, codexIndex map[s
 		detail, threadKey, err = parseClaudeHistoryFile(home, c, true)
 	case "codex":
 		detail, threadKey, skip, err = parseCodexHistoryFile(home, c, true, codexIndex)
+	case "copilot":
+		detail, threadKey, err = parseCopilotHistoryFile(home, c, true)
 	case "gemini":
 		detail, err = parseGeminiHistoryFile(home, c, true)
 	case "opencode":
@@ -2004,6 +2019,203 @@ func parseAntigravityHistoryFile(home string, c discoveredHistoryFile, summaryOn
 	threadKey := ""
 	if convID != "" {
 		threadKey = "agy:" + convID
+	}
+	return hub.LocalHistoryDetail{Session: sess, Events: events}, threadKey, nil
+}
+
+// --- GitHub Copilot CLI (~/.copilot/session-state/<uuid>/events.jsonl + workspace.yaml) ---
+
+func parseCopilotWorkspaceYAML(path string) (cwd, branch, summary string) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return "", "", ""
+	}
+	for _, rawLine := range strings.Split(strings.ReplaceAll(string(data), "\r\n", "\n"), "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		colon := strings.IndexByte(line, ':')
+		if colon <= 0 {
+			continue
+		}
+		key := strings.ToLower(strings.TrimSpace(line[:colon]))
+		val := strings.Trim(strings.TrimSpace(line[colon+1:]), `"'`)
+		switch key {
+		case "cwd":
+			if val != "" {
+				cwd = val
+			}
+		case "branch":
+			if val != "" {
+				branch = val
+			}
+		case "summary", "name", "title":
+			if summary == "" && val != "" {
+				summary = val
+			}
+		}
+	}
+	return cwd, branch, summary
+}
+
+func parseCopilotHistoryFile(home string, c discoveredHistoryFile, summaryOnly bool) (hub.LocalHistoryDetail, string, error) {
+	f, err := os.Open(c.absPath)
+	if err != nil {
+		return hub.LocalHistoryDetail{}, "", err
+	}
+	defer f.Close()
+
+	parts := strings.Split(filepath.ToSlash(c.relPath), "/")
+	dirSessID := ""
+	if len(parts) >= 2 {
+		dirSessID = sanitizeExternalSessionID(parts[0])
+	}
+
+	wsCWD, wsBranch, wsSummary := parseCopilotWorkspaceYAML(filepath.Join(filepath.Dir(c.absPath), "workspace.yaml"))
+
+	modTS := c.modTime.UTC().Format(time.RFC3339)
+	sess := hub.LocalHistorySession{
+		ID:                "copilot:" + c.relPath,
+		ExternalSessionID: dirSessID,
+		Provider:          "copilot",
+		Title:             cleanHistoryTitle(wsSummary),
+		CWD:               wsCWD,
+		Branch:            wsBranch,
+		SourcePath:        displaySourcePath(home, c.absPath),
+		CreatedAt:         modTS,
+		UpdatedAt:         modTS,
+	}
+
+	var (
+		events    []hub.LocalHistoryEvent
+		firstUser string
+		firstTS   string
+		lastTS    string
+	)
+
+	scanStream := func(rd io.Reader, limit int64, collectEvents bool) {
+		forEachLimitedLine(rd, limit, func(line []byte) bool {
+			var rec struct {
+				Type      string `json:"type"`
+				Timestamp string `json:"timestamp"`
+				Data      struct {
+					SessionID     string          `json:"sessionId"`
+					SelectedModel string          `json:"selectedModel"`
+					Model         string          `json:"model"`
+					CWD           string          `json:"cwd"`
+					Content       string          `json:"content"`
+					Message       string          `json:"message"`
+					ToolName      string          `json:"toolName"`
+					Arguments     json.RawMessage `json:"arguments"`
+					Result        json.RawMessage `json:"result"`
+				} `json:"data"`
+			}
+			if json.Unmarshal(line, &rec) != nil {
+				return true
+			}
+			ts := strings.TrimSpace(rec.Timestamp)
+			if ts != "" {
+				if firstTS == "" {
+					firstTS = ts
+				}
+				lastTS = ts
+			}
+			if sid := sanitizeExternalSessionID(rec.Data.SessionID); sid != "" && sess.ExternalSessionID == "" {
+				sess.ExternalSessionID = sid
+			}
+			if m := firstNonEmpty(rec.Data.SelectedModel, rec.Data.Model); m != "" {
+				sess.Model = m
+			}
+			if rec.Data.CWD != "" && sess.CWD == "" {
+				sess.CWD = rec.Data.CWD
+			}
+
+			switch rec.Type {
+			case "user.message":
+				txt := strings.TrimSpace(firstNonEmpty(rec.Data.Content, rec.Data.Message))
+				if txt == "" {
+					return true
+				}
+				sess.MessageCount++
+				if firstUser == "" {
+					firstUser = cleanHistoryTitle(txt)
+				}
+				if collectEvents {
+					events = append(events, hub.LocalHistoryEvent{
+						Kind:      "user_prompt",
+						Payload:   map[string]any{"text": txt},
+						CreatedAt: ts,
+					})
+				}
+			case "assistant.message":
+				txt := strings.TrimSpace(firstNonEmpty(rec.Data.Content, rec.Data.Message))
+				if txt == "" {
+					return true
+				}
+				sess.MessageCount++
+				if collectEvents {
+					events = append(events, hub.LocalHistoryEvent{
+						Kind:      "assistant_message",
+						Payload:   map[string]any{"text": txt},
+						CreatedAt: ts,
+					})
+				}
+			case "tool.execution_start":
+				if collectEvents {
+					name := firstNonEmpty(rec.Data.ToolName, "tool")
+					events = append(events, hub.LocalHistoryEvent{
+						Kind: "tool_call",
+						Payload: map[string]any{
+							"tool":    name,
+							"command": formatRawJSONPreview(rec.Data.Arguments, name),
+						},
+						CreatedAt: ts,
+					})
+				}
+			case "tool.execution_complete":
+				if collectEvents {
+					if out := formatRawJSONPreview(rec.Data.Result, ""); out != "" {
+						events = append(events, hub.LocalHistoryEvent{
+							Kind:      "tool_result",
+							Payload:   map[string]any{"text": truncateString(out, 2500)},
+							CreatedAt: ts,
+						})
+					}
+				}
+			}
+			return true
+		})
+	}
+
+	if summaryOnly {
+		scanStream(f, summaryScanBytes, false)
+	} else if c.size <= maxHistoryFileBytes {
+		scanStream(f, maxHistoryFileBytes, true)
+	} else {
+		scanStream(f, headMetaScanBytes, false)
+		sess.MessageCount = 0
+		if tr, err := openTailReader(f, c.size, maxHistoryFileBytes); err == nil {
+			scanStream(tr, maxHistoryFileBytes, true)
+		}
+	}
+
+	// Skip empty sessions (e.g. discovery / cancelled before first user message)
+	if sess.MessageCount == 0 {
+		sess.Title = ""
+		return hub.LocalHistoryDetail{Session: sess}, "", nil
+	}
+	if sess.Title == "" && firstUser != "" {
+		sess.Title = firstUser
+	}
+	if firstTS != "" {
+		sess.CreatedAt = firstTS
+	}
+	sess.UpdatedAt = newerTimestamp(modTS, lastTS)
+
+	threadKey := ""
+	if sess.ExternalSessionID != "" {
+		threadKey = "copilot:" + sess.ExternalSessionID
 	}
 	return hub.LocalHistoryDetail{Session: sess, Events: events}, threadKey, nil
 }

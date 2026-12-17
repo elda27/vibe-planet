@@ -21,7 +21,13 @@ func (r *SessionRunner) runClaudeDriver(ctx context.Context, ds *driverSession) 
 		return
 	}
 
-	args := buildClaudeStreamArgs(ds.params.Model, ds.params.ReasoningEffort, ds.params.ExternalSessionID, ds.params.PermissionMode)
+	rawPrompt := strings.TrimSpace(ds.params.Prompt)
+	slashCmd, _ := parseLeadingSlashCommand(rawPrompt)
+	resumeID := ds.params.ExternalSessionID
+	if strings.EqualFold(slashCmd, "clear") {
+		resumeID = ""
+	}
+	args := buildClaudeStreamArgs(ds.params.Model, ds.params.ReasoningEffort, resumeID, ds.params.PermissionMode)
 
 	ds.emitSystem("running", fmt.Sprintf("Starting claude session in %s", ds.workDir), map[string]any{
 		"provider":         "claude",
@@ -389,6 +395,9 @@ func handleClaudeControlRequest(ctx context.Context, ds *driverSession, requestI
 	}
 
 	toolName := firstNonEmpty(req.ToolName, "claude")
+	if strings.EqualFold(toolName, "AskUserQuestion") {
+		return handleClaudeAskUserQuestion(ctx, ds, requestID, req.Input)
+	}
 	preview := formatRawJSONPreview(req.Input, toolName)
 	body := preview
 	if req.DecisionReason != "" {
@@ -446,6 +455,133 @@ func handleClaudeControlRequest(ctx context.Context, ds *driverSession, requestI
 			"subtype":    "success",
 			"request_id": requestID,
 			"response":   allowResp,
+		},
+	}
+}
+
+func handleClaudeAskUserQuestion(ctx context.Context, ds *driverSession, requestID string, rawInput json.RawMessage) map[string]any {
+	var parsed struct {
+		Questions []struct {
+			Question    string `json:"question"`
+			Header      string `json:"header"`
+			MultiSelect bool   `json:"multiSelect"`
+			Options     []struct {
+				Label       string `json:"label"`
+				Description string `json:"description"`
+			} `json:"options"`
+		} `json:"questions"`
+	}
+	if json.Unmarshal(rawInput, &parsed) != nil || len(parsed.Questions) == 0 {
+		return map[string]any{
+			"type": "control_response",
+			"response": map[string]any{
+				"subtype":    "success",
+				"request_id": requestID,
+				"response": map[string]any{
+					"behavior": "deny",
+					"message":  "Invalid AskUserQuestion payload",
+				},
+			},
+		}
+	}
+
+	uiQuestions := make([]elicitationQuestion, 0, len(parsed.Questions))
+	for i, q := range parsed.Questions {
+		key := fmt.Sprintf("q%d", i)
+		otherKey := key + "_other"
+		eq := elicitationQuestion{
+			Key:         key,
+			Question:    firstNonEmpty(strings.TrimSpace(q.Question), strings.TrimSpace(q.Header), key),
+			Description: strings.TrimSpace(q.Header),
+			MultiSelect: q.MultiSelect,
+			AllowOther:  true,
+			OtherKey:    otherKey,
+		}
+		for _, opt := range q.Options {
+			lbl := strings.TrimSpace(opt.Label)
+			if lbl == "" {
+				continue
+			}
+			display := lbl
+			if desc := strings.TrimSpace(opt.Description); desc != "" {
+				display = fmt.Sprintf("%s — %s", lbl, desc)
+			}
+			eq.Options = append(eq.Options, elicitationOption{
+				Value: lbl,
+				Label: display,
+			})
+		}
+		uiQuestions = append(uiQuestions, eq)
+	}
+
+	dec, err := ds.requestPermission(ctx, permissionPrompt{
+		Tool:        "AskUserQuestion",
+		Title:       "Claude Code からの確認質問",
+		Prompt:      uiQuestions[0].Question,
+		WorkDir:     ds.workDir,
+		RequestKind: "question",
+		Questions:   uiQuestions,
+	})
+	if err != nil || !dec.Approved || dec.Decision == "deny" {
+		reason := firstNonEmpty(dec.Reason, "User skipped question")
+		return map[string]any{
+			"type": "control_response",
+			"response": map[string]any{
+				"subtype":    "success",
+				"request_id": requestID,
+				"response": map[string]any{
+					"behavior": "deny",
+					"message":  reason,
+				},
+			},
+		}
+	}
+
+	norm := normalizeElicitationAnswers(dec.Answers, uiQuestions)
+	answersByQuestion := make(map[string]string, len(parsed.Questions))
+	for i, q := range parsed.Questions {
+		qText := strings.TrimSpace(q.Question)
+		if qText == "" {
+			continue
+		}
+		key := fmt.Sprintf("q%d", i)
+		otherKey := key + "_other"
+		var parts []string
+		switch v := norm[key].(type) {
+		case string:
+			if strings.TrimSpace(v) != "" {
+				parts = append(parts, strings.TrimSpace(v))
+			}
+		case []string:
+			for _, s := range v {
+				if strings.TrimSpace(s) != "" {
+					parts = append(parts, strings.TrimSpace(s))
+				}
+			}
+		}
+		if extra, ok := norm[otherKey].(string); ok && strings.TrimSpace(extra) != "" {
+			parts = append(parts, strings.TrimSpace(extra))
+		}
+		if len(parts) > 0 {
+			answersByQuestion[qText] = strings.Join(parts, ", ")
+		}
+	}
+
+	var updatedInput map[string]any
+	if json.Unmarshal(rawInput, &updatedInput) != nil || updatedInput == nil {
+		updatedInput = map[string]any{}
+	}
+	updatedInput["answers"] = answersByQuestion
+
+	return map[string]any{
+		"type": "control_response",
+		"response": map[string]any{
+			"subtype":    "success",
+			"request_id": requestID,
+			"response": map[string]any{
+				"behavior":     "allow",
+				"updatedInput": updatedInput,
+			},
 		},
 	}
 }

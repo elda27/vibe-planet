@@ -111,7 +111,7 @@ func (d *Daemon) ListCommands(ctx context.Context, p hub.ListCommandsParams) (hu
 		}
 	}
 
-	discoverCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	discoverCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 
 	codexHome := resolveCodexHome()
@@ -129,6 +129,8 @@ func (d *Daemon) ListCommands(ctx context.Context, p hub.ListCommandsParams) (hu
 		liveCmds, liveErr = discoverAgyCommands(discoverCtx, workDir)
 	case "codex":
 		liveCmds, liveErr = discoverCodexSkills(discoverCtx, workDir)
+	case "copilot":
+		liveCmds, liveErr = discoverCopilotCommands(discoverCtx, workDir)
 	}
 
 	var (
@@ -137,25 +139,15 @@ func (d *Daemon) ListCommands(ctx context.Context, p hub.ListCommandsParams) (hu
 	)
 
 	switch provider {
-	case "claude":
+	case "claude", "agy", "copilot":
 		if liveErr == nil && len(liveCmds) > 0 {
-			merged = hub.MergeProviderCommands(liveCmds, localCmds)
+			merged = mergeHarnessCommandsWithFallback(provider, liveCmds, localCmds)
 		} else {
 			source = "fallback"
 			if len(localCmds) > 0 {
 				source = "local"
 			}
-			merged = hub.MergeProviderCommands(localCmds, hub.FallbackCommandsForProvider("claude"))
-		}
-	case "agy":
-		if liveErr == nil && len(liveCmds) > 0 {
-			merged = hub.MergeProviderCommands(liveCmds, localCmds)
-		} else {
-			source = "fallback"
-			if len(localCmds) > 0 {
-				source = "local"
-			}
-			merged = hub.MergeProviderCommands(localCmds, hub.FallbackCommandsForProvider("agy"))
+			merged = hub.MergeProviderCommands(localCmds, hub.FallbackCommandsForProvider(provider))
 		}
 	case "codex":
 		builtins := hub.FallbackCommandsForProvider("codex")
@@ -478,6 +470,143 @@ func discoverAgyCommandsOnIO(ctx context.Context, r io.Reader, w io.Writer, work
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
+}
+
+// -----------------------------------------------------------------------------
+// GitHub Copilot CLI live command discovery via ACP available_commands_update
+// -----------------------------------------------------------------------------
+
+func discoverCopilotCommands(ctx context.Context, workDir string) ([]hub.ProviderCommand, error) {
+	bin, err := resolveProviderBin("copilot")
+	if err != nil {
+		return nil, err
+	}
+	cmd := exec.CommandContext(ctx, bin, "--acp", "--stdio")
+	if workDir != "" {
+		cmd.Dir = workDir
+	}
+	cmd.Env = SanitizedEnv(workDir)
+
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return nil, err
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, err
+	}
+	cmd.Stderr = io.Discard
+
+	if err := cmd.Start(); err != nil {
+		return nil, err
+	}
+	cmds, runErr := discoverCopilotCommandsOnIO(ctx, stdout, stdin, workDir)
+	_ = stdin.Close()
+	if cmd.Process != nil {
+		_ = cmd.Process.Kill()
+	}
+	_ = cmd.Wait()
+	return cmds, runErr
+}
+
+func discoverCopilotCommandsOnIO(ctx context.Context, r io.Reader, w io.Writer, workDir string) ([]hub.ProviderCommand, error) {
+	cmdsCh := make(chan []hub.ProviderCommand, 1)
+	handleNotification := func(method string, params json.RawMessage) {
+		if method != "session/update" {
+			return
+		}
+		var notif struct {
+			Update struct {
+				SessionUpdate     string `json:"sessionUpdate"`
+				AvailableCommands []struct {
+					Name        string `json:"name"`
+					Description string `json:"description"`
+					Input       *struct {
+						Hint string `json:"hint"`
+					} `json:"input,omitempty"`
+				} `json:"availableCommands"`
+			} `json:"update"`
+		}
+		if json.Unmarshal(params, &notif) != nil || notif.Update.SessionUpdate != "available_commands_update" {
+			return
+		}
+		out := make([]hub.ProviderCommand, 0, len(notif.Update.AvailableCommands))
+		for _, c := range notif.Update.AvailableCommands {
+			name := strings.TrimSpace(strings.TrimPrefix(c.Name, "/"))
+			if name == "" || strings.HasPrefix(name, "__") {
+				continue
+			}
+			hint := ""
+			if c.Input != nil {
+				hint = strings.TrimSpace(c.Input.Hint)
+			}
+			out = append(out, hub.ProviderCommand{
+				Trigger:      "/",
+				Name:         name,
+				Description:  compactCommandDescription(c.Description),
+				ArgumentHint: hint,
+				Kind:         "command",
+				Scope:        "builtin",
+			})
+		}
+		select {
+		case cmdsCh <- out:
+		default:
+		}
+	}
+
+	conn := newJSONRPCConn(r, w, handleNotification, nil)
+	if err := conn.Call(ctx, "initialize", map[string]any{
+		"protocolVersion":    1,
+		"clientCapabilities": map[string]any{},
+		"clientInfo": map[string]any{
+			"name":    "vibe-planet",
+			"version": "1.0.0",
+		},
+	}, nil); err != nil {
+		return nil, fmt.Errorf("copilot acp initialize: %w", err)
+	}
+
+	cwd := strings.TrimSpace(workDir)
+	if cwd == "" {
+		cwd = "."
+	}
+	if err := conn.Call(ctx, "session/new", map[string]any{
+		"cwd":        cwd,
+		"mcpServers": []any{},
+	}, nil); err != nil {
+		return nil, fmt.Errorf("copilot acp session/new: %w", err)
+	}
+
+	select {
+	case cmds := <-cmdsCh:
+		return cmds, nil
+	case <-time.After(1500 * time.Millisecond):
+		return nil, errors.New("copilot acp did not emit available_commands_update")
+	case <-conn.done:
+		select {
+		case cmds := <-cmdsCh:
+			return cmds, nil
+		default:
+			return nil, errors.New("copilot acp closed before available_commands_update")
+		}
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func mergeHarnessCommandsWithFallback(provider string, liveCmds, localCmds []hub.ProviderCommand) []hub.ProviderCommand {
+	hasSlash := false
+	for _, c := range liveCmds {
+		if strings.TrimSpace(c.Trigger) == "/" {
+			hasSlash = true
+			break
+		}
+	}
+	if !hasSlash || hub.NormalizeModelProvider(provider) == "copilot" {
+		return hub.MergeProviderCommands(liveCmds, localCmds, hub.FallbackCommandsForProvider(provider))
+	}
+	return hub.MergeProviderCommands(liveCmds, localCmds)
 }
 
 // -----------------------------------------------------------------------------
@@ -812,7 +941,16 @@ func scanLocalHarnessCommands(provider, workDir, codexHome string) []hub.Provide
 		if workDir != "" {
 			lists = append(lists,
 				scanMarkdownCommandsDir(filepath.Join(workDir, ".github", "prompts"), "/", "", "prompt", "repo", ".prompt.md"),
+				scanSkillsDir(filepath.Join(workDir, ".github", "skills"), "/", "repo"),
 				scanSkillsDir(filepath.Join(workDir, ".agents", "skills"), "/", "repo"),
+				scanSkillsDir(filepath.Join(workDir, ".claude", "skills"), "/", "repo"),
+				scanMarkdownCommandsDir(filepath.Join(workDir, ".github", "agents"), "@", "", "agent", "repo", ".agent.md"),
+			)
+		}
+		if home != "" {
+			lists = append(lists,
+				scanSkillsDir(filepath.Join(home, ".copilot", "skills"), "/", "user"),
+				scanMarkdownCommandsDir(filepath.Join(home, ".copilot", "agents"), "@", "", "agent", "user", ".agent.md"),
 			)
 		}
 

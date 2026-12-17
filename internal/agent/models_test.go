@@ -467,3 +467,172 @@ func TestAgyACPAndCodexDriversPassModelAndEffortSafely(t *testing.T) {
 		t.Fatalf("expected codex turn/start effort high, got %q", e)
 	}
 }
+
+func TestDiscoverCopilotModelsOnIO(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	t.Run("configOptions_with_grouped_and_effort", func(t *testing.T) {
+		clientR, serverW := io.Pipe()
+		serverR, clientW := io.Pipe()
+
+		go func() {
+			defer serverW.Close()
+			sc := bufio.NewScanner(serverR)
+			writeMsg := func(v any) {
+				b, _ := json.Marshal(v)
+				_, _ = serverW.Write(append(b, '\n'))
+			}
+			for sc.Scan() {
+				var msg map[string]any
+				if json.Unmarshal(sc.Bytes(), &msg) != nil {
+					continue
+				}
+				id := msg["id"]
+				switch msg["method"] {
+				case "initialize":
+					writeMsg(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"protocolVersion": 1}})
+				case "session/new":
+					writeMsg(map[string]any{
+						"jsonrpc": "2.0",
+						"id":      id,
+						"result": map[string]any{
+							"sessionId": "copilot-disc-1",
+							"configOptions": []map[string]any{
+								{
+									"id":           "model",
+									"name":         "Model",
+									"type":         "select",
+									"category":     "model",
+									"currentValue": "claude-sonnet-4.5",
+									"options": []map[string]any{
+										{
+											"group": "anthropic",
+											"name":  "Anthropic",
+											"options": []map[string]any{
+												{"value": "claude-sonnet-4.5", "name": "Claude Sonnet 4.5", "description": "Balanced"},
+												{"value": "claude-opus-4.6", "name": "Claude Opus 4.6", "description": "Most capable"},
+												{"value": "claude-haiku-4.5", "name": "Claude Haiku 4.5"},
+											},
+										},
+										{
+											"group": "openai",
+											"name":  "OpenAI",
+											"options": []map[string]any{
+												{"value": "gpt-5.4", "name": "GPT-5.4"},
+												{"value": "gpt-5.3-codex", "name": "GPT-5.3-Codex"},
+											},
+										},
+										{
+											"value": "gemini-2.5-pro",
+											"name":  "Gemini 2.5 Pro",
+										},
+									},
+								},
+								{
+									"id":           "reasoning_effort",
+									"name":         "Reasoning Effort",
+									"type":         "select",
+									"category":     "thought_level",
+									"currentValue": "medium",
+									"options": []map[string]any{
+										{"value": "low", "name": "Low"},
+										{"value": "medium", "name": "Medium"},
+										{"value": "high", "name": "High"},
+									},
+								},
+							},
+						},
+					})
+					return
+				}
+			}
+		}()
+
+		got, err := discoverCopilotModelsOnIO(ctx, clientR, clientW, "/tmp")
+		_ = clientW.Close()
+		if err != nil {
+			t.Fatalf("discoverCopilotModelsOnIO failed: %v", err)
+		}
+		if len(got) != 6 {
+			t.Fatalf("expected 6 copilot models, got %d: %+v", len(got), got)
+		}
+		if got[0].ID != "claude-sonnet-4.5" || !got[0].IsDefault || got[0].Name != "Claude Sonnet 4.5" {
+			t.Fatalf("unexpected first model: %+v", got[0])
+		}
+		if !slices.Equal(got[0].SupportedEfforts, []string{"low", "medium", "high"}) || got[0].DefaultEffort != "medium" {
+			t.Fatalf("expected reasoning efforts from configOptions, got %+v", got[0])
+		}
+		if got[5].ID != "gemini-2.5-pro" || got[5].Name != "Gemini 2.5 Pro" {
+			t.Fatalf("expected flat option gemini-2.5-pro, got %+v", got[5])
+		}
+	})
+
+	t.Run("legacy_availableModels_field", func(t *testing.T) {
+		clientR, serverW := io.Pipe()
+		serverR, clientW := io.Pipe()
+
+		go func() {
+			defer serverW.Close()
+			sc := bufio.NewScanner(serverR)
+			writeMsg := func(v any) {
+				b, _ := json.Marshal(v)
+				_, _ = serverW.Write(append(b, '\n'))
+			}
+			for sc.Scan() {
+				var msg map[string]any
+				if json.Unmarshal(sc.Bytes(), &msg) != nil {
+					continue
+				}
+				id := msg["id"]
+				switch msg["method"] {
+				case "initialize":
+					writeMsg(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"protocolVersion": 1}})
+				case "session/new":
+					writeMsg(map[string]any{
+						"jsonrpc": "2.0",
+						"id":      id,
+						"result": map[string]any{
+							"sessionId": "copilot-disc-2",
+							"models": map[string]any{
+								"currentModelId": "gpt-5.4",
+								"availableModels": []map[string]any{
+									{"modelId": "claude-sonnet-4.6", "name": "Claude Sonnet 4.6"},
+									{"modelId": "gpt-5.4", "name": "GPT-5.4", "description": "Latest OpenAI model"},
+								},
+							},
+						},
+					})
+					return
+				}
+			}
+		}()
+
+		got, err := discoverCopilotModelsOnIO(ctx, clientR, clientW, "/tmp")
+		_ = clientW.Close()
+		if err != nil {
+			t.Fatalf("discoverCopilotModelsOnIO(legacy) failed: %v", err)
+		}
+		if len(got) != 2 || got[1].ID != "gpt-5.4" || !got[1].IsDefault {
+			t.Fatalf("unexpected legacy models result: %+v", got)
+		}
+	})
+}
+
+func TestParseCopilotHelpModelsOutput(t *testing.T) {
+	helpText := `Usage: copilot [options]
+
+Options:
+  --model <model>   Set the AI model to use (choices: "claude-sonnet-4.5",
+                    "claude-haiku-4.5", "claude-opus-4.5", "gpt-5.4",
+                    "gpt-5.1-codex", "gemini-2.5-pro")
+  -p, --prompt <text>  Execute a prompt in non-interactive mode
+`
+	got := parseCopilotHelpModelsOutput(helpText)
+	if len(got) != 6 {
+		t.Fatalf("expected 6 models parsed from copilot --help, got %d: %+v", len(got), got)
+	}
+	if got[0].ID != "claude-sonnet-4.5" || got[3].ID != "gpt-5.4" || got[5].ID != "gemini-2.5-pro" {
+		t.Fatalf("unexpected parsed help models: %+v", got)
+	}
+}

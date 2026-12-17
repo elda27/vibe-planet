@@ -271,6 +271,10 @@ func runCodexAppServerOnIO(ctx context.Context, ds *driverSession, r io.Reader, 
 				if rev := firstStringField(p.Item, "review"); rev != "" {
 					ds.emitMessage("assistant_message", rev)
 				}
+			case "plan":
+				if txt := firstStringField(p.Item, "text"); txt != "" {
+					ds.emitMessage("assistant_message", txt)
+				}
 			case "contextCompaction":
 				ds.emitSystem("", "Codex thread context compacted.", nil)
 			}
@@ -318,6 +322,8 @@ func runCodexAppServerOnIO(ctx context.Context, ds *driverSession, r io.Reader, 
 			return handleCodexFileChangeApproval(ctx, ds, params), nil
 		case "item/permissions/requestApproval":
 			return handleCodexPermissionsApproval(ctx, ds, params), nil
+		case "item/tool/requestUserInput":
+			return handleCodexUserInputRequest(ctx, ds, params), nil
 		default:
 			return nil, &rpcError{Code: -32601, Message: "unsupported server request: " + method}
 		}
@@ -636,6 +642,92 @@ func handleCodexPermissionsApproval(ctx context.Context, ds *driverSession, raw 
 		granted = map[string]any{}
 	}
 	return map[string]any{"permissions": granted, "scope": scope}
+}
+
+func handleCodexUserInputRequest(ctx context.Context, ds *driverSession, raw json.RawMessage) map[string]any {
+	var req struct {
+		Questions []struct {
+			ID       string `json:"id"`
+			Header   string `json:"header"`
+			Question string `json:"question"`
+			IsOther  bool   `json:"isOther"`
+			IsSecret bool   `json:"isSecret"`
+			Options  []struct {
+				Label       string `json:"label"`
+				Description string `json:"description"`
+			} `json:"options"`
+		} `json:"questions"`
+	}
+	if json.Unmarshal(raw, &req) != nil || len(req.Questions) == 0 {
+		return map[string]any{"answers": map[string]any{}}
+	}
+
+	uiQuestions := make([]elicitationQuestion, 0, len(req.Questions))
+	for i, q := range req.Questions {
+		key := firstNonEmpty(strings.TrimSpace(q.ID), fmt.Sprintf("q%d", i))
+		otherKey := ""
+		if q.IsOther || len(q.Options) == 0 {
+			otherKey = key + "_other"
+		}
+		eq := elicitationQuestion{
+			Key:         key,
+			Question:    firstNonEmpty(strings.TrimSpace(q.Question), strings.TrimSpace(q.Header), key),
+			Description: strings.TrimSpace(q.Header),
+			MultiSelect: false,
+			AllowOther:  q.IsOther || len(q.Options) == 0,
+			OtherKey:    otherKey,
+		}
+		for _, opt := range q.Options {
+			lbl := strings.TrimSpace(opt.Label)
+			if lbl == "" {
+				continue
+			}
+			display := lbl
+			if desc := strings.TrimSpace(opt.Description); desc != "" {
+				display = fmt.Sprintf("%s — %s", lbl, desc)
+			}
+			eq.Options = append(eq.Options, elicitationOption{
+				Value: lbl,
+				Label: display,
+			})
+		}
+		uiQuestions = append(uiQuestions, eq)
+	}
+
+	dec, err := ds.requestPermission(ctx, permissionPrompt{
+		Tool:        "request_user_input",
+		Title:       "Codex からの確認質問",
+		Prompt:      uiQuestions[0].Question,
+		WorkDir:     ds.workDir,
+		RequestKind: "question",
+		Questions:   uiQuestions,
+	})
+	if err != nil || !dec.Approved || dec.Decision == "deny" {
+		return map[string]any{"answers": map[string]any{}}
+	}
+
+	norm := normalizeElicitationAnswers(dec.Answers, uiQuestions)
+	outAnswers := make(map[string]any, len(uiQuestions))
+	for _, eq := range uiQuestions {
+		var vals []string
+		switch v := norm[eq.Key].(type) {
+		case string:
+			if strings.TrimSpace(v) != "" {
+				vals = append(vals, strings.TrimSpace(v))
+			}
+		case []string:
+			vals = append(vals, v...)
+		}
+		if eq.OtherKey != "" {
+			if extra, ok := norm[eq.OtherKey].(string); ok && strings.TrimSpace(extra) != "" {
+				vals = append(vals, strings.TrimSpace(extra))
+			}
+		}
+		if len(vals) > 0 {
+			outAnswers[eq.Key] = map[string]any{"answers": vals}
+		}
+	}
+	return map[string]any{"answers": outAnswers}
 }
 
 func summarizeCodexFileChanges(item map[string]any) string {

@@ -89,7 +89,7 @@ func (d *Daemon) ListModels(ctx context.Context, p hub.ListModelsParams) (hub.Li
 		}
 	}
 
-	discoverCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	discoverCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 
 	var (
@@ -114,6 +114,8 @@ func (d *Daemon) ListModels(ctx context.Context, p hub.ListModelsParams) (hub.Li
 		}
 	case "claude":
 		models, err = discoverClaudeModels(discoverCtx)
+	case "copilot":
+		models, err = discoverCopilotModels(discoverCtx)
 	case "opencode":
 		models, err = discoverOpenCodeModels(discoverCtx)
 	default:
@@ -589,4 +591,210 @@ func discoverOpenCodeModels(ctx context.Context) ([]hub.ProviderModel, error) {
 		return nil, fmt.Errorf("opencode models: %w", err)
 	}
 	return parseOpenCodeModelsOutput(stdout.String()), nil
+}
+
+func discoverCopilotModels(ctx context.Context) ([]hub.ProviderModel, error) {
+	bin, err := resolveProviderBin("copilot")
+	if err != nil {
+		return nil, err
+	}
+
+	// Primary: Live discovery via `copilot --acp --stdio` (`session/new` configOptions / availableModels)
+	acpModels, acpErr := discoverCopilotModelsViaACP(ctx, bin)
+	if acpErr == nil && len(acpModels) > 0 {
+		return acpModels, nil
+	}
+
+	// Secondary: Parse `--model` choices from `copilot --help`
+	helpModels, helpErr := discoverCopilotModelsFromHelp(ctx, bin)
+	if helpErr == nil && len(helpModels) > 0 {
+		return helpModels, nil
+	}
+
+	if acpErr != nil {
+		return nil, acpErr
+	}
+	return nil, helpErr
+}
+
+func discoverCopilotModelsViaACP(ctx context.Context, bin string) ([]hub.ProviderModel, error) {
+	workDir, _ := os.Getwd()
+	if workDir == "" {
+		workDir = "."
+	}
+	cmd := exec.CommandContext(ctx, bin, "--acp", "--stdio")
+	cmd.Dir = workDir
+	cmd.Env = SanitizedEnv(workDir)
+
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return nil, err
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, err
+	}
+	cmd.Stderr = io.Discard
+
+	if err := cmd.Start(); err != nil {
+		return nil, err
+	}
+	models, runErr := discoverCopilotModelsOnIO(ctx, stdout, stdin, workDir)
+	_ = stdin.Close()
+	if cmd.Process != nil {
+		_ = cmd.Process.Kill()
+	}
+	_ = cmd.Wait()
+	return models, runErr
+}
+
+func discoverCopilotModelsOnIO(ctx context.Context, r io.Reader, w io.Writer, workDir string) ([]hub.ProviderModel, error) {
+	conn := newJSONRPCConn(r, w, nil, nil)
+	if err := conn.Call(ctx, "initialize", map[string]any{
+		"protocolVersion":    1,
+		"clientCapabilities": map[string]any{},
+		"clientInfo": map[string]any{
+			"name":    "vibe-planet",
+			"version": "1.0.0",
+		},
+	}, nil); err != nil {
+		return nil, fmt.Errorf("copilot acp initialize: %w", err)
+	}
+
+	cwd := strings.TrimSpace(workDir)
+	if cwd == "" {
+		cwd = "."
+	}
+	var sessRes acpExtendedSessionResult
+	if err := conn.Call(ctx, "session/new", map[string]any{
+		"cwd":        cwd,
+		"mcpServers": []any{},
+	}, &sessRes); err != nil {
+		return nil, fmt.Errorf("copilot acp session/new: %w", err)
+	}
+
+	return extractModelsFromACPSession(sessRes), nil
+}
+
+func extractModelsFromACPSession(sessRes acpExtendedSessionResult) []hub.ProviderModel {
+	// Extract optional reasoning effort configOption (shared across models if exposed at session level)
+	var sharedEfforts []string
+	var defaultEffort string
+	if effID := findACPConfigID(sessRes.ConfigOptions, []string{"thought_level"}, []string{"reasoning_effort", "thought_level", "effort"}); effID != "" {
+		for _, opt := range sessRes.ConfigOptions {
+			if opt.ID != effID {
+				continue
+			}
+			defaultEffort = sanitizeReasoningEffort(opt.CurrentValue)
+			for _, ent := range flattenACPConfigOptions(opt.Options) {
+				if e := sanitizeReasoningEffort(ent.Value); e != "" {
+					sharedEfforts = append(sharedEfforts, e)
+				}
+			}
+			sharedEfforts = hub.SortEfforts(sharedEfforts)
+			break
+		}
+	}
+
+	out := make([]hub.ProviderModel, 0)
+	seen := make(map[string]bool)
+
+	// 1. Prefer modern ACP `configOptions` with category="model" or id="model"
+	if modelCfgID := findACPConfigID(sessRes.ConfigOptions, []string{"model"}, []string{"model"}); modelCfgID != "" {
+		for _, opt := range sessRes.ConfigOptions {
+			if opt.ID != modelCfgID {
+				continue
+			}
+			curVal := strings.TrimSpace(opt.CurrentValue)
+			for _, ent := range flattenACPConfigOptions(opt.Options) {
+				id := sanitizeModelName(ent.Value)
+				if id == "" || seen[id] {
+					continue
+				}
+				seen[id] = true
+				pm := hub.ProviderModel{
+					ID:          id,
+					Name:        firstNonEmpty(strings.TrimSpace(ent.Name), id),
+					Description: strings.TrimSpace(ent.Description),
+					IsDefault:   curVal != "" && strings.EqualFold(id, curVal),
+				}
+				if len(sharedEfforts) > 0 {
+					pm.SupportedEfforts = append([]string(nil), sharedEfforts...)
+					pm.DefaultEffort = defaultEffort
+				}
+				out = append(out, pm)
+			}
+			break
+		}
+	}
+
+	// 2. Fallback / supplement with legacy ACP `models.availableModels`
+	if sessRes.Models != nil && len(sessRes.Models.AvailableModels) > 0 {
+		curID := strings.TrimSpace(sessRes.Models.CurrentModelID)
+		for _, m := range sessRes.Models.AvailableModels {
+			id := sanitizeModelName(firstNonEmpty(m.ModelID, m.ID))
+			if id == "" || seen[id] {
+				continue
+			}
+			seen[id] = true
+			pm := hub.ProviderModel{
+				ID:          id,
+				Name:        firstNonEmpty(strings.TrimSpace(m.Name), id),
+				Description: strings.TrimSpace(m.Description),
+				IsDefault:   curID != "" && strings.EqualFold(id, curID),
+			}
+			if len(sharedEfforts) > 0 {
+				pm.SupportedEfforts = append([]string(nil), sharedEfforts...)
+				pm.DefaultEffort = defaultEffort
+			}
+			out = append(out, pm)
+		}
+	}
+
+	return out
+}
+
+var (
+	copilotModelFlagRe = regexp.MustCompile(`(?is)--model\b.*?\(choices:\s*([^)]+)\)`)
+	quotedTokenRe      = regexp.MustCompile(`"([^"]+)"|'([^']+)'`)
+)
+
+func parseCopilotHelpModelsOutput(raw string) []hub.ProviderModel {
+	clean := ansiEscapeRe.ReplaceAllString(raw, "")
+	m := copilotModelFlagRe.FindStringSubmatch(clean)
+	if len(m) < 2 {
+		return nil
+	}
+	matches := quotedTokenRe.FindAllStringSubmatch(m[1], -1)
+	out := make([]hub.ProviderModel, 0, len(matches))
+	seen := make(map[string]bool)
+	for _, qm := range matches {
+		val := firstNonEmpty(qm[1], qm[2])
+		id := sanitizeModelName(val)
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		out = append(out, hub.ProviderModel{
+			ID:   id,
+			Name: id,
+		})
+	}
+	return out
+}
+
+func discoverCopilotModelsFromHelp(ctx context.Context, bin string) ([]hub.ProviderModel, error) {
+	cmd := exec.CommandContext(ctx, bin, "--help")
+	cmd.Env = SanitizedEnv("")
+	var stdout bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stdout
+	if err := cmd.Run(); err != nil && stdout.Len() == 0 {
+		return nil, fmt.Errorf("copilot --help: %w", err)
+	}
+	models := parseCopilotHelpModelsOutput(stdout.String())
+	if len(models) == 0 {
+		return nil, errors.New("copilot --help did not list model choices")
+	}
+	return models, nil
 }

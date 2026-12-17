@@ -68,15 +68,17 @@ type activeRun struct {
 }
 
 type SessionRunner struct {
-	mu      sync.Mutex
-	runs    map[string]*activeRun
-	emit    func(frame hub.SessionEventFrame)
+	mu             sync.Mutex
+	runs           map[string]*activeRun
+	copilotClients map[string]*copilotACPHandle
+	emit           func(frame hub.SessionEventFrame)
 }
 
 func NewSessionRunner(emit func(hub.SessionEventFrame)) *SessionRunner {
 	return &SessionRunner{
-		runs: make(map[string]*activeRun),
-		emit: emit,
+		runs:           make(map[string]*activeRun),
+		copilotClients: make(map[string]*copilotACPHandle),
+		emit:           emit,
 	}
 }
 
@@ -162,7 +164,15 @@ func (r *SessionRunner) StopAll() {
 	for _, ar := range r.runs {
 		ar.cancel()
 	}
+	handles := make([]*copilotACPHandle, 0, len(r.copilotClients))
+	for k, h := range r.copilotClients {
+		handles = append(handles, h)
+		delete(r.copilotClients, k)
+	}
 	r.mu.Unlock()
+	for _, h := range handles {
+		h.close()
+	}
 }
 
 func (r *SessionRunner) execute(ctx context.Context, ar *activeRun, p hub.StartSessionParams, workDir string, attachments []savedAttachment, attachmentsDir string) {
@@ -195,6 +205,11 @@ func (r *SessionRunner) execute(ctx context.Context, ar *activeRun, p hub.StartS
 		ds := newDriverSession(r, ar, p, "claude", workDir, attachments, attachmentsDir)
 		defer ds.close()
 		r.runClaudeDriver(ctx, ds)
+		return
+	case "copilot", "github-copilot":
+		ds := newDriverSession(r, ar, p, "copilot", workDir, attachments, attachmentsDir)
+		defer ds.close()
+		r.runCopilotDriver(ctx, ds)
 		return
 	}
 
@@ -540,8 +555,8 @@ func buildProviderCommand(provider, model, reasoningEffort, prompt, externalSess
 		return "gemini", args, desc + " -p <prompt>"
 
 	case "copilot":
-		// Standalone GitHub Copilot CLI (`copilot`) supports native permission modes
-		if _, err := resolveProviderBin("copilot"); err == nil || modeLower == "autopilot" || modeLower == "bypass" {
+		// Standalone GitHub Copilot CLI (`copilot`) supports native permission modes & --resume
+		if _, err := resolveProviderBin("copilot"); err == nil || resumeID != "" || modeLower == "autopilot" || modeLower == "bypass" {
 			var modeFlags []string
 			switch modeLower {
 			case "autopilot":
@@ -549,12 +564,18 @@ func buildProviderCommand(provider, model, reasoningEffort, prompt, externalSess
 			case "bypass", "allow-all", "yolo":
 				modeFlags = []string{"--allow-all"}
 			}
+			if resumeID != "" {
+				args = append(args, "--resume", resumeID)
+			}
 			args = append(args, modeFlags...)
 			if safeModel != "" {
 				args = append(args, "--model", safeModel)
 			}
 			args = append(args, "-p", prompt)
 			desc = "copilot"
+			if resumeID != "" {
+				desc += " --resume " + resumeID
+			}
 			if len(modeFlags) > 0 {
 				desc += " " + strings.Join(modeFlags, " ")
 			}

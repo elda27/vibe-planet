@@ -227,6 +227,10 @@ func TestBuildProviderCommandResume(t *testing.T) {
 	if bin != "copilot" || len(args) != 3 || args[0] != "--allow-all" || args[1] != "-p" {
 		t.Fatalf("unexpected copilot bypass cmd: %s %v", bin, args)
 	}
+	bin, args, _ = buildProviderCommand("copilot", "", "", "continue", "cop-sess-42", "bypass")
+	if bin != "copilot" || len(args) != 5 || args[0] != "--resume" || args[1] != "cop-sess-42" || args[2] != "--allow-all" || args[3] != "-p" {
+		t.Fatalf("unexpected copilot resume cmd: %s %v", bin, args)
+	}
 	// Reject leading dash flag injection
 	bin, args, _ = buildProviderCommand("agy", "", "", "hi", "--dangerously-skip-permissions", "unknown-evil-flag")
 	if bin != "agy" || len(args) != 2 || args[0] != "-p" {
@@ -399,5 +403,54 @@ func TestAntigravitySummaryProtoWorkspaceResolution(t *testing.T) {
 	}
 	if detail.Session.CWD != wantCWD || detail.Session.Branch != "feat/history-mode" {
 		t.Fatalf("unexpected detail metadata: %+v", detail.Session)
+	}
+}
+
+func TestCopilotLocalHistoryDiscoveryAndParsing(t *testing.T) {
+	home := t.TempDir()
+	sessID := "12345678-aaaa-bbbb-cccc-000000000001"
+	sessDir := filepath.Join(home, ".copilot", "session-state", sessID)
+	if err := os.MkdirAll(sessDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	wsYAML := "cwd: /home/dev/vibe-planet\nbranch: feat/copilot\nsummary: Fix Copilot session resume\n"
+	if err := os.WriteFile(filepath.Join(sessDir, "workspace.yaml"), []byte(wsYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	events := strings.Join([]string{
+		`{"type":"session.start","timestamp":"2026-12-15T10:00:00Z","data":{"sessionId":"12345678-aaaa-bbbb-cccc-000000000001","selectedModel":"gpt-5.4"}}`,
+		`{"type":"user.message","timestamp":"2026-12-15T10:00:01Z","data":{"content":"Fix copilot resume"}}`,
+		`{"type":"assistant.message","timestamp":"2026-12-15T10:00:05Z","data":{"content":"Updated copilot driver to resume via ACP."}}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(filepath.Join(sessDir, "events.jsonl"), []byte(events), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Empty discovery session (no user/assistant messages) must be skipped
+	emptyDir := filepath.Join(home, ".copilot", "session-state", "12345678-aaaa-bbbb-cccc-000000000002")
+	if err := os.MkdirAll(emptyDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(emptyDir, "events.jsonl"), []byte(`{"type":"session.start","timestamp":"2026-12-15T10:01:00Z","data":{"sessionId":"12345678-aaaa-bbbb-cccc-000000000002"}}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	sessions, err := listLocalHistoryFromHome(home, hub.ListLocalHistoryParams{Limit: 10})
+	if err != nil {
+		t.Fatalf("listLocalHistoryFromHome failed: %v", err)
+	}
+	if len(sessions) != 1 {
+		t.Fatalf("expected 1 non-empty copilot session, got %d: %+v", len(sessions), sessions)
+	}
+	got := sessions[0]
+	if got.Provider != "copilot" || got.ExternalSessionID != sessID || got.CWD != "/home/dev/vibe-planet" || got.Branch != "feat/copilot" {
+		t.Fatalf("unexpected copilot session summary: %+v", got)
+	}
+	detail, err := getLocalHistoryFromHome(home, hub.GetLocalHistoryParams{SessionID: got.ID})
+	if err != nil {
+		t.Fatalf("getLocalHistoryFromHome failed: %v", err)
+	}
+	if len(detail.Events) != 2 || detail.Session.Model != "gpt-5.4" {
+		t.Fatalf("unexpected copilot detail: model=%q events=%d", detail.Session.Model, len(detail.Events))
 	}
 }

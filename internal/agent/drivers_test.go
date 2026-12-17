@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"strings"
 	"sync"
@@ -1629,5 +1630,620 @@ func TestClaudeDriverSlashCommandResultFallback(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("expected assistant_message from result fallback when no assistant block was emitted, got %d frames", len(frames))
+	}
+}
+
+func TestCopilotACPDriverSessionResumeAndPermissionApproval(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// Turn 1: session/new -> emits external_session_id, sets model & effort, handles interactive permission approval!
+	var (
+		mu1         sync.Mutex
+		frames1     []hub.SessionEventFrame
+		permRespCh  = make(chan map[string]any, 1)
+		configCalls []string
+	)
+	var runner1 *SessionRunner
+	runner1 = NewSessionRunner(func(f hub.SessionEventFrame) {
+		mu1.Lock()
+		frames1 = append(frames1, f)
+		mu1.Unlock()
+		if f.Kind == "permission_request" {
+			var p struct {
+				RequestID string `json:"request_id"`
+			}
+			if json.Unmarshal(f.Payload, &p) == nil && p.RequestID != "" {
+				go func() {
+					_ = runner1.RespondPermission(hub.PermissionRespondParams{
+						SessionID: "vp-copilot-1",
+						RequestID: p.RequestID,
+						Approved:  true,
+						Decision:  "allow_once",
+					})
+				}()
+			}
+		}
+	})
+	ar1 := &activeRun{cancel: cancel, permWaits: make(map[string]chan permissionDecision)}
+	runner1.runs["vp-copilot-1"] = ar1
+	ds1 := newDriverSession(runner1, ar1, hub.StartSessionParams{
+		SessionID:       "vp-copilot-1",
+		Provider:        "copilot",
+		Model:           "gpt-5.4",
+		ReasoningEffort: "high",
+		PermissionMode:  "default",
+		Prompt:          "Run go test",
+	}, "copilot", "/tmp/repo", nil, "")
+	defer ds1.close()
+
+	cR1, sW1 := io.Pipe()
+	sR1, cW1 := io.Pipe()
+	go func() {
+		defer sW1.Close()
+		sc := bufio.NewScanner(sR1)
+		writeMsg := func(v any) {
+			b, _ := json.Marshal(v)
+			_, _ = sW1.Write(append(b, '\n'))
+		}
+		for sc.Scan() {
+			var msg map[string]any
+			if json.Unmarshal(sc.Bytes(), &msg) != nil {
+				continue
+			}
+			id := msg["id"]
+			switch msg["method"] {
+			case "initialize":
+				writeMsg(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"protocolVersion": 1}})
+			case "session/new":
+				writeMsg(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      id,
+					"result": map[string]any{
+						"sessionId": "cop-uuid-1234",
+						"configOptions": []map[string]any{
+							{"id": "model", "category": "model", "type": "select", "currentValue": "claude-sonnet-4.5"},
+							{"id": "reasoning_effort", "category": "thought_level", "type": "select", "currentValue": "medium"},
+						},
+					},
+				})
+			case "session/set_config_option":
+				if p, ok := msg["params"].(map[string]any); ok {
+					configCalls = append(configCalls, fmt.Sprintf("%v=%v", p["configId"], p["value"]))
+				}
+				writeMsg(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{}})
+			case "session/prompt":
+				// Ask permission interactively for shell command
+				writeMsg(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      "perm-cop-1",
+					"method":  "session/request_permission",
+					"params": map[string]any{
+						"sessionId": "cop-uuid-1234",
+						"toolCall": map[string]any{
+							"toolCallId": "tc-1",
+							"title":      "bash",
+							"kind":       "execute",
+							"rawInput":   map[string]any{"command": "go test ./..."},
+						},
+						"options": []map[string]any{
+							{"optionId": "allow-once", "name": "Allow once", "kind": "allow_once"},
+							{"optionId": "reject-once", "name": "Deny", "kind": "reject_once"},
+						},
+					},
+				})
+				if sc.Scan() {
+					var resp map[string]any
+					_ = json.Unmarshal(sc.Bytes(), &resp)
+					permRespCh <- resp
+				}
+				writeMsg(map[string]any{
+					"jsonrpc": "2.0",
+					"method":  "session/update",
+					"params": map[string]any{
+						"sessionId": "cop-uuid-1234",
+						"update": map[string]any{
+							"sessionUpdate": "agent_message_chunk",
+							"content":       map[string]any{"type": "text", "text": "All tests passed!"},
+						},
+					},
+				})
+				writeMsg(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"stopReason": "end_turn"}})
+				return
+			}
+		}
+	}()
+
+	if err := runCopilotACPOnIO(ctx, ds1, cR1, cW1); err != nil {
+		t.Fatalf("runCopilotACPOnIO turn 1 failed: %v", err)
+	}
+	_ = cW1.Close()
+	ds1.flushDeltas()
+
+	permResp := <-permRespCh
+	resMap, _ := permResp["result"].(map[string]any)
+	outcome, _ := resMap["outcome"].(map[string]any)
+	if outcome == nil || outcome["optionId"] != "allow-once" {
+		t.Fatalf("expected interactive permission approval optionId=allow-once, got %#v", permResp)
+	}
+	mu1.Lock()
+	var gotExtID, gotText string
+	for _, f := range frames1 {
+		if f.ExternalSessionID != "" {
+			gotExtID = f.ExternalSessionID
+		}
+		if f.Kind == "assistant_message" {
+			var p struct{ Text string }
+			_ = json.Unmarshal(f.Payload, &p)
+			gotText += p.Text
+		}
+	}
+	mu1.Unlock()
+	if gotExtID != "cop-uuid-1234" {
+		t.Fatalf("expected external_session_id cop-uuid-1234, got %q", gotExtID)
+	}
+	if gotText != "All tests passed!" {
+		t.Fatalf("expected assistant reply, got %q", gotText)
+	}
+	if !strings.Contains(strings.Join(configCalls, ","), "model=gpt-5.4") || !strings.Contains(strings.Join(configCalls, ","), "reasoning_effort=high") {
+		t.Fatalf("expected model & reasoning_effort config calls, got %v", configCalls)
+	}
+
+	// Turn 2: must resume existing session via session/load (NOT session/new!) and suppress replayed messages!
+	var (
+		mu2        sync.Mutex
+		frames2    []hub.SessionEventFrame
+		calledNew  bool
+		calledLoad bool
+	)
+	runner2 := NewSessionRunner(func(f hub.SessionEventFrame) {
+		mu2.Lock()
+		frames2 = append(frames2, f)
+		mu2.Unlock()
+	})
+	ar2 := &activeRun{cancel: cancel, permWaits: make(map[string]chan permissionDecision)}
+	ds2 := newDriverSession(runner2, ar2, hub.StartSessionParams{
+		SessionID:         "vp-copilot-1",
+		Provider:          "copilot",
+		ExternalSessionID: "cop-uuid-1234",
+		Prompt:            "Now summarize what passed",
+	}, "copilot", "/tmp/repo", nil, "")
+	defer ds2.close()
+
+	cR2, sW2 := io.Pipe()
+	sR2, cW2 := io.Pipe()
+	go func() {
+		defer sW2.Close()
+		sc := bufio.NewScanner(sR2)
+		writeMsg := func(v any) {
+			b, _ := json.Marshal(v)
+			_, _ = sW2.Write(append(b, '\n'))
+		}
+		for sc.Scan() {
+			var msg map[string]any
+			if json.Unmarshal(sc.Bytes(), &msg) != nil {
+				continue
+			}
+			id := msg["id"]
+			switch msg["method"] {
+			case "initialize":
+				writeMsg(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"protocolVersion": 1}})
+			case "session/resume":
+				// Simulate Copilot CLI only supporting session/load
+				writeMsg(map[string]any{"jsonrpc": "2.0", "id": id, "error": map[string]any{"code": -32601, "message": "method not found"}})
+			case "session/load":
+				calledLoad = true
+				// Replay old message before responding to session/load — must be suppressed!
+				writeMsg(map[string]any{
+					"jsonrpc": "2.0",
+					"method":  "session/update",
+					"params": map[string]any{
+						"sessionId": "cop-uuid-1234",
+						"update": map[string]any{
+							"sessionUpdate": "agent_message_chunk",
+							"content":       map[string]any{"type": "text", "text": "REPLAYED OLD MESSAGE"},
+						},
+					},
+				})
+				writeMsg(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"sessionId": "cop-uuid-1234"}})
+			case "session/new":
+				calledNew = true
+				writeMsg(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"sessionId": "should-not-create-new"}})
+			case "session/prompt":
+				writeMsg(map[string]any{
+					"jsonrpc": "2.0",
+					"method":  "session/update",
+					"params": map[string]any{
+						"sessionId": "cop-uuid-1234",
+						"update": map[string]any{
+							"sessionUpdate": "agent_message_chunk",
+							"content":       map[string]any{"type": "text", "text": "Turn 2 summary."},
+						},
+					},
+				})
+				writeMsg(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"stopReason": "end_turn"}})
+				return
+			}
+		}
+	}()
+
+	if err := runCopilotACPOnIO(ctx, ds2, cR2, cW2); err != nil {
+		t.Fatalf("runCopilotACPOnIO turn 2 failed: %v", err)
+	}
+	_ = cW2.Close()
+	ds2.flushDeltas()
+
+	if !calledLoad || calledNew {
+		t.Fatalf("expected turn 2 to use session/load without session/new, got load=%v new=%v", calledLoad, calledNew)
+	}
+	mu2.Lock()
+	var turn2Text string
+	for _, f := range frames2 {
+		if f.Kind == "assistant_message" {
+			var p struct{ Text string }
+			_ = json.Unmarshal(f.Payload, &p)
+			turn2Text += p.Text
+		}
+	}
+	mu2.Unlock()
+	if strings.Contains(turn2Text, "REPLAYED OLD MESSAGE") {
+		t.Fatalf("expected replayed history during session/load to be suppressed, got %q", turn2Text)
+	}
+	if turn2Text != "Turn 2 summary." {
+		t.Fatalf("expected only turn 2 summary, got %q", turn2Text)
+	}
+
+	// Warm multi-turn reuse on the same copilotACPHandle: 2 prompts share 1 session/new!
+	var (
+		warmMu        sync.Mutex
+		warmNewCount  int
+		warmPromptIDs []string
+		warmReplies   []string
+	)
+	runnerWarm := NewSessionRunner(func(f hub.SessionEventFrame) {
+		if f.Kind == "assistant_message" {
+			var p struct{ Text string }
+			if json.Unmarshal(f.Payload, &p) == nil && p.Text != "" {
+				warmMu.Lock()
+				warmReplies = append(warmReplies, p.Text)
+				warmMu.Unlock()
+			}
+		}
+	})
+	wCR, wSW := io.Pipe()
+	wSR, wCW := io.Pipe()
+	go func() {
+		defer wSW.Close()
+		sc := bufio.NewScanner(wSR)
+		writeMsg := func(v any) {
+			b, _ := json.Marshal(v)
+			_, _ = wSW.Write(append(b, '\n'))
+		}
+		turn := 0
+		for sc.Scan() {
+			var msg map[string]any
+			if json.Unmarshal(sc.Bytes(), &msg) != nil {
+				continue
+			}
+			id := msg["id"]
+			switch msg["method"] {
+			case "initialize":
+				writeMsg(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"protocolVersion": 1}})
+			case "session/new":
+				warmMu.Lock()
+				warmNewCount++
+				warmMu.Unlock()
+				writeMsg(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"sessionId": "cop-warm-1"}})
+			case "session/prompt":
+				turn++
+				if p, ok := msg["params"].(map[string]any); ok {
+					sid, _ := p["sessionId"].(string)
+					warmMu.Lock()
+					warmPromptIDs = append(warmPromptIDs, sid)
+					warmMu.Unlock()
+				}
+				writeMsg(map[string]any{
+					"jsonrpc": "2.0",
+					"method":  "session/update",
+					"params": map[string]any{
+						"sessionId": "cop-warm-1",
+						"update": map[string]any{
+							"sessionUpdate": "agent_message_chunk",
+							"content":       map[string]any{"type": "text", "text": fmt.Sprintf("reply-%d", turn)},
+						},
+					},
+				})
+				writeMsg(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"stopReason": "end_turn"}})
+				if turn >= 2 {
+					return
+				}
+			}
+		}
+	}()
+
+	handle := newCopilotACPHandle(nil, nopWriteCloser{wCW}, wCR, "/tmp/repo", "default", "")
+	arW := &activeRun{cancel: cancel, permWaits: make(map[string]chan permissionDecision)}
+	dsW1 := newDriverSession(runnerWarm, arW, hub.StartSessionParams{SessionID: "vp-warm", Provider: "copilot", Prompt: "turn 1"}, "copilot", "/tmp/repo", nil, "")
+	if err := runCopilotACPTurnOnHandle(ctx, dsW1, handle, true); err != nil {
+		t.Fatalf("warm turn 1 failed: %v", err)
+	}
+	dsW1.close()
+
+	dsW2 := newDriverSession(runnerWarm, arW, hub.StartSessionParams{SessionID: "vp-warm", Provider: "copilot", ExternalSessionID: "cop-warm-1", Prompt: "turn 2"}, "copilot", "/tmp/repo", nil, "")
+	if err := runCopilotACPTurnOnHandle(ctx, dsW2, handle, false); err != nil {
+		t.Fatalf("warm turn 2 failed: %v", err)
+	}
+	dsW2.close()
+	handle.close()
+	_ = wCW.Close()
+
+	warmMu.Lock()
+	defer warmMu.Unlock()
+	if warmNewCount != 1 {
+		t.Fatalf("expected exactly 1 session/new across 2 turns, got %d", warmNewCount)
+	}
+	if len(warmPromptIDs) != 2 || warmPromptIDs[0] != "cop-warm-1" || warmPromptIDs[1] != "cop-warm-1" {
+		t.Fatalf("expected both turns to reuse cop-warm-1, got %v", warmPromptIDs)
+	}
+	if strings.Join(warmReplies, ",") != "reply-1,reply-2" {
+		t.Fatalf("unexpected warm replies: %v", warmReplies)
+	}
+}
+
+func TestCopilotHeadlessJSONLParserAndResumeFlag(t *testing.T) {
+	bin, args, _ := buildProviderCommand("copilot", "gpt-5.4", "", "follow up", "cop-uuid-9999", "bypass")
+	if bin != "copilot" {
+		t.Fatalf("expected copilot bin, got %q", bin)
+	}
+	joined := strings.Join(args, " ")
+	if !strings.Contains(joined, "--resume cop-uuid-9999") {
+		t.Fatalf("expected --resume cop-uuid-9999 in copilot command args, got %v", args)
+	}
+
+	var frames []hub.SessionEventFrame
+	runner := NewSessionRunner(func(f hub.SessionEventFrame) {
+		frames = append(frames, f)
+	})
+	ar := &activeRun{permWaits: make(map[string]chan permissionDecision)}
+	ds := newDriverSession(runner, ar, hub.StartSessionParams{SessionID: "vp-cop-jsonl", Provider: "copilot"}, "copilot", "/tmp", nil, "")
+
+	ndjson := strings.Join([]string{
+		`{"type":"session.start","data":{"sessionId":"cop-jsonl-777"}}`,
+		`{"type":"assistant.message_delta","data":{"deltaContent":"Hello "}}`,
+		`{"type":"assistant.message_delta","data":{"deltaContent":"world!"}}`,
+		`{"type":"result","sessionId":"cop-jsonl-777","exitCode":0}`,
+	}, "\n")
+	parseCopilotJSONLReader(ds, strings.NewReader(ndjson))
+	ds.close()
+
+	var extID, text string
+	for _, f := range frames {
+		if f.ExternalSessionID != "" {
+			extID = f.ExternalSessionID
+		}
+		if f.Kind == "assistant_message" {
+			var p struct{ Text string }
+			_ = json.Unmarshal(f.Payload, &p)
+			text += p.Text
+		}
+	}
+	if extID != "cop-jsonl-777" {
+		t.Fatalf("expected external_session_id cop-jsonl-777, got %q", extID)
+	}
+	if text != "Hello world!" {
+		t.Fatalf("expected streamed copilot jsonl text, got %q", text)
+	}
+}
+
+func TestClaudeDriverAskUserQuestionInteractive(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	var (
+		runner     *SessionRunner
+		gotReqKind string
+		gotQCount  int
+		respCh     = make(chan map[string]any, 1)
+	)
+	runner = NewSessionRunner(func(f hub.SessionEventFrame) {
+		if f.Kind == "permission_request" {
+			var p struct {
+				RequestID   string                `json:"request_id"`
+				RequestKind string                `json:"request_kind"`
+				Questions   []elicitationQuestion `json:"questions"`
+			}
+			if json.Unmarshal(f.Payload, &p) == nil && p.RequestID != "" {
+				gotReqKind = p.RequestKind
+				gotQCount = len(p.Questions)
+				go func() {
+					_ = runner.RespondPermission(hub.PermissionRespondParams{
+						SessionID: "vp-claude-q",
+						RequestID: p.RequestID,
+						Approved:  true,
+						Decision:  "allow_once",
+						Answers: map[string]any{
+							"q0": "PostgreSQL",
+						},
+					})
+				}()
+			}
+		}
+	})
+	ar := &activeRun{cancel: cancel, permWaits: make(map[string]chan permissionDecision)}
+	runner.runs["vp-claude-q"] = ar
+	ds := newDriverSession(runner, ar, hub.StartSessionParams{
+		SessionID: "vp-claude-q",
+		Provider:  "claude",
+		Prompt:    "/plan build db layer",
+	}, "claude", "/tmp", nil, "")
+	defer ds.close()
+
+	clientR, serverW := io.Pipe()
+	serverR, clientW := io.Pipe()
+	go func() {
+		defer serverW.Close()
+		sc := bufio.NewScanner(serverR)
+		if sc.Scan() {
+			ctrl := map[string]any{
+				"type":       "control_request",
+				"request_id": "req-ask-1",
+				"request": map[string]any{
+					"subtype":   "can_use_tool",
+					"tool_name": "AskUserQuestion",
+					"input": map[string]any{
+						"questions": []map[string]any{
+							{
+								"question":    "Which database should we target?",
+								"header":      "Database",
+								"multiSelect": false,
+								"options": []map[string]any{
+									{"label": "PostgreSQL", "description": "Primary SQL DB"},
+									{"label": "SQLite", "description": "Embedded DB"},
+								},
+							},
+						},
+					},
+				},
+			}
+			b, _ := json.Marshal(ctrl)
+			_, _ = serverW.Write(append(b, '\n'))
+			if sc.Scan() {
+				var resp map[string]any
+				_ = json.Unmarshal(sc.Bytes(), &resp)
+				respCh <- resp
+			}
+			_, _ = serverW.Write([]byte(`{"type":"result","subtype":"success","is_error":false,"result":"Plan ready.","session_id":"cl-q-1"}` + "\n"))
+		}
+	}()
+
+	if err := runClaudeStreamOnIO(ctx, ds, clientR, clientW, func() { _ = clientW.Close() }); err != nil {
+		t.Fatalf("runClaudeStreamOnIO(AskUserQuestion) failed: %v", err)
+	}
+	if gotReqKind != "question" || gotQCount != 1 {
+		t.Fatalf("expected RequestKind=question with 1 question, got kind=%q count=%d", gotReqKind, gotQCount)
+	}
+	resp := <-respCh
+	outer, _ := resp["response"].(map[string]any)
+	inner, _ := outer["response"].(map[string]any)
+	updated, _ := inner["updatedInput"].(map[string]any)
+	answers, _ := updated["answers"].(map[string]any)
+	if answers == nil || answers["Which database should we target?"] != "PostgreSQL" {
+		t.Fatalf("expected updatedInput.answers mapped by question text, got %#v", resp)
+	}
+}
+
+func TestCodexDriverRequestUserInputInteractive(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	var (
+		runner     *SessionRunner
+		gotReqKind string
+		respCh     = make(chan map[string]any, 1)
+	)
+	runner = NewSessionRunner(func(f hub.SessionEventFrame) {
+		if f.Kind == "permission_request" {
+			var p struct {
+				RequestID   string                `json:"request_id"`
+				RequestKind string                `json:"request_kind"`
+				Questions   []elicitationQuestion `json:"questions"`
+			}
+			if json.Unmarshal(f.Payload, &p) == nil && p.RequestID != "" {
+				gotReqKind = p.RequestKind
+				go func() {
+					_ = runner.RespondPermission(hub.PermissionRespondParams{
+						SessionID: "vp-codex-q",
+						RequestID: p.RequestID,
+						Approved:  true,
+						Decision:  "allow_once",
+						Answers: map[string]any{
+							"db_choice": "PostgreSQL",
+						},
+					})
+				}()
+			}
+		}
+	})
+	ar := &activeRun{cancel: cancel, permWaits: make(map[string]chan permissionDecision)}
+	runner.runs["vp-codex-q"] = ar
+	ds := newDriverSession(runner, ar, hub.StartSessionParams{
+		SessionID: "vp-codex-q",
+		Provider:  "codex",
+		Prompt:    "/plan add migrations",
+	}, "codex", "/tmp", nil, "")
+	defer ds.close()
+
+	clientR, serverW := io.Pipe()
+	serverR, clientW := io.Pipe()
+	go func() {
+		defer serverW.Close()
+		sc := bufio.NewScanner(serverR)
+		writeMsg := func(v any) {
+			b, _ := json.Marshal(v)
+			_, _ = serverW.Write(append(b, '\n'))
+		}
+		for sc.Scan() {
+			var msg map[string]any
+			if json.Unmarshal(sc.Bytes(), &msg) != nil {
+				continue
+			}
+			id := msg["id"]
+			switch msg["method"] {
+			case "initialize":
+				writeMsg(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{}})
+			case "thread/start":
+				writeMsg(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"thread": map[string]any{"id": "th-q-1"}}})
+			case "turn/start":
+				writeMsg(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"turn": map[string]any{"id": "tu-q-1"}}})
+				writeMsg(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      "req-ui-1",
+					"method":  "item/tool/requestUserInput",
+					"params": map[string]any{
+						"threadId":   "th-q-1",
+						"turnId":     "tu-q-1",
+						"itemId":     "it-1",
+						"isBlocking": true,
+						"questions": []map[string]any{
+							{
+								"id":       "db_choice",
+								"header":   "Database",
+								"question": "Pick target DB",
+								"isOther":  true,
+								"isSecret": false,
+								"options": []map[string]any{
+									{"label": "PostgreSQL", "description": "Default"},
+									{"label": "SQLite", "description": "Local"},
+								},
+							},
+						},
+					},
+				})
+				if sc.Scan() {
+					var resp map[string]any
+					_ = json.Unmarshal(sc.Bytes(), &resp)
+					respCh <- resp
+				}
+				writeMsg(map[string]any{"jsonrpc": "2.0", "method": "turn/completed", "params": map[string]any{"turn": map[string]any{"status": "completed"}}})
+				return
+			}
+		}
+	}()
+
+	if err := runCodexAppServerOnIO(ctx, ds, clientR, clientW); err != nil {
+		t.Fatalf("runCodexAppServerOnIO(requestUserInput) failed: %v", err)
+	}
+	_ = clientW.Close()
+
+	if gotReqKind != "question" {
+		t.Fatalf("expected RequestKind=question for codex requestUserInput, got %q", gotReqKind)
+	}
+	resp := <-respCh
+	result, _ := resp["result"].(map[string]any)
+	answers, _ := result["answers"].(map[string]any)
+	entry, _ := answers["db_choice"].(map[string]any)
+	vals, _ := entry["answers"].([]any)
+	if len(vals) != 1 || vals[0] != "PostgreSQL" {
+		t.Fatalf("expected codex ToolRequestUserInputResponse answers, got %#v", resp)
 	}
 }
