@@ -15,6 +15,8 @@ import (
 type userSettingsStore interface {
 	GetUserReviewSettings(ctx context.Context, userID string) (store.UserReviewSettings, error)
 	PutUserReviewSettings(ctx context.Context, userID string, settings store.UserReviewSettings) error
+	GetUserWorktreeSettings(ctx context.Context, userID string) (store.UserWorktreeSettings, error)
+	PutUserWorktreeSettings(ctx context.Context, userID string, settings store.UserWorktreeSettings) error
 }
 
 type agentRPCCaller interface {
@@ -45,39 +47,72 @@ func (s *Server) handleGetUserSettings(w http.ResponseWriter, r *http.Request) {
 		handleStoreErr(w, err)
 		return
 	}
+	worktreeCfg, err := s.getUserWorktreeSettings(r.Context(), p.User.ID)
+	if err != nil {
+		handleStoreErr(w, err)
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"review":  reviewCfg,
-		"presets": reviewfilter.DefaultPresets(),
+		"review":   reviewCfg,
+		"worktree": worktreeCfg,
+		"presets":  reviewfilter.DefaultPresets(),
 	})
 }
 
 func (s *Server) handleUpdateUserSettings(w http.ResponseWriter, r *http.Request) {
 	p, _ := auth.PrincipalFrom(r.Context())
 	var req struct {
-		Review *store.UserReviewSettings `json:"review"`
+		Review   *store.UserReviewSettings   `json:"review"`
+		Worktree *store.UserWorktreeSettings `json:"worktree"`
 	}
-	if !readJSON(w, r, &req) || req.Review == nil {
-		writeError(w, http.StatusBadRequest, "review settings payload is required")
+	if !readJSON(w, r, &req) || (req.Review == nil && req.Worktree == nil) {
+		writeError(w, http.StatusBadRequest, "review or worktree settings payload is required")
 		return
 	}
-	normalized := store.NormalizeUserReviewSettings(*req.Review)
-	if s.userSettings != nil {
-		if err := s.userSettings.PutUserReviewSettings(r.Context(), p.User.ID, normalized); err != nil {
-			handleStoreErr(w, err)
-			return
+
+	reviewCfg, err := s.getUserReviewSettings(r.Context(), p.User.ID)
+	if err != nil {
+		handleStoreErr(w, err)
+		return
+	}
+	worktreeCfg, err := s.getUserWorktreeSettings(r.Context(), p.User.ID)
+	if err != nil {
+		handleStoreErr(w, err)
+		return
+	}
+
+	auditMeta := map[string]any{}
+	if req.Review != nil {
+		reviewCfg = store.NormalizeUserReviewSettings(*req.Review)
+		if s.userSettings != nil {
+			if err := s.userSettings.PutUserReviewSettings(r.Context(), p.User.ID, reviewCfg); err != nil {
+				handleStoreErr(w, err)
+				return
+			}
 		}
+		auditMeta["auto_commit_on_apply"] = reviewCfg.AutoCommitOnApply
+		auditMeta["auto_commit_message_mode"] = reviewCfg.AutoCommitMessageMode
+		auditMeta["sensitive_filter_enabled"] = reviewCfg.SensitiveFilterEnabled
+		auditMeta["filter_new_files_only"] = reviewCfg.FilterNewFilesOnly
+	}
+	if req.Worktree != nil {
+		worktreeCfg = store.NormalizeUserWorktreeSettings(*req.Worktree)
+		if s.userSettings != nil {
+			if err := s.userSettings.PutUserWorktreeSettings(r.Context(), p.User.ID, worktreeCfg); err != nil {
+				handleStoreErr(w, err)
+				return
+			}
+		}
+		auditMeta["worktree_location_mode"] = worktreeCfg.LocationMode
+		auditMeta["worktree_merge_strategy"] = worktreeCfg.DefaultMergeStrategy
 	}
 	if s.store != nil {
-		s.store.RecordAudit(r.Context(), p.User.ID, "user", "settings.user.update", "user_settings", p.User.ID, s.clientIP(r), map[string]any{
-			"auto_commit_on_apply":     normalized.AutoCommitOnApply,
-			"auto_commit_message_mode": normalized.AutoCommitMessageMode,
-			"sensitive_filter_enabled": normalized.SensitiveFilterEnabled,
-			"filter_new_files_only":    normalized.FilterNewFilesOnly,
-		})
+		s.store.RecordAudit(r.Context(), p.User.ID, "user", "settings.user.update", "user_settings", p.User.ID, s.clientIP(r), auditMeta)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"review":  normalized,
-		"presets": reviewfilter.DefaultPresets(),
+		"review":   reviewCfg,
+		"worktree": worktreeCfg,
+		"presets":  reviewfilter.DefaultPresets(),
 	})
 }
 

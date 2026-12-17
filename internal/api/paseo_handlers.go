@@ -185,16 +185,19 @@ func (s *Server) provisionWorkspace(ctx context.Context, userID string, proj sto
 		return store.Workspace{}, err
 	}
 
+	wtCfg, _ := s.getUserWorktreeSettings(ctx, userID)
 	rpcCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
 	var res hub.CreateWorktreeResult
 	err = s.hub.Call(rpcCtx, userID, agentID, "workspace.create", hub.CreateWorktreeParams{
-		WorkspaceID: ws.ID,
-		RepoPath:    proj.RepoPath,
-		RepoURL:     proj.RepoURL,
-		Branch:      ws.Branch,
-		BaseBranch:  ws.BaseBranch,
-		SetupScript: proj.SetupScript,
+		WorkspaceID:   ws.ID,
+		RepoPath:      proj.RepoPath,
+		RepoURL:       proj.RepoURL,
+		Branch:        ws.Branch,
+		BaseBranch:    ws.BaseBranch,
+		SetupScript:   proj.SetupScript,
+		LocationMode:  wtCfg.LocationMode,
+		CustomBaseDir: wtCfg.CustomBaseDir,
 	}, &res)
 	if err != nil {
 		_ = s.store.UpdateWorkspaceState(ctx, userID, ws.ID, "error", "", err.Error())
@@ -598,20 +601,25 @@ func (s *Server) startAgentSession(ctx context.Context, userID, workspaceID, age
 func (s *Server) handleCreateSessionAPI(w http.ResponseWriter, r *http.Request) {
 	p, _ := auth.PrincipalFrom(r.Context())
 	var req struct {
-		WorkspaceID       string                  `json:"workspace_id"`
-		ProjectID         string                  `json:"project_id"`
-		AgentID           string                  `json:"agent_id"`
-		WorkDir           string                  `json:"work_dir"`
-		ExternalSessionID string                  `json:"external_session_id"`
-		PermissionMode    string                  `json:"permission_mode"`
-		Branch            string                  `json:"branch"`
-		Provider          string                  `json:"provider"`
-		Model             *string                 `json:"model"`
-		ReasoningEffort   *string                 `json:"reasoning_effort"`
-		Title             string                  `json:"title"`
-		Prompt            string                  `json:"prompt"`
-		Attachments       []hub.SessionAttachment `json:"attachments"`
-		RequirePermission bool                    `json:"require_permission"`
+		WorkspaceID           string                  `json:"workspace_id"`
+		ProjectID             string                  `json:"project_id"`
+		AgentID               string                  `json:"agent_id"`
+		WorkDir               string                  `json:"work_dir"`
+		CreateWorktree        bool                    `json:"create_worktree"`
+		WorktreeBranch        string                  `json:"worktree_branch"`
+		WorktreeBaseBranch    string                  `json:"worktree_base_branch"`
+		WorktreeLocationMode  string                  `json:"worktree_location_mode"`
+		WorktreeCustomBaseDir string                  `json:"worktree_custom_base_dir"`
+		ExternalSessionID     string                  `json:"external_session_id"`
+		PermissionMode        string                  `json:"permission_mode"`
+		Branch                string                  `json:"branch"`
+		Provider              string                  `json:"provider"`
+		Model                 *string                 `json:"model"`
+		ReasoningEffort       *string                 `json:"reasoning_effort"`
+		Title                 string                  `json:"title"`
+		Prompt                string                  `json:"prompt"`
+		Attachments           []hub.SessionAttachment `json:"attachments"`
+		RequirePermission     bool                    `json:"require_permission"`
 	}
 	if !readJSONLimit(w, r, &req, 24<<20) {
 		return
@@ -713,6 +721,41 @@ func (s *Server) handleCreateSessionAPI(w http.ResponseWriter, r *http.Request) 
 	workDir := strings.TrimSpace(req.WorkDir)
 	if workDir == "" && len(targetAgent.AllowedRoots) > 0 {
 		workDir = strings.TrimSpace(targetAgent.AllowedRoots[0])
+	}
+
+	if req.CreateWorktree {
+		if workDir == "" {
+			writeError(w, http.StatusBadRequest, "work_dir is required when create_worktree is true")
+			return
+		}
+		wtCfg, _ := s.getUserWorktreeSettings(r.Context(), p.User.ID)
+		locMode := strings.TrimSpace(req.WorktreeLocationMode)
+		if locMode == "" {
+			locMode = wtCfg.LocationMode
+		}
+		customBase := strings.TrimSpace(req.WorktreeCustomBaseDir)
+		if customBase == "" && locMode == hub.WorktreeLocationCustom {
+			customBase = wtCfg.CustomBaseDir
+		}
+		wtBranch := strings.TrimSpace(req.WorktreeBranch)
+		if wtBranch == "" {
+			wtBranch = strings.TrimSpace(req.Branch)
+		}
+		wtCtx, wtCancel := context.WithTimeout(r.Context(), 2*time.Minute)
+		defer wtCancel()
+		var wtRes hub.GitWorktreeCreateResult
+		if err := s.callAgentRPC(wtCtx, p.User.ID, targetAgent.ID, "git.worktrees.create", hub.GitWorktreeCreateParams{
+			RepoPath:      workDir,
+			Branch:        wtBranch,
+			BaseBranch:    strings.TrimSpace(req.WorktreeBaseBranch),
+			BranchPrefix:  wtCfg.DefaultBranchPrefix,
+			LocationMode:  locMode,
+			CustomBaseDir: customBase,
+		}, &wtRes); err != nil {
+			handleStoreErr(w, err)
+			return
+		}
+		workDir = wtRes.Worktree.Path
 	}
 
 	extID := strings.TrimSpace(req.ExternalSessionID)
@@ -922,6 +965,7 @@ func (s *Server) handlePromptSession(w http.ResponseWriter, r *http.Request) {
 		"task_id":    sess.TaskID,
 		"status":     "running",
 	})
+	_, _, _ = s.markNotificationsReadByTargetAndSync(r.Context(), p.User.ID, []string{sess.ID}, nil)
 
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
@@ -2200,7 +2244,7 @@ func (s *Server) handleListAgentModels(w http.ResponseWriter, r *http.Request) {
 
 	refresh := r.URL.Query().Get("refresh") == "1" || strings.EqualFold(r.URL.Query().Get("refresh"), "true")
 	if ag.Status != "revoked" && s.hub != nil && s.hub.IsOnline(p.User.ID, ag.ID) {
-		ctx, cancel := context.WithTimeout(r.Context(), 12*time.Second)
+		ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 		defer cancel()
 		var res hub.ListModelsResult
 		if err := s.hub.Call(ctx, p.User.ID, ag.ID, "models.list", hub.ListModelsParams{
@@ -2259,7 +2303,7 @@ func (s *Server) handleListAgentCommands(w http.ResponseWriter, r *http.Request)
 	workDir := strings.TrimSpace(r.URL.Query().Get("work_dir"))
 	refresh := r.URL.Query().Get("refresh") == "1" || strings.EqualFold(r.URL.Query().Get("refresh"), "true")
 	if ag.Status != "revoked" && s.hub != nil && s.hub.IsOnline(p.User.ID, ag.ID) {
-		ctx, cancel := context.WithTimeout(r.Context(), 12*time.Second)
+		ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 		defer cancel()
 		var res hub.ListCommandsResult
 		if err := s.hub.Call(ctx, p.User.ID, ag.ID, "commands.list", hub.ListCommandsParams{

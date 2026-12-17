@@ -14,11 +14,15 @@ import (
 )
 
 type fakeUserSettingsStore struct {
-	byUser map[string]store.UserReviewSettings
+	byUser         map[string]store.UserReviewSettings
+	worktreeByUser map[string]store.UserWorktreeSettings
 }
 
 func newFakeUserSettingsStore() *fakeUserSettingsStore {
-	return &fakeUserSettingsStore{byUser: map[string]store.UserReviewSettings{}}
+	return &fakeUserSettingsStore{
+		byUser:         map[string]store.UserReviewSettings{},
+		worktreeByUser: map[string]store.UserWorktreeSettings{},
+	}
 }
 
 func (f *fakeUserSettingsStore) GetUserReviewSettings(_ context.Context, userID string) (store.UserReviewSettings, error) {
@@ -34,6 +38,19 @@ func (f *fakeUserSettingsStore) PutUserReviewSettings(_ context.Context, userID 
 	return nil
 }
 
+func (f *fakeUserSettingsStore) GetUserWorktreeSettings(_ context.Context, userID string) (store.UserWorktreeSettings, error) {
+	v, ok := f.worktreeByUser[userID]
+	if !ok {
+		return store.DefaultUserWorktreeSettings(), nil
+	}
+	return v, nil
+}
+
+func (f *fakeUserSettingsStore) PutUserWorktreeSettings(_ context.Context, userID string, settings store.UserWorktreeSettings) error {
+	f.worktreeByUser[userID] = settings
+	return nil
+}
+
 type fakeRPCCall struct {
 	userID  string
 	agentID string
@@ -42,13 +59,20 @@ type fakeRPCCall struct {
 }
 
 type fakeAgentRPCCaller struct {
-	calls          []fakeRPCCall
-	changesResp    hub.GitReviewChangesResult
-	applyResp      hub.GitApplyResult
-	revertResp     hub.GitRevertResult
-	commitMsgResp  hub.GitGenerateCommitMessageResult
-	commitMsgErr   error
-	nextErr        error
+	calls               []fakeRPCCall
+	changesResp         hub.GitReviewChangesResult
+	applyResp           hub.GitApplyResult
+	revertResp          hub.GitRevertResult
+	commitMsgResp       hub.GitGenerateCommitMessageResult
+	commitMsgErr        error
+	worktreeListResp    hub.GitWorktreeListResult
+	worktreeCreateResp  hub.GitWorktreeCreateResult
+	worktreeRemoveResp  hub.GitWorktreeRemoveResult
+	worktreeCompareResp hub.GitWorktreeCompareResult
+	worktreeMergeResp   hub.GitWorktreeMergeResult
+	worktreePushResp    hub.GitWorktreePushResult
+	worktreePRResp      hub.GitWorktreePRResult
+	nextErr             error
 }
 
 func (f *fakeAgentRPCCaller) Call(_ context.Context, userID, agentID, method string, params any, out any) error {
@@ -69,6 +93,20 @@ func (f *fakeAgentRPCCaller) Call(_ context.Context, userID, agentID, method str
 			return f.commitMsgErr
 		}
 		payload = f.commitMsgResp
+	case "git.worktrees.list":
+		payload = f.worktreeListResp
+	case "git.worktrees.create":
+		payload = f.worktreeCreateResp
+	case "git.worktrees.remove":
+		payload = f.worktreeRemoveResp
+	case "git.worktrees.compare":
+		payload = f.worktreeCompareResp
+	case "git.worktrees.merge":
+		payload = f.worktreeMergeResp
+	case "git.worktrees.push":
+		payload = f.worktreePushResp
+	case "git.worktrees.pr":
+		payload = f.worktreePRResp
 	}
 	if out != nil && payload != nil {
 		b, _ := json.Marshal(payload)

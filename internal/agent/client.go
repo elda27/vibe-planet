@@ -32,6 +32,10 @@ type Daemon struct {
 	stateDir     string
 	allowedRoots []string
 
+	worktreeMu      sync.RWMutex
+	worktreeMode    string
+	worktreeBaseDir string
+
 	writeMu sync.Mutex
 	ws      *websocket.Conn
 
@@ -160,6 +164,20 @@ func (d *Daemon) connectAndServe(ctx context.Context) error {
 	}
 	if len(d.allowedRoots) == 0 {
 		d.allowedRoots = st.AllowedRoots
+	}
+	d.worktreeMu.RLock()
+	hasExplicitMode := d.worktreeMode != ""
+	hasExplicitBase := d.worktreeBaseDir != ""
+	d.worktreeMu.RUnlock()
+	if !hasExplicitMode && strings.TrimSpace(st.WorktreeMode) != "" {
+		base := st.WorktreeBaseDir
+		if hasExplicitBase {
+			_, base = d.getWorktreeDefaults()
+		}
+		d.SetWorktreeDefaults(st.WorktreeMode, base)
+	} else if !hasExplicitBase && strings.TrimSpace(st.WorktreeBaseDir) != "" {
+		mode, _ := d.getWorktreeDefaults()
+		d.SetWorktreeDefaults(mode, st.WorktreeBaseDir)
 	}
 
 	ws, mode, err := d.dialControlPlane(ctx, st, caPEM, certPEM, keyPEM)
@@ -508,6 +526,69 @@ func (d *Daemon) handleRPC(ctx context.Context, env hub.Envelope) {
 			return
 		}
 		res, err := d.GitRevert(ctx, p)
+		d.sendRPCResult(env.ID, res, err)
+
+	case "git.worktrees.list":
+		var p hub.GitWorktreeListParams
+		if err := json.Unmarshal(env.Payload, &p); err != nil {
+			d.sendRPCResult(env.ID, nil, err)
+			return
+		}
+		res, err := d.ListWorktrees(ctx, p)
+		d.sendRPCResult(env.ID, res, err)
+
+	case "git.worktrees.create":
+		var p hub.GitWorktreeCreateParams
+		if err := json.Unmarshal(env.Payload, &p); err != nil {
+			d.sendRPCResult(env.ID, nil, err)
+			return
+		}
+		res, err := d.CreateGitWorktree(ctx, p)
+		d.sendRPCResult(env.ID, res, err)
+
+	case "git.worktrees.remove":
+		var p hub.GitWorktreeRemoveParams
+		if err := json.Unmarshal(env.Payload, &p); err != nil {
+			d.sendRPCResult(env.ID, nil, err)
+			return
+		}
+		res, err := d.RemoveGitWorktree(ctx, p)
+		d.sendRPCResult(env.ID, res, err)
+
+	case "git.worktrees.compare":
+		var p hub.GitWorktreeCompareParams
+		if err := json.Unmarshal(env.Payload, &p); err != nil {
+			d.sendRPCResult(env.ID, nil, err)
+			return
+		}
+		res, err := d.CompareWorktree(ctx, p)
+		d.sendRPCResult(env.ID, res, err)
+
+	case "git.worktrees.merge":
+		var p hub.GitWorktreeMergeParams
+		if err := json.Unmarshal(env.Payload, &p); err != nil {
+			d.sendRPCResult(env.ID, nil, err)
+			return
+		}
+		res, err := d.MergeWorktree(ctx, p)
+		d.sendRPCResult(env.ID, res, err)
+
+	case "git.worktrees.push":
+		var p hub.GitWorktreePushParams
+		if err := json.Unmarshal(env.Payload, &p); err != nil {
+			d.sendRPCResult(env.ID, nil, err)
+			return
+		}
+		res, err := d.PushWorktree(ctx, p)
+		d.sendRPCResult(env.ID, res, err)
+
+	case "git.worktrees.pr":
+		var p hub.GitWorktreePRParams
+		if err := json.Unmarshal(env.Payload, &p); err != nil {
+			d.sendRPCResult(env.ID, nil, err)
+			return
+		}
+		res, err := d.CreateWorktreePRViaGH(ctx, p)
 		d.sendRPCResult(env.ID, res, err)
 
 	case "session.start":

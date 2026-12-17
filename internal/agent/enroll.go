@@ -30,28 +30,32 @@ func AgentVersion() string {
 
 // State holds the agent's enrolled endpoints and metadata persisted in stateDir/agent.json.
 type State struct {
-	AgentID       string   `json:"agent_id"`
-	UserID        string   `json:"user_id"`
-	Name          string   `json:"name"`
-	ServerURL     string   `json:"server_url"`
-	MTLSEndpoint  string   `json:"mtls_endpoint"`
-	AllowedRoots  []string `json:"allowed_roots"`
-	SPIFFEID      string   `json:"spiffe_id"`
-	CertSerial    string   `json:"cert_serial"`
-	CertAlgorithm string   `json:"cert_algorithm,omitempty"`
-	CAAlgorithm   string   `json:"ca_algorithm,omitempty"`
-	CertExpiresAt string   `json:"cert_expires_at"`
+	AgentID         string   `json:"agent_id"`
+	UserID          string   `json:"user_id"`
+	Name            string   `json:"name"`
+	ServerURL       string   `json:"server_url"`
+	MTLSEndpoint    string   `json:"mtls_endpoint"`
+	AllowedRoots    []string `json:"allowed_roots"`
+	WorktreeMode    string   `json:"worktree_mode,omitempty"`
+	WorktreeBaseDir string   `json:"worktree_base_dir,omitempty"`
+	SPIFFEID        string   `json:"spiffe_id"`
+	CertSerial      string   `json:"cert_serial"`
+	CertAlgorithm   string   `json:"cert_algorithm,omitempty"`
+	CAAlgorithm     string   `json:"ca_algorithm,omitempty"`
+	CertExpiresAt   string   `json:"cert_expires_at"`
 }
 
 type EnrollOptions struct {
-	ServerURL    string
-	MTLSEndpoint string
-	CASHA256     string // Optional pinned SHA-256 fingerprint of the Post-Quantum Root CA
-	Token        string
-	Name         string
-	AllowedRoots []string
-	StateDir     string
-	InsecureTLS  bool // Only for local dev testing without --ca-sha256
+	ServerURL       string
+	MTLSEndpoint    string
+	CASHA256        string // Optional pinned SHA-256 fingerprint of the Post-Quantum Root CA
+	Token           string
+	Name            string
+	AllowedRoots    []string
+	WorktreeMode    string
+	WorktreeBaseDir string
+	StateDir        string
+	InsecureTLS     bool // Only for local dev testing without --ca-sha256
 }
 
 // Enroll performs zero-friction Post-Quantum (ML-DSA-65) mTLS agent enrollment:
@@ -213,17 +217,19 @@ func Enroll(ctx context.Context, opts EnrollOptions) (State, error) {
 	}
 
 	state := State{
-		AgentID:       res.AgentID,
-		UserID:        res.UserID,
-		Name:          res.Name,
-		ServerURL:     strings.TrimRight(srvURL, "/"),
-		MTLSEndpoint:  strings.TrimRight(mtlsEP, "/"),
-		AllowedRoots:  roots,
-		SPIFFEID:      res.SPIFFEID,
-		CertSerial:    res.SerialHex,
-		CertAlgorithm: res.Algorithm,
-		CAAlgorithm:   res.CAAlgorithm,
-		CertExpiresAt: res.ExpiresAt,
+		AgentID:         res.AgentID,
+		UserID:          res.UserID,
+		Name:            res.Name,
+		ServerURL:       strings.TrimRight(srvURL, "/"),
+		MTLSEndpoint:    strings.TrimRight(mtlsEP, "/"),
+		AllowedRoots:    roots,
+		WorktreeMode:    strings.TrimSpace(opts.WorktreeMode),
+		WorktreeBaseDir: strings.TrimSpace(opts.WorktreeBaseDir),
+		SPIFFEID:        res.SPIFFEID,
+		CertSerial:      res.SerialHex,
+		CertAlgorithm:   res.Algorithm,
+		CAAlgorithm:     res.CAAlgorithm,
+		CertExpiresAt:   res.ExpiresAt,
 	}
 
 	if err := SaveCredentials(opts.StateDir, state, []byte(res.CACertPEM), []byte(res.ClientCertPEM), keyPEM); err != nil {

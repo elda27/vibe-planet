@@ -35,19 +35,23 @@ func main() {
 		token := fs.String("token", os.Getenv("VP_ENROLL_TOKEN"), "One-time enrollment token (vpe_...)")
 		name := fs.String("name", "", "Friendly name for this agent host")
 		roots := fs.String("roots", os.Getenv("VP_ALLOWED_ROOTS"), "Comma-separated allowed root directories for local repos")
+		wtMode := fs.String("worktree-mode", os.Getenv("VP_WORKTREE_MODE"), "Default git worktree location mode (managed|repo_dotdir|sibling|custom)")
+		wtDir := fs.String("worktree-dir", os.Getenv("VP_WORKTREE_DIR"), "Custom base directory when --worktree-mode=custom")
 		stateDir := fs.String("state-dir", agent.DefaultStateDir(), "Directory to store agent certificates & state")
 		insecure := fs.Bool("insecure", false, "Skip TLS verification during enrollment (local dev only)")
 		_ = fs.Parse(os.Args[2:])
 
 		st, err := agent.Enroll(ctx, agent.EnrollOptions{
-			ServerURL:    *serverURL,
-			MTLSEndpoint: *mtlsURL,
-			CASHA256:     *caSHA256,
-			Token:        *token,
-			Name:         *name,
-			AllowedRoots: splitCSV(*roots),
-			StateDir:     *stateDir,
-			InsecureTLS:  *insecure,
+			ServerURL:       *serverURL,
+			MTLSEndpoint:    *mtlsURL,
+			CASHA256:        *caSHA256,
+			Token:           *token,
+			Name:            *name,
+			AllowedRoots:    splitCSV(*roots),
+			WorktreeMode:    *wtMode,
+			WorktreeBaseDir: *wtDir,
+			StateDir:        *stateDir,
+			InsecureTLS:     *insecure,
 		})
 		if err != nil {
 			slog.Error("enrollment failed", "err", err)
@@ -60,9 +64,14 @@ func main() {
 		fs := flag.NewFlagSet("run", flag.ExitOnError)
 		stateDir := fs.String("state-dir", agent.DefaultStateDir(), "Directory containing enrolled agent credentials")
 		roots := fs.String("roots", os.Getenv("VP_ALLOWED_ROOTS"), "Extra comma-separated allowed root directories")
+		wtMode := fs.String("worktree-mode", os.Getenv("VP_WORKTREE_MODE"), "Default git worktree location mode (managed|repo_dotdir|sibling|custom)")
+		wtDir := fs.String("worktree-dir", os.Getenv("VP_WORKTREE_DIR"), "Custom base directory when --worktree-mode=custom")
 		_ = fs.Parse(os.Args[2:])
 
 		d := agent.NewDaemon(*stateDir, splitCSV(*roots))
+		if strings.TrimSpace(*wtMode) != "" || strings.TrimSpace(*wtDir) != "" {
+			d.SetWorktreeDefaults(*wtMode, *wtDir)
+		}
 		if err := d.Run(ctx); err != nil && ctx.Err() == nil {
 			slog.Error("agent exited with error", "err", err)
 			os.Exit(1)

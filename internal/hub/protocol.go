@@ -80,12 +80,14 @@ type TerminalExitFrame struct {
 // RPC parameter and result structs
 
 type CreateWorktreeParams struct {
-	WorkspaceID string `json:"workspace_id"`
-	RepoPath    string `json:"repo_path"`
-	RepoURL     string `json:"repo_url"`
-	Branch      string `json:"branch"`
-	BaseBranch  string `json:"base_branch"`
-	SetupScript string `json:"setup_script"`
+	WorkspaceID   string `json:"workspace_id"`
+	RepoPath      string `json:"repo_path"`
+	RepoURL       string `json:"repo_url"`
+	Branch        string `json:"branch"`
+	BaseBranch    string `json:"base_branch"`
+	SetupScript   string `json:"setup_script"`
+	LocationMode  string `json:"location_mode,omitempty"`
+	CustomBaseDir string `json:"custom_base_dir,omitempty"`
 }
 
 type CreateWorktreeResult struct {
@@ -561,4 +563,157 @@ type ProviderQuotaResult struct {
 	Credits     *QuotaCredits `json:"credits,omitempty"`
 	FetchedAt   string        `json:"fetched_at,omitempty"` // RFC3339 UTC
 	Warning     string        `json:"warning,omitempty"`
+}
+
+// Git Worktree Discovery, Creation, Comparison, Merge, Push & PR Creation
+
+const (
+	WorktreeLocationAgentDefault = "agent_default"
+	WorktreeLocationManaged      = "managed"
+	WorktreeLocationRepoDotDir   = "repo_dotdir"
+	WorktreeLocationSibling      = "sibling"
+	WorktreeLocationCustom       = "custom"
+)
+
+type GitWorktreeInfo struct {
+	Path         string `json:"path"`
+	Head         string `json:"head,omitempty"`
+	Branch       string `json:"branch,omitempty"`
+	BaseBranch   string `json:"base_branch,omitempty"`
+	Detached     bool   `json:"detached,omitempty"`
+	Bare         bool   `json:"bare,omitempty"`
+	Locked       bool   `json:"locked,omitempty"`
+	Prunable     bool   `json:"prunable,omitempty"`
+	IsMain       bool   `json:"is_main"`
+	IsCurrent    bool   `json:"is_current,omitempty"`
+	IsManaged    bool   `json:"is_managed,omitempty"`
+	Dirty        bool   `json:"dirty,omitempty"`
+	ChangedFiles int    `json:"changed_files,omitempty"`
+	Ahead        int    `json:"ahead,omitempty"`
+	Behind       int    `json:"behind,omitempty"`
+}
+
+type GitWorktreeListParams struct {
+	RepoPath string `json:"repo_path"`
+}
+
+type GitWorktreeListResult struct {
+	IsGitRepo            bool              `json:"is_git_repo"`
+	RepoRoot             string            `json:"repo_root,omitempty"`
+	CurrentPath          string            `json:"current_path,omitempty"`
+	DefaultBranch        string            `json:"default_branch,omitempty"`
+	RemoteURL            string            `json:"remote_url,omitempty"`
+	Branches             []string          `json:"branches"`
+	Worktrees            []GitWorktreeInfo `json:"worktrees"`
+	AgentWorktreeMode    string            `json:"agent_worktree_mode,omitempty"`
+	AgentWorktreeBaseDir string            `json:"agent_worktree_base_dir,omitempty"`
+	HasGHCLI             bool              `json:"has_gh_cli,omitempty"`
+}
+
+type GitWorktreeCreateParams struct {
+	RepoPath          string `json:"repo_path"`
+	Branch            string `json:"branch,omitempty"`
+	BaseBranch        string `json:"base_branch,omitempty"`
+	BranchPrefix      string `json:"branch_prefix,omitempty"`
+	LocationMode      string `json:"location_mode,omitempty"`
+	CustomBaseDir     string `json:"custom_base_dir,omitempty"`
+	DirName           string `json:"dir_name,omitempty"`
+	UseExistingBranch bool   `json:"use_existing_branch,omitempty"`
+	SetupScript       string `json:"setup_script,omitempty"`
+}
+
+type GitWorktreeCreateResult struct {
+	Worktree     GitWorktreeInfo `json:"worktree"`
+	RepoRoot     string          `json:"repo_root"`
+	LocationMode string          `json:"location_mode"`
+	SetupOutput  string          `json:"setup_output,omitempty"`
+}
+
+type GitWorktreeRemoveParams struct {
+	RepoPath     string `json:"repo_path,omitempty"`
+	WorktreePath string `json:"worktree_path"`
+	Force        bool   `json:"force,omitempty"`
+	DeleteBranch bool   `json:"delete_branch,omitempty"`
+	Prune        bool   `json:"prune,omitempty"`
+}
+
+type GitWorktreeRemoveResult struct {
+	RemovedPath   string `json:"removed_path"`
+	DeletedBranch string `json:"deleted_branch,omitempty"`
+	Pruned        bool   `json:"pruned"`
+}
+
+type GitWorktreeCompareParams struct {
+	WorktreePath string `json:"worktree_path"`
+	BaseBranch   string `json:"base_branch,omitempty"`
+}
+
+type GitWorktreeCompareResult struct {
+	RepoRoot     string             `json:"repo_root"`
+	WorktreePath string             `json:"worktree_path"`
+	Branch       string             `json:"branch"`
+	BaseBranch   string             `json:"base_branch"`
+	Ahead        int                `json:"ahead"`
+	Behind       int                `json:"behind"`
+	Dirty        bool               `json:"dirty"`
+	Commits      []GitCommitSummary `json:"commits"`
+	Files        []GitDiffFile      `json:"files"`
+	RawDiff      string             `json:"raw_diff"`
+}
+
+type GitWorktreeMergeParams struct {
+	WorktreePath      string `json:"worktree_path"`
+	TargetBranch      string `json:"target_branch,omitempty"`
+	Strategy          string `json:"strategy,omitempty"` // "merge", "squash", "rebase"
+	CommitMessage     string `json:"commit_message,omitempty"`
+	RemoveAfter       bool   `json:"remove_after,omitempty"`
+	DeleteBranchAfter bool   `json:"delete_branch_after,omitempty"`
+}
+
+type GitWorktreeMergeResult struct {
+	Merged             bool     `json:"merged"`
+	TargetBranch       string   `json:"target_branch"`
+	SourceBranch       string   `json:"source_branch"`
+	Strategy           string   `json:"strategy"`
+	CommitHash         string   `json:"commit_hash,omitempty"`
+	TargetWorktreePath string   `json:"target_worktree_path,omitempty"`
+	RemovedWorktree    bool     `json:"removed_worktree,omitempty"`
+	DeletedBranch      string   `json:"deleted_branch,omitempty"`
+	ConflictFiles      []string `json:"conflict_files,omitempty"`
+	Output             string   `json:"output,omitempty"`
+}
+
+type GitWorktreePushParams struct {
+	WorktreePath   string `json:"worktree_path"`
+	Remote         string `json:"remote,omitempty"`
+	SetUpstream    bool   `json:"set_upstream,omitempty"`
+	ForceWithLease bool   `json:"force_with_lease,omitempty"`
+}
+
+type GitWorktreePushResult struct {
+	Remote    string `json:"remote"`
+	Branch    string `json:"branch"`
+	RemoteURL string `json:"remote_url,omitempty"`
+	Output    string `json:"output,omitempty"`
+}
+
+type GitWorktreePRParams struct {
+	WorktreePath string `json:"worktree_path"`
+	BaseBranch   string `json:"base_branch,omitempty"`
+	Title        string `json:"title"`
+	Body         string `json:"body,omitempty"`
+	Draft        bool   `json:"draft,omitempty"`
+	PushFirst    bool   `json:"push_first,omitempty"`
+}
+
+type GitWorktreePRResult struct {
+	URL        string `json:"url"`
+	Number     int    `json:"number,omitempty"`
+	Title      string `json:"title"`
+	BaseBranch string `json:"base_branch"`
+	HeadBranch string `json:"head_branch"`
+	Draft      bool   `json:"draft,omitempty"`
+	Via        string `json:"via"` // "github_api" | "gh_cli"
+	Pushed     bool   `json:"pushed,omitempty"`
+	Output     string `json:"output,omitempty"`
 }

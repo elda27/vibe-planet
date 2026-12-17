@@ -56,9 +56,54 @@ func DefaultUserNotificationSettings() UserNotificationSettings {
 	}
 }
 
+// UserWorktreeSettings holds per-user Git worktree creation & merge preferences.
+type UserWorktreeSettings struct {
+	LocationMode             string `json:"location_mode"` // "agent_default", "managed", "repo_dotdir", "sibling", "custom"
+	CustomBaseDir            string `json:"custom_base_dir"`
+	DefaultBranchPrefix      string `json:"default_branch_prefix"`
+	DefaultMergeStrategy     string `json:"default_merge_strategy"` // "merge", "squash", "rebase"
+	AutoDeleteBranchOnRemove bool   `json:"auto_delete_branch_on_remove"`
+}
+
+func DefaultUserWorktreeSettings() UserWorktreeSettings {
+	return UserWorktreeSettings{
+		LocationMode:             "agent_default",
+		CustomBaseDir:            "",
+		DefaultBranchPrefix:      "vp/",
+		DefaultMergeStrategy:     "merge",
+		AutoDeleteBranchOnRemove: false,
+	}
+}
+
+func NormalizeUserWorktreeSettings(in UserWorktreeSettings) UserWorktreeSettings {
+	out := in
+	out.LocationMode = strings.ToLower(strings.TrimSpace(out.LocationMode))
+	switch out.LocationMode {
+	case "agent_default", "managed", "repo_dotdir", "sibling", "custom":
+	default:
+		out.LocationMode = "agent_default"
+	}
+	out.CustomBaseDir = strings.TrimSpace(out.CustomBaseDir)
+	if len(out.CustomBaseDir) > 512 {
+		out.CustomBaseDir = out.CustomBaseDir[:512]
+	}
+	out.DefaultBranchPrefix = strings.TrimSpace(out.DefaultBranchPrefix)
+	if out.DefaultBranchPrefix == "" || strings.HasPrefix(out.DefaultBranchPrefix, "-") || strings.Contains(out.DefaultBranchPrefix, "..") || strings.HasPrefix(out.DefaultBranchPrefix, "/") || len(out.DefaultBranchPrefix) > 40 {
+		out.DefaultBranchPrefix = "vp/"
+	}
+	out.DefaultMergeStrategy = strings.ToLower(strings.TrimSpace(out.DefaultMergeStrategy))
+	switch out.DefaultMergeStrategy {
+	case "merge", "squash", "rebase":
+	default:
+		out.DefaultMergeStrategy = "merge"
+	}
+	return out
+}
+
 type userSettingsEnvelope struct {
 	Review        *UserReviewSettings       `json:"review,omitempty"`
 	Notifications *UserNotificationSettings `json:"notifications,omitempty"`
+	Worktree      *UserWorktreeSettings     `json:"worktree,omitempty"`
 }
 
 func DefaultUserReviewSettings() UserReviewSettings {
@@ -240,6 +285,35 @@ func (s *Store) PutUserNotificationSettings(ctx context.Context, userID string, 
 		}
 		cp := settings
 		env.Notifications = &cp
+		return s.saveUserSettingsEnvelopeTx(ctx, tx, userID, env)
+	})
+}
+
+func (s *Store) GetUserWorktreeSettings(ctx context.Context, userID string) (UserWorktreeSettings, error) {
+	def := DefaultUserWorktreeSettings()
+	var env userSettingsEnvelope
+	err := s.WithUserTx(ctx, userID, func(tx pgx.Tx) error {
+		var loadErr error
+		env, loadErr = s.loadUserSettingsEnvelopeTx(ctx, tx, userID)
+		return loadErr
+	})
+	if err != nil {
+		return def, err
+	}
+	if env.Worktree == nil {
+		return def, nil
+	}
+	return NormalizeUserWorktreeSettings(*env.Worktree), nil
+}
+
+func (s *Store) PutUserWorktreeSettings(ctx context.Context, userID string, settings UserWorktreeSettings) error {
+	normalized := NormalizeUserWorktreeSettings(settings)
+	return s.WithUserTx(ctx, userID, func(tx pgx.Tx) error {
+		env, err := s.loadUserSettingsEnvelopeTx(ctx, tx, userID)
+		if err != nil {
+			return err
+		}
+		env.Worktree = &normalized
 		return s.saveUserSettingsEnvelopeTx(ctx, tx, userID, env)
 	})
 }

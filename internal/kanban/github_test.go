@@ -114,3 +114,51 @@ func TestFetchGitHubIssuesSafeHTTPClientBlocksInternalSSRF(t *testing.T) {
 		}
 	}
 }
+
+// @owasp OWASP-A01-16, ASVS-V13-02
+func TestCreateGitHubPullRequest(t *testing.T) {
+	var gotPath, gotAuth string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		gotAuth = r.Header.Get("Authorization")
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		_, _ = w.Write([]byte(`{"number":42,"title":"Add worktree support","html_url":"https://github.com/octocat/hello-world/pull/42","draft":true}`))
+	}))
+	defer srv.Close()
+
+	ctx := context.Background()
+	// 1. Default safe client blocks loopback/internal API base URL (SSRF prevention)
+	if _, err := CreateGitHubPullRequest(ctx, nil, srv.URL, "octocat/hello-world", "ghp_test", GitHubCreatePRRequest{
+		Title: "Add worktree support",
+		Head:  "feat/worktree",
+		Base:  "main",
+	}); err == nil {
+		t.Fatal("expected nil client to block loopback endpoint")
+	}
+
+	// 2. Explicit test client succeeds and sends proper Authorization + payload
+	pr, err := CreateGitHubPullRequest(ctx, srv.Client(), srv.URL, "https://github.com/octocat/hello-world.git", "ghp_secret_123", GitHubCreatePRRequest{
+		Title: "Add worktree support",
+		Body:  "Detailed PR description",
+		Head:  "feat/worktree",
+		Base:  "main",
+		Draft: true,
+	})
+	if err != nil {
+		t.Fatalf("CreateGitHubPullRequest: %v", err)
+	}
+	if gotPath != "/repos/octocat/hello-world/pulls" {
+		t.Fatalf("unexpected path %q", gotPath)
+	}
+	if gotAuth != "Bearer ghp_secret_123" {
+		t.Fatalf("unexpected auth header %q", gotAuth)
+	}
+	if pr.Number != 42 || pr.HTMLURL != "https://github.com/octocat/hello-world/pull/42" || !pr.Draft {
+		t.Fatalf("unexpected PR response: %+v", pr)
+	}
+}

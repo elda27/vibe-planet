@@ -1,6 +1,7 @@
 package kanban
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -239,6 +240,89 @@ func FetchGitHubIssues(ctx context.Context, client *http.Client, apiBaseURL, rep
 		out = append(out, iss)
 	}
 	return out, nil
+}
+
+// GitHubCreatePRRequest holds parameters for creating a GitHub Pull Request.
+type GitHubCreatePRRequest struct {
+	Title string `json:"title"`
+	Body  string `json:"body,omitempty"`
+	Head  string `json:"head"`
+	Base  string `json:"base"`
+	Draft bool   `json:"draft,omitempty"`
+}
+
+// GitHubPullRequest models the pull request returned by GitHub REST API.
+type GitHubPullRequest struct {
+	Number  int    `json:"number"`
+	Title   string `json:"title"`
+	HTMLURL string `json:"html_url"`
+	State   string `json:"state,omitempty"`
+	Draft   bool   `json:"draft,omitempty"`
+}
+
+// CreateGitHubPullRequest creates a pull request via GitHub REST API with SSRF protection.
+func CreateGitHubPullRequest(ctx context.Context, client *http.Client, apiBaseURL, repo, token string, reqBody GitHubCreatePRRequest) (GitHubPullRequest, error) {
+	normRepo, err := ParseGitHubRepo(repo)
+	if err != nil {
+		return GitHubPullRequest{}, err
+	}
+	if strings.TrimSpace(token) == "" {
+		return GitHubPullRequest{}, fmt.Errorf("github_token is required to create pull request via GitHub API")
+	}
+	if strings.TrimSpace(reqBody.Title) == "" {
+		return GitHubPullRequest{}, fmt.Errorf("PR title is required")
+	}
+	if strings.TrimSpace(reqBody.Head) == "" || strings.TrimSpace(reqBody.Base) == "" {
+		return GitHubPullRequest{}, fmt.Errorf("PR head and base branches are required")
+	}
+	base := strings.TrimRight(strings.TrimSpace(apiBaseURL), "/")
+	if base == "" {
+		base = "https://api.github.com"
+	}
+	if client == nil {
+		if err := validateExternalHTTPSURL(base); err != nil {
+			return GitHubPullRequest{}, err
+		}
+		client = NewSafeGitHubHTTPClient()
+	}
+
+	rawJSON, err := json.Marshal(reqBody)
+	if err != nil {
+		return GitHubPullRequest{}, err
+	}
+	endpoint := fmt.Sprintf("%s/repos/%s/pulls", base, normRepo)
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(rawJSON))
+	if err != nil {
+		return GitHubPullRequest{}, err
+	}
+	httpReq.Header.Set("Accept", "application/vnd.github+json")
+	httpReq.Header.Set("Content-Type", "application/json")
+	httpReq.Header.Set("User-Agent", "vibe-planet")
+	httpReq.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+	httpReq.Header.Set("Authorization", "Bearer "+strings.TrimSpace(token))
+
+	resp, err := client.Do(httpReq)
+	if err != nil {
+		return GitHubPullRequest{}, fmt.Errorf("github api request failed: %w", err)
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 2*1024*1024))
+	if err != nil {
+		return GitHubPullRequest{}, fmt.Errorf("read github response: %w", err)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		msg := strings.TrimSpace(string(body))
+		if len(msg) > 400 {
+			msg = msg[:400]
+		}
+		return GitHubPullRequest{}, fmt.Errorf("github api returned HTTP %d: %s", resp.StatusCode, msg)
+	}
+	var pr GitHubPullRequest
+	if err := json.Unmarshal(body, &pr); err != nil {
+		return GitHubPullRequest{}, fmt.Errorf("decode github pull request: %w", err)
+	}
+	return pr, nil
 }
 
 // ResolveGitHubIssueParents infers parent-child issue relationships from:

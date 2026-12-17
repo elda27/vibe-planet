@@ -124,7 +124,7 @@ func (d *Daemon) CreateWorktree(ctx context.Context, p hub.CreateWorktreeParams)
 		_, _ = runGit(ctx, repoDir, "commit", "-m", "Initial workspace commit", "--allow-empty")
 	}
 
-	wtPath, err := ResolveSafePath(worktreesDir, wsID)
+	wtPath, _, err := d.resolveWorktreeTargetPath(ctx, repoDir, wsID, p.LocationMode, p.CustomBaseDir)
 	if err != nil {
 		return hub.CreateWorktreeResult{}, err
 	}
@@ -182,6 +182,16 @@ func (d *Daemon) RemoveWorktree(ctx context.Context, p hub.RemoveWorktreeParams)
 	if p.WorktreePath == "" {
 		return nil
 	}
+	// First try safe git worktree removal (supports managed, repo_dotdir, sibling, custom inside allowed_roots while blocking main worktree)
+	if _, err := d.RemoveGitWorktree(ctx, hub.GitWorktreeRemoveParams{
+		RepoPath:     p.RepoPath,
+		WorktreePath: p.WorktreePath,
+		Force:        true,
+		Prune:        true,
+	}); err == nil {
+		return nil
+	}
+	// Fallback cleanup strictly restricted to agent-managed worktreesDir
 	validated, err := ValidateAllowedRoot(p.WorktreePath, nil, worktreesDir)
 	if err != nil {
 		return err
