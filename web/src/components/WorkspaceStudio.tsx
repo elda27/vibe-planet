@@ -19,12 +19,15 @@ import {
   XCircle,
 } from 'lucide-react';
 import {
+  AgentCommandsResponse,
   AgentSession,
+  AutocompleteTrigger,
   FileEntry,
   GitDiffResult,
   GitGenerateCommitMessageResult,
   GitStatusResult,
   LiveEvent,
+  ProviderCommand,
   ReviewComment,
   SessionEvent,
   TerminalSession,
@@ -32,11 +35,22 @@ import {
   apiFetch,
 } from '../api/client';
 import { HighlightedDiffBlock } from './CodeDiffViewer';
+import { ComposerAutocompletePopup, ComposerCommandHintBar } from './ComposerAutocomplete';
 import { MarkdownContent } from './MarkdownContent';
 import { ModelSelect } from './ModelSelect';
 import { PromptQueuePanel } from './PromptQueuePanel';
 import { ProviderLoginModal } from './ProviderLoginModal';
 import { TerminalPane } from './TerminalPane';
+import {
+  ComposerSuggestionItem,
+  applyAutocompleteSelection,
+  buildCommandSuggestions,
+  detectActiveAutocompleteToken,
+  findLeadingSlashCommand,
+  getFallbackCommandsForProvider,
+  getTriggersForProvider,
+  mergeCommandsWithFallback,
+} from '../utils/composerAutocomplete';
 import {
   QueueReason,
   QueuedPromptItem,
@@ -58,14 +72,26 @@ interface Props {
   initialTab?: 'timeline' | 'diff' | 'terminal' | 'files';
   liveEvents: LiveEvent[];
   syncGeneration?: number;
+  onActiveSessionChange?: (sessionId: string) => void;
 }
 
-export function WorkspaceStudio({ workspace, taskId, initialSessionId, initialTab, liveEvents, syncGeneration }: Props) {
+export function WorkspaceStudio({
+  workspace,
+  taskId,
+  initialSessionId,
+  initialTab,
+  liveEvents,
+  syncGeneration,
+  onActiveSessionChange,
+}: Props) {
   const [tab, setTab] = useState<'timeline' | 'diff' | 'terminal' | 'files'>(initialTab || 'timeline');
   const [sessions, setSessions] = useState<AgentSession[]>([]);
   const [activeSessionId, setActiveSessionId] = useState<string>(initialSessionId || '');
   const activeSessionIdRef = useRef<string>(activeSessionId);
   activeSessionIdRef.current = activeSessionId;
+  useEffect(() => {
+    onActiveSessionChange?.(activeSessionId);
+  }, [activeSessionId, onActiveSessionChange]);
   const [events, setEvents] = useState<SessionEvent[]>([]);
   const eventsRef = useRef<SessionEvent[]>([]);
   const eventsSessionIdRef = useRef<string>('');
@@ -74,6 +100,14 @@ export function WorkspaceStudio({ workspace, taskId, initialSessionId, initialTa
     eventsRef.current = events;
   }, [events]);
   const [prompt, setPrompt] = useState('');
+  const [cursorPos, setCursorPos] = useState(0);
+  const [wsCommands, setWsCommands] = useState<ProviderCommand[]>([]);
+  const [wsTriggers, setWsTriggers] = useState<AutocompleteTrigger[]>([]);
+  const [wsCommandsLoading, setWsCommandsLoading] = useState(false);
+  const [wsAutocompleteIdx, setWsAutocompleteIdx] = useState(0);
+  const [wsDismissedKey, setWsDismissedKey] = useState('');
+  const [modelPickerOpenEpoch, setModelPickerOpenEpoch] = useState(0);
+  const wsInputRef = useRef<HTMLInputElement | null>(null);
   const [provider, setProvider] = useState('shell');
   const [model, setModel] = useState('');
   const [reasoningEffort, setReasoningEffort] = useState('');
@@ -312,6 +346,98 @@ export function WorkspaceStudio({ workspace, taskId, initialSessionId, initialTa
   }, [syncGeneration, activeSessionId, loadSessions, loadSessionEvents]);
 
   const activeSession = sessions.find((s) => s.id === activeSessionId);
+  const effectiveWsProvider = activeSession?.provider || provider;
+
+  const effectiveWsTriggers = useMemo<AutocompleteTrigger[]>(() => {
+    const defaults = getTriggersForProvider(effectiveWsProvider).filter((t) => t !== '@');
+    if (defaults.length === 0) return [];
+    const valid = wsTriggers.filter((t): t is AutocompleteTrigger => t === '/' || t === '$');
+    return valid.length > 0 ? valid : defaults;
+  }, [effectiveWsProvider, wsTriggers]);
+
+  useEffect(() => {
+    const defaults = getTriggersForProvider(effectiveWsProvider).filter((t) => t !== '@');
+    const fallbackCmds = getFallbackCommandsForProvider(effectiveWsProvider);
+    setWsTriggers(defaults);
+    if (defaults.length === 0) {
+      setWsCommands([]);
+      setWsCommandsLoading(false);
+      return;
+    }
+    setWsCommands(fallbackCmds);
+    if (!workspace.agent_id) {
+      setWsCommandsLoading(false);
+      return;
+    }
+    let cancelled = false;
+    setWsCommandsLoading(true);
+    const qs = new URLSearchParams({ provider: effectiveWsProvider });
+    if (workspace.worktree_path) qs.set('work_dir', workspace.worktree_path);
+    apiFetch<AgentCommandsResponse>(`/api/v1/agents/${workspace.agent_id}/commands?${qs.toString()}`)
+      .then((res) => {
+        if (cancelled) return;
+        const parsedTrigs = Array.isArray(res.triggers)
+          ? res.triggers.filter((t): t is AutocompleteTrigger => t === '/' || t === '$')
+          : [];
+        const nextTrigs = parsedTrigs.length > 0 ? parsedTrigs : defaults;
+        setWsTriggers(nextTrigs);
+        setWsCommands(
+          mergeCommandsWithFallback(Array.isArray(res.commands) ? res.commands : [], fallbackCmds, nextTrigs)
+        );
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setWsCommands(fallbackCmds);
+          setWsTriggers(defaults);
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setWsCommandsLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [workspace.agent_id, workspace.worktree_path, effectiveWsProvider]);
+
+  const wsAutocompleteToken = useMemo(
+    () => detectActiveAutocompleteToken(prompt, cursorPos, effectiveWsTriggers),
+    [prompt, cursorPos, effectiveWsTriggers]
+  );
+  const wsAutocompleteKey = wsAutocompleteToken
+    ? `${wsAutocompleteToken.trigger}:${wsAutocompleteToken.start}:${wsAutocompleteToken.query}`
+    : '';
+  const wsAutocompleteOpen = Boolean(wsAutocompleteToken) && wsAutocompleteKey !== wsDismissedKey;
+  const wsAutocompleteItems = useMemo<ComposerSuggestionItem[]>(() => {
+    if (!wsAutocompleteToken || !wsAutocompleteOpen) return [];
+    return buildCommandSuggestions(wsCommands, wsAutocompleteToken.trigger, wsAutocompleteToken.query);
+  }, [wsAutocompleteToken, wsAutocompleteOpen, wsCommands]);
+  const wsLeadingSlashCmd = useMemo(() => {
+    if (wsAutocompleteOpen && wsAutocompleteToken?.trigger === '/') return null;
+    if (!effectiveWsTriggers.includes('/')) return null;
+    return findLeadingSlashCommand(prompt, wsCommands);
+  }, [wsAutocompleteOpen, wsAutocompleteToken?.trigger, effectiveWsTriggers, prompt, wsCommands]);
+
+  useEffect(() => {
+    setWsAutocompleteIdx(0);
+  }, [wsAutocompleteKey, wsAutocompleteItems.length]);
+
+  const handleSelectWsAutocomplete = useCallback(
+    (item: ComposerSuggestionItem) => {
+      if (!wsAutocompleteToken) return;
+      const { nextText, nextCursor } = applyAutocompleteSelection(prompt, wsAutocompleteToken, item);
+      setPrompt(nextText);
+      setCursorPos(nextCursor);
+      setWsDismissedKey('');
+      requestAnimationFrame(() => {
+        const el = wsInputRef.current;
+        if (el) {
+          el.focus();
+          el.setSelectionRange(nextCursor, nextCursor);
+        }
+      });
+    },
+    [wsAutocompleteToken, prompt]
+  );
   const activeWsQueueItems = useMemo(
     () => promptQueue.filter((it) => it.targetKey === workspaceTargetKey),
     [promptQueue, workspaceTargetKey]
@@ -497,6 +623,23 @@ export function WorkspaceStudio({ workspace, taskId, initialSessionId, initialTa
     const text = prompt.trim();
     if (!text) return;
     const effectiveProvider = activeSession?.provider || provider;
+    if (effectiveProvider !== 'shell') {
+      const modelMatch = text.match(/^\/model(?:\s+(.*))?$/i);
+      if (modelMatch) {
+        const arg = (modelMatch[1] || '').trim();
+        setPrompt('');
+        setCursorPos(0);
+        setWsDismissedKey('');
+        if (arg) {
+          setModel(arg);
+          setReasoningEffort('');
+          setNotice(`モデルを ${arg} に切り替えました`);
+        } else {
+          setModelPickerOpenEpoch((n) => n + 1);
+        }
+        return;
+      }
+    }
     const effectiveModel = effectiveProvider === 'shell' ? '' : model.trim();
     const effectiveEffort = effectiveProvider === 'shell' ? '' : reasoningEffort.trim();
 
@@ -827,6 +970,7 @@ export function WorkspaceStudio({ workspace, taskId, initialSessionId, initialTa
               agentId={workspace.agent_id}
               value={model}
               effort={reasoningEffort}
+              openTrigger={modelPickerOpenEpoch}
               onChange={(nextModel, nextEffort) => {
                 setModel(nextModel);
                 setReasoningEffort(nextEffort);
@@ -982,29 +1126,78 @@ export function WorkspaceStudio({ workspace, taskId, initialSessionId, initialTa
           />
 
           {/* Prompt Composer */}
-          <form onSubmit={handleSendPrompt} className="flex gap-2">
-            <input
-              value={prompt}
-              onChange={(e) => setPrompt(e.target.value)}
-              placeholder={
-                wsQueueReason !== null
-                  ? 'キューに追加する指示を入力...'
-                  : activeSession
-                    ? `Send follow-up prompt to ${activeSession.provider}...`
-                    : `Enter prompt or command for ${provider}...`
-              }
-              className="flex-1 bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-sm text-slate-100 focus:outline-none focus:border-indigo-500"
+          <form onSubmit={handleSendPrompt} className="relative space-y-1.5">
+            <ComposerAutocompletePopup
+              open={wsAutocompleteOpen}
+              trigger={wsAutocompleteToken?.trigger || null}
+              query={wsAutocompleteToken?.query || ''}
+              provider={effectiveWsProvider}
+              items={wsAutocompleteItems}
+              activeIndex={wsAutocompleteIdx}
+              loading={wsCommandsLoading}
+              onActiveIndexChange={setWsAutocompleteIdx}
+              onSelect={handleSelectWsAutocomplete}
             />
-            <button
-              type="submit"
-              disabled={busy || !prompt.trim()}
-              className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-lg disabled:opacity-50 text-white text-sm font-medium ${
-                wsQueueReason !== null ? 'bg-amber-600 hover:bg-amber-500' : 'bg-indigo-600 hover:bg-indigo-500'
-              }`}
-            >
-              {wsQueueReason !== null ? <ListPlus className="w-4 h-4" /> : <Send className="w-4 h-4" />}
-              {wsQueueReason !== null ? 'キューに追加' : 'Run'}
-            </button>
+            <ComposerCommandHintBar command={wsLeadingSlashCmd} />
+            <div className="flex gap-2">
+              <input
+                ref={wsInputRef}
+                value={prompt}
+                onChange={(e) => {
+                  setPrompt(e.target.value);
+                  setCursorPos(e.target.selectionStart ?? e.target.value.length);
+                  setWsDismissedKey('');
+                }}
+                onClick={(e) => setCursorPos(e.currentTarget.selectionStart ?? prompt.length)}
+                onKeyUp={(e) => setCursorPos(e.currentTarget.selectionStart ?? prompt.length)}
+                onKeyDown={(e) => {
+                  if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                  if (wsAutocompleteOpen) {
+                    if (e.key === 'Escape') {
+                      e.preventDefault();
+                      setWsDismissedKey(wsAutocompleteKey);
+                      return;
+                    }
+                    if (wsAutocompleteItems.length > 0) {
+                      if (e.key === 'ArrowDown') {
+                        e.preventDefault();
+                        setWsAutocompleteIdx((idx) => (idx + 1) % wsAutocompleteItems.length);
+                        return;
+                      }
+                      if (e.key === 'ArrowUp') {
+                        e.preventDefault();
+                        setWsAutocompleteIdx((idx) => (idx - 1 + wsAutocompleteItems.length) % wsAutocompleteItems.length);
+                        return;
+                      }
+                      if (e.key === 'Tab' || e.key === 'Enter') {
+                        e.preventDefault();
+                        const chosen = wsAutocompleteItems[wsAutocompleteIdx] || wsAutocompleteItems[0];
+                        if (chosen) handleSelectWsAutocomplete(chosen);
+                        return;
+                      }
+                    }
+                  }
+                }}
+                placeholder={
+                  wsQueueReason !== null
+                    ? 'キューに追加する指示を入力...'
+                    : activeSession
+                      ? `Send follow-up prompt to ${activeSession.provider}...`
+                      : `Enter prompt or command for ${provider}...`
+                }
+                className="flex-1 bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-sm text-slate-100 focus:outline-none focus:border-indigo-500"
+              />
+              <button
+                type="submit"
+                disabled={busy || !prompt.trim()}
+                className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-lg disabled:opacity-50 text-white text-sm font-medium ${
+                  wsQueueReason !== null ? 'bg-amber-600 hover:bg-amber-500' : 'bg-indigo-600 hover:bg-indigo-500'
+                }`}
+              >
+                {wsQueueReason !== null ? <ListPlus className="w-4 h-4" /> : <Send className="w-4 h-4" />}
+                {wsQueueReason !== null ? 'キューに追加' : 'Run'}
+              </button>
+            </div>
           </form>
         </div>
       )}

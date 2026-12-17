@@ -370,4 +370,145 @@ test.describe('Harness-Specific Commands (/, $) & Mentions (@) Autocomplete', ()
     await expect.poll(() => promptBodies.length).toBe(1);
     expect(promptBodies[0].prompt).toBe('Ask @Explore to inspect @web/src/pages/ChatPage.tsx');
   });
+
+  test('submits on Enter, inserts newline on Shift+Enter, ignores IME Enter, and handles Copilot models & interactive /model', async ({
+    page,
+  }) => {
+    const createdBodies: any[] = [];
+    const sessions: any[] = [];
+
+    await setupRoutes(page);
+    await page.route('**/api/v1/agents', (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          agents: [{ ...mockAgent, providers: ['shell', 'agy', 'claude', 'codex', 'copilot'] }],
+          releases: [],
+        }),
+      })
+    );
+    await page.route('**/api/v1/agents/*/models**', (route) => {
+      const url = new URL(route.request().url());
+      const provider = url.searchParams.get('provider') || 'agy';
+      if (provider === 'copilot') {
+        return route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            provider: 'copilot',
+            source: 'live',
+            models: [
+              { id: 'claude-sonnet-4.6', name: 'Claude Sonnet 4.6', is_default: true, supported_efforts: ['low', 'medium', 'high'], default_effort: 'medium' },
+              { id: 'claude-opus-4.6', name: 'Claude Opus 4.6', supported_efforts: ['low', 'medium', 'high'], default_effort: 'high' },
+              { id: 'gpt-5.4', name: 'GPT-5.4', supported_efforts: ['low', 'medium', 'high'], default_effort: 'medium' },
+              { id: 'gpt-5.3-codex', name: 'GPT-5.3-Codex' },
+              { id: 'gemini-2.5-pro', name: 'Gemini 2.5 Pro' },
+            ],
+          }),
+        });
+      }
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ provider, models: [], source: 'live' }),
+      });
+    });
+    // Simulate a commands API returning ONLY `@` agents and ZERO `/` commands — UI must still show `/` fallback commands!
+    await page.route('**/api/v1/agents/*/commands**', (route) => {
+      const url = new URL(route.request().url());
+      const provider = url.searchParams.get('provider') || 'agy';
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          provider,
+          work_dir: '/home/dev/workspace',
+          triggers: ['/', '@'],
+          commands: [{ trigger: '@', name: 'security', description: 'Security agent', kind: 'agent', scope: 'repo' }],
+          source: 'local',
+        }),
+      });
+    });
+    await page.route('**/api/v1/sessions', async (route) => {
+      if (route.request().method() === 'GET') {
+        return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ sessions }) });
+      }
+      const body = route.request().postDataJSON();
+      createdBodies.push(body);
+      const created = {
+        id: `sess-enter-${createdBodies.length}`,
+        agent_id: mockAgent.id,
+        provider: body.provider,
+        model: body.model || '',
+        title: body.prompt,
+        status: 'completed',
+        prompt: body.prompt,
+        created_at: '2026-12-16T10:00:00Z',
+        updated_at: '2026-12-16T10:00:00Z',
+      };
+      sessions.push(created);
+      return route.fulfill({ status: 201, contentType: 'application/json', body: JSON.stringify(created) });
+    });
+
+    await page.goto('/');
+
+    const textarea = page.locator('textarea');
+    const providerGroup = page.getByRole('group', { name: 'Provider' });
+
+    // 1. Switch to Copilot -> verify all 5 live models are displayed in ModelSelect
+    await providerGroup.getByRole('button', { name: 'Copilot', exact: true }).click();
+    await page.getByRole('button', { name: 'Model', exact: true }).click();
+    const modelListbox = page.getByRole('listbox', { name: 'モデル選択' });
+    await expect(modelListbox.getByRole('option', { name: 'Claude Sonnet 4.6', exact: true })).toBeVisible();
+    await expect(modelListbox.getByRole('option', { name: 'Claude Opus 4.6', exact: true })).toBeVisible();
+    await expect(modelListbox.getByRole('option', { name: 'GPT-5.4', exact: true })).toBeVisible();
+    await expect(modelListbox.getByRole('option', { name: 'Gemini 2.5 Pro', exact: true })).toBeVisible();
+    await page.keyboard.press('Escape');
+
+    // 2. Typing `/` on Copilot must still display `/` commands even when API returned only `@` agents
+    await textarea.click();
+    await textarea.fill('/');
+    const listbox = page.getByRole('listbox', { name: '入力補完候補' });
+    await expect(listbox).toBeVisible();
+    await expect(listbox.getByRole('option', { name: /\/plan/ })).toBeVisible();
+    await expect(listbox.getByRole('option', { name: /\/context/ })).toBeVisible();
+    await expect(listbox.getByRole('option', { name: /\/model/ })).toBeVisible();
+
+    // 3. Interactive `/model gpt-5.4` + Enter switches the model directly without creating a session
+    await textarea.fill('/model gpt-5.4');
+    await textarea.press('Enter');
+    await expect(textarea).toHaveValue('');
+    expect(createdBodies.length).toBe(0);
+    await expect(page.getByRole('button', { name: 'Model', exact: true })).toContainText('GPT-5.4');
+
+    // 4. Bare `/model` + Enter opens the interactive Model selector popover
+    await textarea.fill('/model');
+    await textarea.press('Escape'); // dismiss autocomplete popup so Enter executes `/model`
+    await textarea.press('Enter');
+    await expect(page.getByRole('listbox', { name: 'モデル選択' })).toBeVisible();
+    await page.keyboard.press('Escape');
+
+    // 5. Shift+Enter inserts a newline without sending; IME composing Enter does not send; plain Enter sends!
+    await textarea.click();
+    await textarea.type('Line 1');
+    await textarea.press('Shift+Enter');
+    await textarea.type('Line 2');
+    await expect(textarea).toHaveValue('Line 1\nLine 2');
+    expect(createdBodies.length).toBe(0);
+
+    // Simulate IME composing Enter -> must NOT submit
+    await textarea.evaluate((el) => {
+      const ev = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true, isComposing: true });
+      el.dispatchEvent(ev);
+    });
+    expect(createdBodies.length).toBe(0);
+
+    // Plain Enter submits!
+    await textarea.press('Enter');
+    await expect.poll(() => createdBodies.length).toBe(1);
+    expect(createdBodies[0].provider).toBe('copilot');
+    expect(createdBodies[0].model).toBe('gpt-5.4');
+    expect(createdBodies[0].prompt).toBe('Line 1\nLine 2');
+  });
 });

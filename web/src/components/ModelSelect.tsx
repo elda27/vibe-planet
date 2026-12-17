@@ -134,8 +134,22 @@ const FALLBACK_MODELS: Record<string, ProviderModel[]> = {
     { id: 'gemini-2.5-flash', name: 'Gemini 2.5 Flash' },
   ],
   copilot: [
-    { id: 'claude-sonnet-4', name: 'Claude Sonnet 4', is_default: true },
+    { id: 'claude-sonnet-4.6', name: 'Claude Sonnet 4.6', is_default: true },
+    { id: 'claude-sonnet-4.5', name: 'Claude Sonnet 4.5' },
+    { id: 'claude-opus-4.6', name: 'Claude Opus 4.6' },
+    { id: 'claude-opus-4.5', name: 'Claude Opus 4.5' },
+    { id: 'claude-haiku-4.5', name: 'Claude Haiku 4.5' },
+    { id: 'claude-sonnet-4', name: 'Claude Sonnet 4' },
+    { id: 'gpt-5.4', name: 'GPT-5.4' },
+    { id: 'gpt-5.3-codex', name: 'GPT-5.3-Codex' },
+    { id: 'gpt-5.2-codex', name: 'GPT-5.2-Codex' },
+    { id: 'gpt-5.2', name: 'GPT-5.2' },
+    { id: 'gpt-5.1-codex', name: 'GPT-5.1-Codex' },
+    { id: 'gpt-5.1', name: 'GPT-5.1' },
     { id: 'gpt-5', name: 'GPT-5' },
+    { id: 'gpt-5-mini', name: 'GPT-5 mini' },
+    { id: 'gpt-4.1', name: 'GPT-4.1' },
+    { id: 'gemini-2.5-pro', name: 'Gemini 2.5 Pro' },
     { id: 'o4-mini', name: 'o4-mini' },
   ],
 };
@@ -285,10 +299,11 @@ interface Props {
   value: string;
   effort?: string;
   onChange: (model: string, effort: string) => void;
+  openTrigger?: number;
   className?: string;
 }
 
-export function ModelSelect({ provider, agentId, value, effort = '', onChange, className = '' }: Props) {
+export function ModelSelect({ provider, agentId, value, effort = '', onChange, openTrigger = 0, className = '' }: Props) {
   const normProvider = normalizeModelProvider(provider);
   const [models, setModels] = useState<ProviderModel[]>(() => FALLBACK_MODELS[normProvider] || []);
   const [loading, setLoading] = useState(false);
@@ -356,6 +371,21 @@ export function ModelSelect({ provider, agentId, value, effort = '', onChange, c
     setModels(FALLBACK_MODELS[normProvider] || []);
     fetchModels(false);
   }, [agentId, normProvider, fetchModels]);
+
+  // Allow external commands (e.g. `/model`) to open the model picker interactively
+  useEffect(() => {
+    if (!openTrigger) return;
+    const el = containerRef.current;
+    if (el) {
+      const rect = el.getBoundingClientRect();
+      const spaceBelow = window.innerHeight - rect.bottom;
+      const spaceAbove = rect.top;
+      setOpenUpward(spaceBelow < 300 && spaceAbove > spaceBelow);
+    }
+    setStep('model');
+    setCustomMode(false);
+    setOpen(true);
+  }, [openTrigger]);
 
   // Close popover on outside click or Escape
   useEffect(() => {

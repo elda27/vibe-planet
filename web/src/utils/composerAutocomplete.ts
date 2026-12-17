@@ -84,12 +84,22 @@ export function getFallbackCommandsForProvider(provider?: string): ProviderComma
       ];
     case 'copilot':
       return [
+        { trigger: '/', name: 'plan', description: 'Create an implementation plan before editing code', argument_hint: '[task]', kind: 'command', scope: 'builtin' },
+        { trigger: '/', name: 'compact', description: 'Compact conversation history to free up context', argument_hint: '[instructions]', kind: 'command', scope: 'builtin' },
+        { trigger: '/', name: 'clear', description: 'Start a new session with empty context', kind: 'command', scope: 'builtin' },
+        { trigger: '/', name: 'context', description: 'Show current context window and token usage', kind: 'command', scope: 'builtin' },
+        { trigger: '/', name: 'review', description: 'Review changes in the workspace', argument_hint: '[target]', kind: 'command', scope: 'builtin' },
+        { trigger: '/', name: 'diff', description: 'Inspect current git diff and summarize changes', kind: 'command', scope: 'builtin' },
+        { trigger: '/', name: 'usage', description: 'Show session usage and premium request metrics', kind: 'command', scope: 'builtin' },
+        { trigger: '/', name: 'model', description: 'Select or switch the active model', argument_hint: '[model]', kind: 'command', scope: 'builtin' },
+        { trigger: '/', name: 'mcp', description: 'Inspect or manage configured MCP servers', kind: 'command', scope: 'builtin' },
+        { trigger: '/', name: 'init', description: 'Generate copilot-instructions.md for this repository', kind: 'command', scope: 'builtin' },
+        { trigger: '/', name: 'skills', description: 'List available skills in this workspace', kind: 'command', scope: 'builtin' },
+        { trigger: '/', name: 'agents', description: 'List available custom agents', kind: 'command', scope: 'builtin' },
         { trigger: '/', name: 'explain', description: 'Explain selected code or logic', argument_hint: '[target]', kind: 'command', scope: 'builtin' },
         { trigger: '/', name: 'fix', description: 'Diagnose and fix an issue', argument_hint: '[issue]', kind: 'command', scope: 'builtin' },
         { trigger: '/', name: 'tests', description: 'Generate or update tests', argument_hint: '[target]', kind: 'command', scope: 'builtin' },
-        { trigger: '/', name: 'review', description: 'Review changes in the workspace', argument_hint: '[target]', kind: 'command', scope: 'builtin' },
-        { trigger: '/', name: 'plan', description: 'Outline a plan before making edits', argument_hint: '[task]', kind: 'command', scope: 'builtin' },
-        { trigger: '/', name: 'compact', description: 'Compact the current conversation', kind: 'command', scope: 'builtin' },
+        { trigger: '/', name: 'help', description: 'Show available Copilot CLI commands', kind: 'command', scope: 'builtin' },
       ];
     case 'gemini':
       return [
@@ -122,9 +132,9 @@ export function detectActiveAutocompleteToken(
   const safeCursor = Math.max(0, Math.min(cursorPos, text.length));
   const before = text.slice(0, safeCursor);
 
-  // 1. Leading slash command: `/` at the start of the entire prompt (allowing leading spaces/tabs)
+  // 1. Leading slash command: `/` at the start of the entire prompt (allowing leading whitespace)
   if (allowedTriggers.includes('/')) {
-    const slashMatch = before.match(/^([ \t]*)\/([^\s]*)$/);
+    const slashMatch = before.match(/^(\s*)\/([^\s]*)$/);
     if (slashMatch) {
       const query = slashMatch[2];
       // Dismiss if the query contains another `/` (e.g. Unix path like `/home/dev/file`)
@@ -315,10 +325,9 @@ export function insertTriggerIntoPrompt(
   trigger: AutocompleteTrigger
 ): { nextText: string; nextCursor: number } {
   if (trigger === '/') {
-    const trimmed = text.trimStart();
-    if (trimmed.startsWith('/')) {
-      const idx = text.indexOf('/') + 1;
-      return { nextText: text, nextCursor: idx };
+    const existingSlash = text.match(/^(\s*\/[^\s]*)/);
+    if (existingSlash) {
+      return { nextText: text, nextCursor: existingSlash[1].length };
     }
     if (text.length === 0) {
       return { nextText: '/', nextCursor: 1 };
@@ -351,4 +360,34 @@ export function findLeadingSlashCommand(
   return (
     commands.find((c) => c.trigger === '/' && c.name.toLowerCase() === nameLower) || null
   );
+}
+
+/**
+ * Merges live/API commands with provider fallbacks so `/` candidates are never dropped
+ * when an agent response only contains `@` agents or `$` skills.
+ */
+export function mergeCommandsWithFallback(
+  liveCommands: ProviderCommand[],
+  fallbackCommands: ProviderCommand[],
+  triggers: AutocompleteTrigger[]
+): ProviderCommand[] {
+  if (!Array.isArray(liveCommands) || liveCommands.length === 0) {
+    return fallbackCommands;
+  }
+  const needsSlashFallback =
+    triggers.includes('/') && !liveCommands.some((c) => c.trigger === '/');
+  if (!needsSlashFallback) {
+    return liveCommands;
+  }
+  const seen = new Set<string>();
+  const merged: ProviderCommand[] = [];
+  for (const list of [liveCommands, fallbackCommands]) {
+    for (const c of list) {
+      const key = `${c.trigger}:${c.name.toLowerCase()}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      merged.push(c);
+    }
+  }
+  return merged;
 }

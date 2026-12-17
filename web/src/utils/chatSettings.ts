@@ -30,6 +30,7 @@ export const PROVIDER_PERMISSION_MODES: Record<string, PermissionModeOption[]> =
   ],
   copilot: [
     { id: 'default', label: 'Default' },
+    { id: 'plan', label: 'Plan' },
     { id: 'bypass', label: 'Bypass Approvals', elevated: true },
     { id: 'autopilot', label: 'Autopilot', elevated: true },
   ],

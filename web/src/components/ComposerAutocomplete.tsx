@@ -89,7 +89,7 @@ export function ComposerAutocompletePopup({
         : 'ファイル・メンション (@)';
 
   return (
-    <div className="absolute left-0 right-0 bottom-full mb-1.5 z-40 rounded-xl bg-slate-950/98 border border-slate-700/90 shadow-2xl overflow-hidden backdrop-blur-sm">
+    <div className="absolute left-0 right-0 bottom-full mb-1.5 z-50 rounded-xl bg-slate-950/98 border border-slate-700/90 shadow-2xl overflow-hidden backdrop-blur-sm">
       <div className="px-2.5 py-1.5 border-b border-slate-800/90 flex items-center justify-between gap-2 text-[11px] text-slate-400 bg-slate-900/70">
         <div className="flex items-center gap-2 min-w-0">
           <span className="font-medium text-slate-200 truncate">{headerTitle}</span>
