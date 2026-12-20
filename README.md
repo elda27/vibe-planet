@@ -83,9 +83,11 @@ $EDITOR deploy/kubernetes/deploy.env
 
 ### エージェントの接続 (ゼロフリクション mTLS)
 
-Web UI の **Agents → Connect New Agent** で生成されたコマンドを接続先ホストで実行するだけです。
+Web UI の **Agents → Connect New Agent** で生成されたコマンドを接続先ホストで実行するだけです（**Linux / macOS** および **Windows (PowerShell)** のワンライナーを切り替え可能）。
+生成されるセットアップコマンドには **OS/Arch 自動判定・バイナリ自動ダウンロード・SHA-256 改ざん検証・アトミック配置**（Linux/macOS: `~/.local/bin/vibe-planet-agent`、Windows: `%LOCALAPPDATA%\Programs\vibe-planet\vibe-planet-agent.exe`、`VP_INSTALL_DIR` で配置先変更可）がセットになっており、初回インストールから mTLS 登録・サービス起動まで 1 回のコピペで完了します（既に導入済みの場合はチェックを外して `enroll` のみのコマンドに切り替え可能です）。
 
 ```bash
+# （手動で個別に実行する場合の例）
 vibe-planet-agent enroll \
   --server https://vibe-planet-agent.example.com \
   --mtls-server https://agent.vibe-planet.example.com \

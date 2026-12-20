@@ -6,10 +6,12 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"sort"
 	"strings"
 	"time"
 
 	"github.com/coder/websocket"
+	"github.com/elda27/vibe-planet/internal/agentdist"
 	"github.com/elda27/vibe-planet/internal/auth"
 	vpcrypto "github.com/elda27/vibe-planet/internal/crypto"
 	"github.com/elda27/vibe-planet/internal/store"
@@ -27,6 +29,10 @@ func shellSingleQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
+func powerShellSingleQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", "''") + "'"
+}
+
 func sanitizeAgentName(raw string) string {
 	s := strings.TrimSpace(raw)
 	s = strings.Map(func(r rune) rune {
@@ -41,10 +47,194 @@ func sanitizeAgentName(raw string) string {
 	return s
 }
 
-func buildEnrollmentCommands(relayURL, mtlsURL, caSHA, name, rawTok string) (foregroundCmd, daemonCmd string) {
-	enrollCmd := fmt.Sprintf("vibe-planet-agent enroll --server %s --mtls-server %s --ca-sha256 %s --name %s --token %s",
+type enrollmentCommands struct {
+	Command                           string
+	DaemonCommand                     string
+	EnrollOnlyCommand                 string
+	EnrollOnlyDaemonCommand           string
+	DownloadIncluded                  bool
+	Platforms                         []string
+	PowerShellCommand                 string
+	PowerShellDaemonCommand           string
+	PowerShellEnrollOnlyCommand       string
+	PowerShellEnrollOnlyDaemonCommand string
+	PowerShellDownloadIncluded        bool
+	WindowsPlatforms                  []string
+}
+
+func isValidSHA256Hex(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+func buildEnrollArgs(relayURL, mtlsURL, caSHA, name, rawTok string) string {
+	return fmt.Sprintf("enroll --server %s --mtls-server %s --ca-sha256 %s --name %s --token %s",
 		shellSingleQuote(relayURL), shellSingleQuote(mtlsURL), caSHA, shellSingleQuote(name), rawTok)
+}
+
+func buildPowerShellEnrollArgs(relayURL, mtlsURL, caSHA, name, rawTok string) string {
+	return fmt.Sprintf("enroll --server %s --mtls-server %s --ca-sha256 %s --name %s --token %s",
+		powerShellSingleQuote(relayURL), powerShellSingleQuote(mtlsURL), caSHA, powerShellSingleQuote(name), rawTok)
+}
+
+func buildEnrollmentCommands(relayURL, mtlsURL, caSHA, name, rawTok string) (foregroundCmd, daemonCmd string) {
+	enrollCmd := "vibe-planet-agent " + buildEnrollArgs(relayURL, mtlsURL, caSHA, name, rawTok)
 	return enrollCmd + " && vibe-planet-agent run", enrollCmd + " && vibe-planet-agent service install"
+}
+
+func buildPowerShellEnrollmentCommands(relayURL, mtlsURL, caSHA, name, rawTok string) (foregroundCmd, daemonCmd string) {
+	enrollCmd := `.\vibe-planet-agent.exe ` + buildPowerShellEnrollArgs(relayURL, mtlsURL, caSHA, name, rawTok)
+	return enrollCmd + `; if ($?) { .\vibe-planet-agent.exe run }`, enrollCmd + `; if ($?) { .\vibe-planet-agent.exe service install }`
+}
+
+func buildEnrollmentCommandsWithReleases(downloadBaseURL, relayURL, mtlsURL, caSHA, name, rawTok string, releases []agentdist.Release) enrollmentCommands {
+	enrollOnlyFg, enrollOnlyDaemon := buildEnrollmentCommands(relayURL, mtlsURL, caSHA, name, rawTok)
+	psEnrollOnlyFg, psEnrollOnlyDaemon := buildPowerShellEnrollmentCommands(relayURL, mtlsURL, caSHA, name, rawTok)
+	res := enrollmentCommands{
+		Command:                           enrollOnlyFg,
+		DaemonCommand:                     enrollOnlyDaemon,
+		EnrollOnlyCommand:                 enrollOnlyFg,
+		EnrollOnlyDaemonCommand:           enrollOnlyDaemon,
+		PowerShellCommand:                 psEnrollOnlyFg,
+		PowerShellDaemonCommand:           psEnrollOnlyDaemon,
+		PowerShellEnrollOnlyCommand:       psEnrollOnlyFg,
+		PowerShellEnrollOnlyDaemonCommand: psEnrollOnlyDaemon,
+	}
+
+	downloadBase := strings.TrimRight(strings.TrimSpace(downloadBaseURL), "/")
+	if downloadBase == "" || len(releases) == 0 {
+		return res
+	}
+
+	type verifiedRelease struct {
+		key    string
+		sha256 string
+	}
+	seen := make(map[string]struct{}, len(releases))
+	unixValid := make([]verifiedRelease, 0, len(releases))
+	winValid := make([]verifiedRelease, 0, len(releases))
+	for _, rel := range releases {
+		goos := strings.ToLower(strings.TrimSpace(rel.OS))
+		goarch := strings.ToLower(strings.TrimSpace(rel.Arch))
+		sha := strings.ToLower(strings.TrimSpace(rel.SHA256))
+		if !agentdist.ValidPlatformToken(goos) || !agentdist.ValidPlatformToken(goarch) || !isValidSHA256Hex(sha) {
+			continue
+		}
+		key := goos + "/" + goarch
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		entry := verifiedRelease{key: key, sha256: sha}
+		if goos == "windows" {
+			winValid = append(winValid, entry)
+		} else {
+			unixValid = append(unixValid, entry)
+		}
+	}
+
+	if len(unixValid) > 0 {
+		sort.Slice(unixValid, func(i, j int) bool {
+			return unixValid[i].key < unixValid[j].key
+		})
+
+		platforms := make([]string, 0, len(unixValid))
+		var caseLines strings.Builder
+		for _, v := range unixValid {
+			platforms = append(platforms, v.key)
+			fmt.Fprintf(&caseLines, "  %s) WANT=%s;;\n", v.key, v.sha256)
+		}
+
+		prefix := strings.Join([]string{
+			`(set -eu`,
+			`OS="$(uname -s | tr '[:upper:]' '[:lower:]')"`,
+			`case "$(uname -m)" in x86_64|amd64) ARCH=amd64;; aarch64|arm64) ARCH=arm64;; *) ARCH="$(uname -m)";; esac`,
+			`case "${OS}/${ARCH}" in`,
+			strings.TrimSuffix(caseLines.String(), "\n"),
+			`  *) echo "Unsupported platform: ${OS}/${ARCH}" >&2; exit 1;;`,
+			`esac`,
+			`DIR="${VP_INSTALL_DIR:-$HOME/.local/bin}"`,
+			`BIN="$DIR/vibe-planet-agent"`,
+			`URL=` + shellSingleQuote(downloadBase) + `"/api/v1/agents/releases/${OS}/${ARCH}/download"`,
+			`mkdir -p "$DIR"`,
+			`TMP="$(mktemp "$DIR/.vibe-planet-agent.XXXXXX")"`,
+			`trap 'rm -f "$TMP"' EXIT`,
+			`if command -v curl >/dev/null 2>&1; then curl -fsSL "$URL" -o "$TMP"; elif command -v wget >/dev/null 2>&1; then wget -qO "$TMP" "$URL"; else echo "curl or wget is required" >&2; exit 1; fi`,
+			`if command -v sha256sum >/dev/null 2>&1; then GOT="$(sha256sum "$TMP" | awk '{print $1}')"; elif command -v shasum >/dev/null 2>&1; then GOT="$(shasum -a 256 "$TMP" | awk '{print $1}')"; else echo "sha256sum or shasum is required" >&2; exit 1; fi`,
+			`[ "$GOT" = "$WANT" ] || { echo "SHA-256 mismatch: got $GOT want $WANT" >&2; exit 1; }`,
+			`chmod 0755 "$TMP" && mv -f "$TMP" "$BIN" && trap - EXIT`,
+			`export PATH="$DIR${PATH:+:$PATH}"`,
+		}, "\n")
+
+		enrollArgs := buildEnrollArgs(relayURL, mtlsURL, caSHA, name, rawTok)
+		res.Command = prefix + "\n" + `"$BIN" ` + enrollArgs + ` && "$BIN" run)`
+		res.DaemonCommand = prefix + "\n" + `"$BIN" ` + enrollArgs + ` && "$BIN" service install)`
+		res.DownloadIncluded = true
+		res.Platforms = platforms
+	}
+
+	if len(winValid) > 0 {
+		sort.Slice(winValid, func(i, j int) bool {
+			return winValid[i].key < winValid[j].key
+		})
+
+		winPlatforms := make([]string, 0, len(winValid))
+		var switchLines strings.Builder
+		for _, v := range winValid {
+			winPlatforms = append(winPlatforms, v.key)
+			fmt.Fprintf(&switchLines, "    '%s' { '%s' }\n", v.key, v.sha256)
+		}
+
+		psPrefix := strings.Join([]string{
+			`& {`,
+			`  $ErrorActionPreference = 'Stop'`,
+			`  $arch = switch ($env:PROCESSOR_ARCHITECTURE) { 'ARM64' { 'arm64' } 'AMD64' { 'amd64' } default { [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString().ToLower() } }`,
+			`  $want = switch ("windows/$arch") {`,
+			strings.TrimSuffix(switchLines.String(), "\n"),
+			`    default { throw "Unsupported platform: windows/$arch" }`,
+			`  }`,
+			`  $dir = if ($env:VP_INSTALL_DIR) { $env:VP_INSTALL_DIR } else { Join-Path $env:LOCALAPPDATA 'Programs\vibe-planet' }`,
+			`  $bin = Join-Path $dir 'vibe-planet-agent.exe'`,
+			`  $url = ` + powerShellSingleQuote(downloadBase) + ` + "/api/v1/agents/releases/windows/$arch/download"`,
+			`  New-Item -ItemType Directory -Force -Path $dir | Out-Null`,
+			`  $tmp = Join-Path $dir (".vibe-planet-agent-" + [guid]::NewGuid().ToString('N') + ".exe")`,
+			`  try {`,
+			`    Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $tmp`,
+			`    $got = (Get-FileHash -Algorithm SHA256 -Path $tmp).Hash.ToLowerInvariant()`,
+			`    if ($got -ne $want) { throw "SHA-256 mismatch: got $got want $want" }`,
+			`    Move-Item -Force -Path $tmp -Destination $bin`,
+			`  } finally {`,
+			`    if (Test-Path -LiteralPath $tmp) { Remove-Item -Force -LiteralPath $tmp -ErrorAction SilentlyContinue }`,
+			`  }`,
+			`  if (-not (($env:Path -split ';') -contains $dir)) { $env:Path = "$dir;$env:Path" }`,
+		}, "\n")
+
+		psEnrollArgs := buildPowerShellEnrollArgs(relayURL, mtlsURL, caSHA, name, rawTok)
+		res.PowerShellCommand = psPrefix + "\n  & $bin " + psEnrollArgs + "\n  if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }\n  & $bin run\n}"
+		res.PowerShellDaemonCommand = psPrefix + "\n  & $bin " + psEnrollArgs + "\n  if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }\n  & $bin service install\n}"
+		res.PowerShellDownloadIncluded = true
+		res.WindowsPlatforms = winPlatforms
+	}
+
+	return res
+}
+
+func (s *Server) agentDownloadBaseURL() string {
+	if u := strings.TrimSpace(s.cfg.AgentRelayURL); u != "" {
+		return u
+	}
+	if u := strings.TrimSpace(s.cfg.BaseURL); u != "" {
+		return u
+	}
+	return strings.TrimSpace(s.cfg.MTLSPublicURL)
 }
 
 // handleCreateEnrollmentToken generates a one-time short-lived enrollment token and
@@ -97,17 +287,31 @@ func (s *Server) handleCreateEnrollmentToken(w http.ResponseWriter, r *http.Requ
 	}
 	caSHA := s.ca.FingerprintSHA256()
 
-	cmd, daemonCmd := buildEnrollmentCommands(relayURL, s.cfg.MTLSPublicURL, caSHA, name, rawTok)
+	var releases []agentdist.Release
+	if s.releases != nil {
+		releases = s.releases.List()
+	}
+	cmds := buildEnrollmentCommandsWithReleases(s.agentDownloadBaseURL(), relayURL, s.cfg.MTLSPublicURL, caSHA, name, rawTok, releases)
 
 	writeJSON(w, http.StatusCreated, map[string]any{
-		"enrollment":     rec,
-		"token":          rawTok,
-		"command":        cmd,
-		"daemon_command": daemonCmd,
-		"mtls_endpoint":  s.cfg.MTLSPublicURL,
-		"server_url":     relayURL,
-		"ca_sha256":      caSHA,
-		"ca_algorithm":   s.ca.AlgorithmName(),
+		"enrollment":                           rec,
+		"token":                                rawTok,
+		"command":                              cmds.Command,
+		"daemon_command":                       cmds.DaemonCommand,
+		"enroll_only_command":                  cmds.EnrollOnlyCommand,
+		"enroll_only_daemon_command":           cmds.EnrollOnlyDaemonCommand,
+		"download_included":                    cmds.DownloadIncluded,
+		"platforms":                            cmds.Platforms,
+		"powershell_command":                   cmds.PowerShellCommand,
+		"powershell_daemon_command":            cmds.PowerShellDaemonCommand,
+		"powershell_enroll_only_command":       cmds.PowerShellEnrollOnlyCommand,
+		"powershell_enroll_only_daemon_command": cmds.PowerShellEnrollOnlyDaemonCommand,
+		"powershell_download_included":         cmds.PowerShellDownloadIncluded,
+		"windows_platforms":                    cmds.WindowsPlatforms,
+		"mtls_endpoint":                        s.cfg.MTLSPublicURL,
+		"server_url":                           relayURL,
+		"ca_sha256":                            caSHA,
+		"ca_algorithm":                         s.ca.AlgorithmName(),
 	})
 }
 

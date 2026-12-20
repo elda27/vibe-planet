@@ -45,6 +45,19 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
+function deriveDaemonCommand(cmd: string): string {
+  if (/&&\s*vibe-planet-agent run\s*$/.test(cmd)) {
+    return cmd.replace(/&&\s*vibe-planet-agent run\s*$/, '&& vibe-planet-agent service install');
+  }
+  if (/&&\s*"\$BIN" run(\)?)\s*$/.test(cmd)) {
+    return cmd.replace(/&&\s*"\$BIN" run(\)?)\s*$/, '&& "$BIN" service install$1');
+  }
+  if (/\{\s*\.\\vibe-planet-agent\.exe run\s*\}\s*$/.test(cmd)) {
+    return cmd.replace(/\{\s*\.\\vibe-planet-agent\.exe run\s*\}\s*$/, '{ .\\vibe-planet-agent.exe service install }');
+  }
+  return cmd.replace(/&\s*\$bin run(\s*\}?)\s*$/, '& $bin service install$1');
+}
+
 export function AgentsPage({ agents, releases, serverVersion, authConfig, onRefresh, onOpenShell }: Props) {
   const [showEnroll, setShowEnroll] = useState(false);
   const [showReleases, setShowReleases] = useState(false);
@@ -54,8 +67,20 @@ export function AgentsPage({ agents, releases, serverVersion, authConfig, onRefr
     token: string;
     command: string;
     daemon_command?: string;
+    enroll_only_command?: string;
+    enroll_only_daemon_command?: string;
+    download_included?: boolean;
+    platforms?: string[];
+    powershell_command?: string;
+    powershell_daemon_command?: string;
+    powershell_enroll_only_command?: string;
+    powershell_enroll_only_daemon_command?: string;
+    powershell_download_included?: boolean;
+    windows_platforms?: string[];
     mtls_endpoint: string;
   } | null>(null);
+  const [enrollShell, setEnrollShell] = useState<'unix' | 'windows'>('unix');
+  const [includeBinaryDownload, setIncludeBinaryDownload] = useState(true);
   const [copiedKey, setCopiedKey] = useState<'foreground' | 'daemon' | null>(null);
   const [copiedReleaseKey, setCopiedReleaseKey] = useState<string | null>(null);
   const [notice, setNotice] = useState('');
@@ -163,6 +188,7 @@ export function AgentsPage({ agents, releases, serverVersion, authConfig, onRefr
         }),
       });
       setEnrollResult(res);
+      setIncludeBinaryDownload(Boolean(res.download_included));
     } catch (err: any) {
       showNotice(err.message, 'error');
     } finally {
@@ -328,10 +354,48 @@ export function AgentsPage({ agents, releases, serverVersion, authConfig, onRefr
     setTimeout(() => setCopiedKey((cur) => (cur === key ? null : cur)), 2000);
   };
 
-  const derivedDaemonCommand = enrollResult
-    ? enrollResult.daemon_command ||
-      enrollResult.command.replace(/&&\s*vibe-planet-agent run\s*$/, '&& vibe-planet-agent service install')
+  const hasPowerShellCommands = Boolean(
+    enrollResult?.powershell_command || enrollResult?.powershell_enroll_only_command
+  );
+  const isWindowsShell = enrollShell === 'windows' && hasPowerShellCommands;
+
+  const canToggleBinaryDownload = Boolean(
+    isWindowsShell
+      ? enrollResult?.powershell_download_included && enrollResult?.powershell_enroll_only_command
+      : enrollResult?.download_included && enrollResult?.enroll_only_command
+  );
+  const activeForegroundCommand = enrollResult
+    ? isWindowsShell
+      ? canToggleBinaryDownload && !includeBinaryDownload
+        ? enrollResult.powershell_enroll_only_command!
+        : enrollResult.powershell_command || enrollResult.powershell_enroll_only_command!
+      : canToggleBinaryDownload && !includeBinaryDownload
+        ? enrollResult.enroll_only_command!
+        : enrollResult.command
     : '';
+  const activeDaemonCommand = enrollResult
+    ? isWindowsShell
+      ? canToggleBinaryDownload && !includeBinaryDownload
+        ? enrollResult.powershell_enroll_only_daemon_command ||
+          deriveDaemonCommand(enrollResult.powershell_enroll_only_command!)
+        : enrollResult.powershell_daemon_command ||
+          deriveDaemonCommand(enrollResult.powershell_command || enrollResult.powershell_enroll_only_command!)
+      : canToggleBinaryDownload && !includeBinaryDownload
+        ? enrollResult.enroll_only_daemon_command || deriveDaemonCommand(enrollResult.enroll_only_command!)
+        : enrollResult.daemon_command || deriveDaemonCommand(enrollResult.command)
+    : '';
+  const isBundledDownloadActive = Boolean(
+    isWindowsShell
+      ? enrollResult?.powershell_download_included && (!canToggleBinaryDownload || includeBinaryDownload)
+      : enrollResult?.download_included && (!canToggleBinaryDownload || includeBinaryDownload)
+  );
+  const activePlatforms = isWindowsShell
+    ? enrollResult?.windows_platforms || []
+    : enrollResult?.platforms || [];
+  const activeInstallDirLabel = isWindowsShell ? '%LOCALAPPDATA%\\Programs\\vibe-planet' : '~/.local/bin';
+  const activeInstallBinLabel = isWindowsShell
+    ? '%LOCALAPPDATA%\\Programs\\vibe-planet\\vibe-planet-agent.exe'
+    : '~/.local/bin/vibe-planet-agent';
 
   const outdatedOnlineAgents = agents.filter((a) => a.status === 'online' && a.update_available);
 
@@ -452,6 +516,8 @@ export function AgentsPage({ agents, releases, serverVersion, authConfig, onRefr
           <button
             onClick={() => {
               setEnrollResult(null);
+              setEnrollShell('unix');
+              setIncludeBinaryDownload(true);
               setCopiedKey(null);
               setShowEnroll(true);
             }}
@@ -687,7 +753,7 @@ export function AgentsPage({ agents, releases, serverVersion, authConfig, onRefr
         <div className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4" onClick={() => setShowEnroll(false)}>
           <div
             onClick={(e) => e.stopPropagation()}
-            className={`w-full ${enrollResult ? 'max-w-3xl' : 'max-w-xl'} bg-slate-900 border border-slate-700 rounded-2xl p-6 space-y-4`}
+            className={`w-full ${enrollResult ? 'max-w-4xl' : 'max-w-xl'} max-h-[90vh] overflow-y-auto bg-slate-900 border border-slate-700 rounded-2xl p-6 space-y-4`}
           >
             <div className="flex items-center justify-between">
               <h3 className="text-base font-semibold text-white">Pair New Agent (Zero-Friction mTLS)</h3>
@@ -699,13 +765,16 @@ export function AgentsPage({ agents, releases, serverVersion, authConfig, onRefr
             {!enrollResult ? (
               <form onSubmit={handleGenerateToken} className="space-y-3">
                 <p className="text-xs text-slate-400">
-                  A single-use 15-minute enrollment token will be issued for your user account. The agent will generate
-                  its private key locally, request an X.509 client certificate bound to your SPIFFE identity, and handle
-                  all future renewals and binary updates automatically.
+                  A single-use 15-minute enrollment token will be issued for your user account. The generated command
+                  automatically downloads and SHA-256 verifies <span className="font-mono text-slate-300">vibe-planet-agent</span>,
+                  generates its private key locally, requests an X.509 client certificate bound to your SPIFFE identity,
+                  and handles all future renewals and binary updates automatically.
                 </p>
                 {releases.length > 0 && (
                   <div className="p-2.5 rounded-lg bg-slate-950/70 border border-slate-800 space-y-1.5">
-                    <div className="text-[11px] text-slate-300 font-medium">Download Agent Binary from Server:</div>
+                    <div className="text-[11px] text-slate-300 font-medium">
+                      Manual Binary Download (optional — auto-download is bundled in the pairing command):
+                    </div>
                     <div className="flex flex-wrap gap-1.5">
                       {releases.map((rel) => (
                         <a
@@ -756,9 +825,87 @@ export function AgentsPage({ agents, releases, serverVersion, authConfig, onRefr
             ) : (
               <div className="space-y-3">
                 <div className="p-3 rounded-lg bg-emerald-500/10 border border-emerald-500/30 text-emerald-200 text-xs">
-                  One-time enrollment token generated! Choose either foreground or daemon (OS service) mode and run it
-                  on your machine — certificates are issued and rotated automatically:
+                  {isBundledDownloadActive ? (
+                    <>
+                      One-time enrollment token generated! Each command automatically detects OS/Arch, downloads &amp;
+                      SHA-256 verifies{' '}
+                      <span className="font-mono text-emerald-100">
+                        {isWindowsShell ? 'vibe-planet-agent.exe' : 'vibe-planet-agent'}
+                      </span>{' '}
+                      into <span className="font-mono text-emerald-100">{activeInstallDirLabel}</span>, then enrolls and
+                      starts it:
+                    </>
+                  ) : (
+                    <>
+                      One-time enrollment token generated! Choose either foreground or daemon (OS service) mode and run it
+                      on your machine — certificates are issued and rotated automatically:
+                    </>
+                  )}
                 </div>
+                {hasPowerShellCommands && (
+                  <div className="inline-flex items-center rounded-lg bg-slate-950 border border-slate-800 p-0.5 text-xs">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEnrollShell('unix');
+                        setCopiedKey(null);
+                      }}
+                      className={`px-3 py-1 rounded-md font-medium transition ${
+                        !isWindowsShell
+                          ? 'bg-indigo-600 text-white'
+                          : 'text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      Linux / macOS
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEnrollShell('windows');
+                        setCopiedKey(null);
+                      }}
+                      className={`px-3 py-1 rounded-md font-medium transition ${
+                        isWindowsShell
+                          ? 'bg-indigo-600 text-white'
+                          : 'text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      Windows (PowerShell)
+                    </button>
+                  </div>
+                )}
+                {canToggleBinaryDownload && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-xl bg-slate-950/70 border border-slate-800 text-xs">
+                    <label className="inline-flex items-center gap-2 cursor-pointer text-slate-200 select-none">
+                      <input
+                        type="checkbox"
+                        checked={includeBinaryDownload}
+                        onChange={(e) => {
+                          setIncludeBinaryDownload(e.target.checked);
+                          setCopiedKey(null);
+                        }}
+                        className="rounded border-slate-600 bg-slate-900 text-indigo-500 focus:ring-indigo-500"
+                      />
+                      <span className="font-medium">Include binary download &amp; SHA-256 verify</span>
+                      <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 font-mono">
+                        {activeInstallDirLabel}
+                      </span>
+                    </label>
+                    {activePlatforms.length > 0 && (
+                      <div className="flex flex-wrap items-center gap-1 text-[10px] text-slate-400 font-mono">
+                        <span>Auto OS/Arch:</span>
+                        {activePlatforms.map((plat) => (
+                          <span
+                            key={plat}
+                            className="px-1.5 py-0.5 rounded bg-slate-800/80 border border-slate-700 text-slate-300"
+                          >
+                            {plat}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                   <div
                     data-testid="enroll-command-foreground"
@@ -776,7 +923,7 @@ export function AgentsPage({ agents, releases, serverVersion, authConfig, onRefr
                       </div>
                       <button
                         type="button"
-                        onClick={() => copyCommand('foreground', enrollResult.command)}
+                        onClick={() => copyCommand('foreground', activeForegroundCommand)}
                         className="shrink-0 inline-flex items-center gap-1 px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 text-[11px]"
                         aria-label="Copy foreground command"
                         title="Copy foreground command"
@@ -789,8 +936,8 @@ export function AgentsPage({ agents, releases, serverVersion, authConfig, onRefr
                         <span>{copiedKey === 'foreground' ? 'Copied' : 'Copy'}</span>
                       </button>
                     </div>
-                    <pre className="flex-1 p-2.5 rounded-lg bg-slate-950 border border-slate-800/80 text-[11px] font-mono text-indigo-200 overflow-x-auto whitespace-pre-wrap break-all">
-                      {enrollResult.command}
+                    <pre className="flex-1 max-h-64 overflow-y-auto p-2.5 rounded-lg bg-slate-950 border border-slate-800/80 text-[11px] font-mono text-indigo-200 overflow-x-auto whitespace-pre-wrap break-all">
+                      {activeForegroundCommand}
                     </pre>
                   </div>
 
@@ -808,13 +955,14 @@ export function AgentsPage({ agents, releases, serverVersion, authConfig, onRefr
                           </span>
                         </div>
                         <p className="text-[11px] text-slate-400 mt-0.5">
-                          Installs &amp; starts via <span className="font-mono text-slate-300">systemd</span> (Linux) or{' '}
-                          <span className="font-mono text-slate-300">launchd</span> (macOS).
+                          Installs &amp; starts via <span className="font-mono text-slate-300">systemd</span> (Linux),{' '}
+                          <span className="font-mono text-slate-300">launchd</span> (macOS), or{' '}
+                          <span className="font-mono text-slate-300">Task Scheduler</span> (Windows).
                         </p>
                       </div>
                       <button
                         type="button"
-                        onClick={() => copyCommand('daemon', derivedDaemonCommand)}
+                        onClick={() => copyCommand('daemon', activeDaemonCommand)}
                         className="shrink-0 inline-flex items-center gap-1 px-2 py-1 rounded bg-indigo-600 hover:bg-indigo-500 text-white text-[11px]"
                         aria-label="Copy daemon command"
                         title="Copy daemon command"
@@ -827,17 +975,28 @@ export function AgentsPage({ agents, releases, serverVersion, authConfig, onRefr
                         <span>{copiedKey === 'daemon' ? 'Copied' : 'Copy'}</span>
                       </button>
                     </div>
-                    <pre className="flex-1 p-2.5 rounded-lg bg-slate-950 border border-indigo-500/30 text-[11px] font-mono text-indigo-200 overflow-x-auto whitespace-pre-wrap break-all">
-                      {derivedDaemonCommand}
+                    <pre className="flex-1 max-h-64 overflow-y-auto p-2.5 rounded-lg bg-slate-950 border border-indigo-500/30 text-[11px] font-mono text-indigo-200 overflow-x-auto whitespace-pre-wrap break-all">
+                      {activeDaemonCommand}
                     </pre>
                     <div className="text-[10px] text-slate-400">
-                      Manage later: <span className="font-mono text-slate-300">vibe-planet-agent service status | stop | uninstall</span>
+                      Manage later:{' '}
+                      <span className="font-mono text-slate-300">
+                        {isWindowsShell ? 'vibe-planet-agent.exe' : 'vibe-planet-agent'} service status | stop | uninstall
+                      </span>
                     </div>
                   </div>
                 </div>
-                <div className="text-[11px] text-slate-400">
-                  Direct mTLS endpoint: <span className="font-mono text-slate-200">{enrollResult.mtls_endpoint}</span>{' '}
-                  (automatically falls back to Cloudflare HTTPS X.509 Proof-of-Possession when outside LAN).
+                <div className="text-[11px] text-slate-400 space-y-1">
+                  {isBundledDownloadActive && (
+                    <div>
+                      Installs binary to <span className="font-mono text-slate-200">{activeInstallBinLabel}</span>{' '}
+                      (override directory with <span className="font-mono text-slate-200">VP_INSTALL_DIR</span>).
+                    </div>
+                  )}
+                  <div>
+                    Direct mTLS endpoint: <span className="font-mono text-slate-200">{enrollResult.mtls_endpoint}</span>{' '}
+                    (automatically falls back to Cloudflare HTTPS X.509 Proof-of-Possession when outside LAN).
+                  </div>
                 </div>
                 <div className="flex justify-end">
                   <button
