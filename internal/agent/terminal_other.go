@@ -1,12 +1,9 @@
-//go:build !unix
+//go:build !unix && !windows
 
 package agent
 
-import "os/exec"
+import "errors"
 
-func killPTYProcessGroup(cmd *exec.Cmd) {
-	if cmd == nil || cmd.Process == nil {
-		return
-	}
-	_ = cmd.Process.Kill()
+func startPTYProcess(workDir, bin string, args, env []string, cols, rows uint16) (ptyBackend, error) {
+	return nil, errors.New("interactive PTY is not supported on this operating system")
 }

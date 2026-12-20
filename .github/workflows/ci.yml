@@ -18,6 +18,12 @@ jobs:
           go-version: '1.27.x'
           cache: true
       - run: go test -race -v ./...
+      - name: Verify Windows agent cross-compilation and vet
+        run: |
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -buildvcs=false ./cmd/vibe-planet-agent
+          CGO_ENABLED=0 GOOS=windows GOARCH=arm64 go build -buildvcs=false ./cmd/vibe-planet-agent
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go vet ./cmd/vibe-planet-agent/... ./internal/agent/... ./internal/agentdist/...
+          rm -f vibe-planet-agent.exe
       - name: Verify OWASP/ASVS coverage matrix sync
         run: ./.agents/skills/owasp-security-coverage/scripts/owasp-cov.sh check
 
@@ -66,6 +72,8 @@ jobs:
           CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -buildvcs=false -trimpath -o artifacts/release/vibe-planet-cli-linux-amd64 ./cmd/vibe-planet-cli
           CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -buildvcs=false -trimpath -o artifacts/release/vibe-planet-agent-linux-amd64 ./cmd/vibe-planet-agent
           CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -buildvcs=false -trimpath -o artifacts/release/vibe-planet-agent-linux-arm64 ./cmd/vibe-planet-agent
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -buildvcs=false -trimpath -o artifacts/release/vibe-planet-agent-windows-amd64.exe ./cmd/vibe-planet-agent
+          CGO_ENABLED=0 GOOS=windows GOARCH=arm64 go build -buildvcs=false -trimpath -o artifacts/release/vibe-planet-agent-windows-arm64.exe ./cmd/vibe-planet-agent
           (cd artifacts/release && sha256sum * > SHA256SUMS)
           cat artifacts/release/SHA256SUMS
 

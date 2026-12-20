@@ -265,6 +265,7 @@ func discoverAgyModels(ctx context.Context) ([]hub.ProviderModel, error) {
 	}
 	cmd := exec.CommandContext(ctx, bin, "models")
 	cmd.Env = SanitizedEnv("")
+	hideSubprocessWindow(cmd)
 	var stdout bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = io.Discard
@@ -281,6 +282,7 @@ func discoverCodexModels(ctx context.Context) ([]hub.ProviderModel, error) {
 	}
 	cmd := exec.CommandContext(ctx, bin, "app-server")
 	cmd.Env = SanitizedEnv("")
+	hideSubprocessWindow(cmd)
 
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -424,6 +426,7 @@ func discoverClaudeModels(ctx context.Context) ([]hub.ProviderModel, error) {
 		"--verbose",
 	)
 	cmd.Env = SanitizedEnv("")
+	hideSubprocessWindow(cmd)
 
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -584,6 +587,7 @@ func discoverOpenCodeModels(ctx context.Context) ([]hub.ProviderModel, error) {
 	}
 	cmd := exec.CommandContext(ctx, bin, "models")
 	cmd.Env = SanitizedEnv("")
+	hideSubprocessWindow(cmd)
 	var stdout bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = io.Discard
@@ -625,6 +629,7 @@ func discoverCopilotModelsViaACP(ctx context.Context, bin string) ([]hub.Provide
 	cmd := exec.CommandContext(ctx, bin, "--acp", "--stdio")
 	cmd.Dir = workDir
 	cmd.Env = SanitizedEnv(workDir)
+	hideSubprocessWindow(cmd)
 
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -786,6 +791,7 @@ func parseCopilotHelpModelsOutput(raw string) []hub.ProviderModel {
 func discoverCopilotModelsFromHelp(ctx context.Context, bin string) ([]hub.ProviderModel, error) {
 	cmd := exec.CommandContext(ctx, bin, "--help")
 	cmd.Env = SanitizedEnv("")
+	hideSubprocessWindow(cmd)
 	var stdout bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stdout

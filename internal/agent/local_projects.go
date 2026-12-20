@@ -837,8 +837,9 @@ func normalizeCandidateDir(home, raw string) string {
 	}
 	if p == "~" {
 		p = home
-	} else if strings.HasPrefix(p, "~/") {
-		p = filepath.Join(home, strings.TrimPrefix(p, "~/"))
+	} else if strings.HasPrefix(p, "~/") || strings.HasPrefix(p, `~\`) {
+		rest := strings.ReplaceAll(p[2:], `\`, "/")
+		p = filepath.Join(home, filepath.FromSlash(rest))
 	}
 	if !filepath.IsAbs(p) {
 		return ""

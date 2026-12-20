@@ -203,6 +203,7 @@ func discoverClaudeCommands(ctx context.Context, workDir string) ([]hub.Provider
 		cmd.Dir = workDir
 	}
 	cmd.Env = SanitizedEnv(workDir)
+	hideSubprocessWindow(cmd)
 
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -345,6 +346,7 @@ func discoverAgyCommands(ctx context.Context, workDir string) ([]hub.ProviderCom
 		cmd.Dir = workDir
 	}
 	cmd.Env = SanitizedEnv(workDir)
+	hideSubprocessWindow(cmd)
 
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -486,6 +488,7 @@ func discoverCopilotCommands(ctx context.Context, workDir string) ([]hub.Provide
 		cmd.Dir = workDir
 	}
 	cmd.Env = SanitizedEnv(workDir)
+	hideSubprocessWindow(cmd)
 
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -623,6 +626,7 @@ func discoverCodexSkills(ctx context.Context, workDir string) ([]hub.ProviderCom
 		cmd.Dir = workDir
 	}
 	cmd.Env = SanitizedEnv(workDir)
+	hideSubprocessWindow(cmd)
 
 	stdin, err := cmd.StdinPipe()
 	if err != nil {

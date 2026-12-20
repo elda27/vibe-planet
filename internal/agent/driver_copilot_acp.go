@@ -256,6 +256,7 @@ func runCopilotACP(ctx context.Context, ds *driverSession, resolvedBin string) e
 	cmd := exec.Command(resolvedBin, args...)
 	cmd.Dir = ds.workDir
 	cmd.Env = SanitizedEnv(ds.workDir)
+	hideSubprocessWindow(cmd)
 
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -697,6 +698,7 @@ func runCopilotHeadlessJSONL(ctx context.Context, ds *driverSession, resolvedBin
 	cmd := exec.CommandContext(ctx, resolvedBin, args...)
 	cmd.Dir = ds.workDir
 	cmd.Env = SanitizedEnv(ds.workDir)
+	hideSubprocessWindow(cmd)
 
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
@@ -820,6 +822,7 @@ func runCopilotLegacyGH(ctx context.Context, ds *driverSession, ghBin string) {
 	cmd := exec.CommandContext(ctx, ghBin, args...)
 	cmd.Dir = ds.workDir
 	cmd.Env = SanitizedEnv(ds.workDir)
+	hideSubprocessWindow(cmd)
 
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {

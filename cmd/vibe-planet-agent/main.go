@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"syscall"
@@ -66,7 +67,20 @@ func main() {
 		roots := fs.String("roots", os.Getenv("VP_ALLOWED_ROOTS"), "Extra comma-separated allowed root directories")
 		wtMode := fs.String("worktree-mode", os.Getenv("VP_WORKTREE_MODE"), "Default git worktree location mode (managed|repo_dotdir|sibling|custom)")
 		wtDir := fs.String("worktree-dir", os.Getenv("VP_WORKTREE_DIR"), "Custom base directory when --worktree-mode=custom")
+		logFile := fs.String("log-file", "", "Optional log file path for background daemon output")
 		_ = fs.Parse(os.Args[2:])
+
+		if strings.TrimSpace(*logFile) != "" {
+			f, closeLog, err := openRunLogFile(*logFile)
+			if err != nil {
+				slog.Error("open log file failed", "path", *logFile, "err", err)
+				os.Exit(1)
+			}
+			defer closeLog()
+			slog.SetDefault(slog.New(slog.NewTextHandler(f, &slog.HandlerOptions{Level: slog.LevelInfo})))
+		}
+
+		agent.CleanupStaleUpdateFiles()
 
 		d := agent.NewDaemon(*stateDir, splitCSV(*roots))
 		if strings.TrimSpace(*wtMode) != "" || strings.TrimSpace(*wtDir) != "" {
@@ -184,6 +198,8 @@ func runServiceCommand(ctx context.Context, args []string) {
 			fmt.Printf("  Logs:         journalctl --user -u %s -f\n", res.ServiceName)
 		} else if res.Manager == "launchd" {
 			fmt.Printf("  Logs:         tail -f %s/agent.log\n", res.StateDir)
+		} else if res.Manager == "task-scheduler" {
+			fmt.Printf("  Logs:         Get-Content -Path %q -Wait\n", filepath.Join(res.StateDir, "agent.log"))
 		}
 
 	case "uninstall":
@@ -247,6 +263,21 @@ func runServiceCommand(ctx context.Context, args []string) {
 		fmt.Fprintf(os.Stderr, "Unknown service subcommand %q\nUsage: vibe-planet-agent service <install|uninstall|start|stop|restart|status> [flags]\n", sub)
 		os.Exit(1)
 	}
+}
+
+func openRunLogFile(path string) (*os.File, func(), error) {
+	cleaned := filepath.Clean(strings.TrimSpace(path))
+	if cleaned == "" || cleaned == "." {
+		return nil, nil, fmt.Errorf("log file path is empty")
+	}
+	if err := os.MkdirAll(filepath.Dir(cleaned), 0o700); err != nil {
+		return nil, nil, err
+	}
+	f, err := os.OpenFile(cleaned, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		return nil, nil, err
+	}
+	return f, func() { _ = f.Close() }, nil
 }
 
 func splitCSV(v string) []string {

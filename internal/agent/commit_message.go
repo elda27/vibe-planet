@@ -338,6 +338,7 @@ func invokeProviderForCommitMessage(ctx context.Context, provider, repoRoot, pro
 		)
 		cmd.Dir = repoRoot
 		cmd.Env = SanitizedEnv(repoRoot)
+		hideSubprocessWindow(cmd)
 		cmd.Stdin = strings.NewReader(prompt)
 		var stdout, stderr bytes.Buffer
 		cmd.Stdout = &stdout
@@ -369,6 +370,7 @@ func invokeProviderForCommitMessage(ctx context.Context, provider, repoRoot, pro
 		)
 		cmd.Dir = repoRoot
 		cmd.Env = SanitizedEnv(repoRoot)
+		hideSubprocessWindow(cmd)
 		cmd.Stdin = strings.NewReader(prompt)
 		var stdout, stderr bytes.Buffer
 		cmd.Stdout = &stdout
@@ -391,6 +393,7 @@ func invokeProviderForCommitMessage(ctx context.Context, provider, repoRoot, pro
 		)
 		cmd.Dir = repoRoot
 		cmd.Env = SanitizedEnv(repoRoot)
+		hideSubprocessWindow(cmd)
 		var stdout, stderr bytes.Buffer
 		cmd.Stdout = &stdout
 		cmd.Stderr = &stderr
@@ -403,6 +406,7 @@ func invokeProviderForCommitMessage(ctx context.Context, provider, repoRoot, pro
 		cmd := exec.CommandContext(ctx, bin, "-p", prompt)
 		cmd.Dir = repoRoot
 		cmd.Env = SanitizedEnv(repoRoot)
+		hideSubprocessWindow(cmd)
 		var stdout, stderr bytes.Buffer
 		cmd.Stdout = &stdout
 		cmd.Stderr = &stderr
@@ -415,6 +419,7 @@ func invokeProviderForCommitMessage(ctx context.Context, provider, repoRoot, pro
 		cmd := exec.CommandContext(ctx, bin, "-p", prompt)
 		cmd.Dir = repoRoot
 		cmd.Env = SanitizedEnv(repoRoot)
+		hideSubprocessWindow(cmd)
 		var stdout, stderr bytes.Buffer
 		cmd.Stdout = &stdout
 		cmd.Stderr = &stderr
@@ -427,6 +432,7 @@ func invokeProviderForCommitMessage(ctx context.Context, provider, repoRoot, pro
 		cmd := exec.CommandContext(ctx, bin, "run", "--", prompt)
 		cmd.Dir = repoRoot
 		cmd.Env = SanitizedEnv(repoRoot)
+		hideSubprocessWindow(cmd)
 		var stdout, stderr bytes.Buffer
 		cmd.Stdout = &stdout
 		cmd.Stderr = &stderr

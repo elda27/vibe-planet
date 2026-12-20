@@ -79,3 +79,47 @@ func TestCatalogDiscoveryAndCacheInvalidation(t *testing.T) {
 		t.Fatalf("expected ErrReleaseNotFound, got %v", err)
 	}
 }
+
+func TestCatalogDiscoversWindowsExecutables(t *testing.T) {
+	dir := t.TempDir()
+
+	winAmd64 := []byte("fake-windows-amd64-exe")
+	winArm64 := []byte("fake-windows-arm64-exe")
+
+	if err := os.WriteFile(filepath.Join(dir, "vibe-planet-agent-windows-amd64.exe"), winAmd64, 0o644); err != nil {
+		t.Fatalf("write win amd64: %v", err)
+	}
+	nestedArm64 := filepath.Join(dir, "windows", "arm64")
+	if err := os.MkdirAll(nestedArm64, 0o755); err != nil {
+		t.Fatalf("mkdir nested arm64: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(nestedArm64, "vibe-planet-agent.exe"), winArm64, 0o644); err != nil {
+		t.Fatalf("write win arm64: %v", err)
+	}
+	// Non-windows binary with .exe suffix must be ignored
+	if err := os.WriteFile(filepath.Join(dir, "vibe-planet-agent-linux-amd64.exe"), []byte("bad"), 0o644); err != nil {
+		t.Fatalf("write invalid linux exe: %v", err)
+	}
+
+	cat := NewCatalogForDir(dir, "1.3.0-pq")
+	list := cat.List()
+	if len(list) != 2 {
+		t.Fatalf("expected 2 windows releases, got %d: %+v", len(list), list)
+	}
+
+	relAmd64, err := cat.Get("windows", "amd64")
+	if err != nil {
+		t.Fatalf("Get windows/amd64: %v", err)
+	}
+	if relAmd64.Filename != "vibe-planet-agent-windows-amd64.exe" {
+		t.Fatalf("amd64 Filename = %q", relAmd64.Filename)
+	}
+
+	relArm64, err := cat.Get("windows", "arm64")
+	if err != nil {
+		t.Fatalf("Get windows/arm64: %v", err)
+	}
+	if relArm64.Filename != "vibe-planet-agent-windows-arm64.exe" {
+		t.Fatalf("arm64 Filename = %q", relArm64.Filename)
+	}
+}

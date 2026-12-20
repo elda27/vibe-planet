@@ -19,12 +19,13 @@ const (
 )
 
 func expandTildePath(p string) string {
-	if p == "~" || strings.HasPrefix(p, "~/") {
+	if p == "~" || strings.HasPrefix(p, "~/") || strings.HasPrefix(p, `~\`) {
 		if home, err := os.UserHomeDir(); err == nil && home != "" {
 			if p == "~" {
 				return home
 			}
-			return filepath.Join(home, strings.TrimPrefix(p, "~/"))
+			rest := strings.ReplaceAll(p[2:], `\`, "/")
+			return filepath.Join(home, filepath.FromSlash(rest))
 		}
 	}
 	return p
@@ -94,10 +95,14 @@ func (d *Daemon) BrowseDir(p hub.BrowseDirParams) (hub.BrowseDirResult, error) {
 	}
 
 	if targetDir == "" {
-		// Fall back to parent directory with prefix matching when user is typing a path
-		cleaned := strings.TrimRight(req, string(filepath.Separator))
+		// Fall back to parent directory with prefix matching when user is typing a path.
+		// Preserve Windows drive roots (e.g. "C:\") without stripping the root separator into "C:".
+		vol := filepath.VolumeName(req)
+		cleaned := strings.TrimRight(req, `/\`)
 		if cleaned == "" {
 			cleaned = string(filepath.Separator)
+		} else if vol != "" && cleaned == vol {
+			cleaned = vol + string(filepath.Separator)
 		}
 		parent := filepath.Dir(cleaned)
 		base := filepath.Base(cleaned)
@@ -105,7 +110,7 @@ func (d *Daemon) BrowseDir(p hub.BrowseDirParams) (hub.BrowseDirResult, error) {
 			if info, serr := os.Stat(validatedParent); serr == nil && info.IsDir() {
 				targetDir = validatedParent
 				exists = false
-				if base != "." && base != string(filepath.Separator) {
+				if base != "." && base != string(filepath.Separator) && base != "/" && base != `\` {
 					filterPrefix = base
 				}
 			}

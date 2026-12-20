@@ -27,6 +27,7 @@ func runGit(ctx context.Context, dir string, args ...string) (string, error) {
 	cmd := exec.CommandContext(ctx, "git", args...)
 	cmd.Dir = dir
 	cmd.Env = append(SanitizedEnv(dir), "GIT_TERMINAL_PROMPT=0")
+	hideSubprocessWindow(cmd)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -156,9 +157,11 @@ func (d *Daemon) CreateWorktree(ctx context.Context, p hub.CreateWorktreeParams)
 
 	var setupOut string
 	if strings.TrimSpace(p.SetupScript) != "" {
-		cmd := exec.CommandContext(ctx, "sh", "-c", p.SetupScript)
+		shBin, shArgs, _ := buildShellExecCommand(p.SetupScript)
+		cmd := exec.CommandContext(ctx, shBin, shArgs...)
 		cmd.Dir = wtPath
 		cmd.Env = SanitizedEnv(wtPath)
+		hideSubprocessWindow(cmd)
 		out, err := cmd.CombinedOutput()
 		setupOut = string(out)
 		if err != nil {
@@ -370,10 +373,10 @@ func (d *Daemon) isProtectedAgentStatePath(evalTarget string) bool {
 		return false
 	}
 	// Inside stateDir: allow ONLY worktrees/... and repos/...
-	if rel == "worktrees" || strings.HasPrefix(rel, "worktrees"+string(filepath.Separator)) {
+	if relHasSubdirForOS(rel, "worktrees") {
 		return false
 	}
-	if rel == "repos" || strings.HasPrefix(rel, "repos"+string(filepath.Separator)) {
+	if relHasSubdirForOS(rel, "repos") {
 		return false
 	}
 	return true

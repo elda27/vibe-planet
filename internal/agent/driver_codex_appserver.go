@@ -31,6 +31,7 @@ func (r *SessionRunner) runCodexDriver(ctx context.Context, ds *driverSession) {
 	cmd := exec.CommandContext(ctx, resolvedBin, "app-server")
 	cmd.Dir = ds.workDir
 	cmd.Env = SanitizedEnv(ds.workDir)
+	hideSubprocessWindow(cmd)
 
 	stdin, err := cmd.StdinPipe()
 	if err != nil {

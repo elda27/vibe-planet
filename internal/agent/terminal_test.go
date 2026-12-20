@@ -3,10 +3,10 @@ package agent
 import (
 	"encoding/base64"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"testing"
 	"time"
 
@@ -100,6 +100,9 @@ func TestTerminalManagerConcurrencyLimitIdleTimeoutAndProcessGroupCleanup(t *tes
 	})
 
 	t.Run("terminates entire PTY process group on Close preventing orphan children", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("POSIX shell process group probe requires unix")
+		}
 		var mu sync.Mutex
 		var outBuf strings.Builder
 		gotChildPID := make(chan int, 1)
@@ -142,12 +145,12 @@ func TestTerminalManagerConcurrencyLimitIdleTimeoutAndProcessGroupCleanup(t *tes
 
 		deadline := time.Now().Add(2 * time.Second)
 		for time.Now().Before(deadline) {
-			if err := syscall.Kill(childPID, 0); err != nil {
+			if !testIsProcessAlive(childPID) {
 				return // Child process is dead/reaped!
 			}
 			time.Sleep(25 * time.Millisecond)
 		}
-		_ = syscall.Kill(childPID, syscall.SIGKILL)
+		testForceKillPID(childPID)
 		t.Fatalf("background child process %d survived PTY Close (orphan shell leak)", childPID)
 	})
 }
@@ -223,7 +226,7 @@ func TestTerminalManagerReplayBufferAndAttach(t *testing.T) {
 		}
 		if err := tm.Input(hub.TerminalInputParams{
 			TerminalID: "reattach-1",
-			DataB64:    base64.StdEncoding.EncodeToString([]byte("echo FIRST_MARKER\n")),
+			DataB64:    base64.StdEncoding.EncodeToString([]byte("printf '%s_%s\\n' FIRST MARKER\n")),
 		}); err != nil {
 			t.Fatalf("input first: %v", err)
 		}
@@ -271,7 +274,7 @@ func TestTerminalManagerReplayBufferAndAttach(t *testing.T) {
 		// 2. Produce more output and attach incrementally from res1.Seq
 		if err := tm.Input(hub.TerminalInputParams{
 			TerminalID: "reattach-1",
-			DataB64:    base64.StdEncoding.EncodeToString([]byte("echo SECOND_MARKER\n")),
+			DataB64:    base64.StdEncoding.EncodeToString([]byte("printf '%s_%s\\n' SECOND MARKER\n")),
 		}); err != nil {
 			t.Fatalf("input second: %v", err)
 		}

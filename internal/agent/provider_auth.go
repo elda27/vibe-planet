@@ -61,10 +61,11 @@ func HeadlessLoginEnv(workDir string) []string {
 	base := SanitizedEnv(workDir)
 	out := make([]string, 0, len(base)+2)
 	for _, kv := range base {
-		if strings.HasPrefix(kv, "DISPLAY=") ||
-			strings.HasPrefix(kv, "WAYLAND_DISPLAY=") ||
-			strings.HasPrefix(kv, "BROWSER=") ||
-			strings.HasPrefix(kv, "NO_BROWSER=") {
+		upper := strings.ToUpper(kv)
+		if strings.HasPrefix(upper, "DISPLAY=") ||
+			strings.HasPrefix(upper, "WAYLAND_DISPLAY=") ||
+			strings.HasPrefix(upper, "BROWSER=") ||
+			strings.HasPrefix(upper, "NO_BROWSER=") {
 			continue
 		}
 		out = append(out, kv)

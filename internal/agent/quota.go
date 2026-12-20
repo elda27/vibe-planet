@@ -295,6 +295,7 @@ func fetchAgyQuota(ctx context.Context) (hub.ProviderQuotaResult, error) {
 	}
 	cmd := exec.CommandContext(ctx, bin, "usage", "--json")
 	cmd.Env = SanitizedEnv("")
+	hideSubprocessWindow(cmd)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -515,6 +516,7 @@ func fetchCodexQuota(ctx context.Context) (hub.ProviderQuotaResult, error) {
 	}
 	cmd := exec.CommandContext(ctx, bin, "app-server")
 	cmd.Env = SanitizedEnv("")
+	hideSubprocessWindow(cmd)
 
 	stdin, err := cmd.StdinPipe()
 	if err != nil {

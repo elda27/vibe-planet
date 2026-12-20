@@ -10,6 +10,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"time"
@@ -56,13 +57,24 @@ func (d *Daemon) GetLocalHistory(p hub.GetLocalHistoryParams) (hub.LocalHistoryD
 }
 
 func providerHistoryRoots(home string) []localHistoryRoot {
+	opencodeDir := filepath.Join(home, ".local", "share", "opencode", "storage")
+	if runtime.GOOS == "windows" {
+		if _, err := os.Stat(opencodeDir); err != nil {
+			if localAppData := strings.TrimSpace(os.Getenv("LOCALAPPDATA")); localAppData != "" {
+				alt := filepath.Join(localAppData, "opencode", "storage")
+				if _, aerr := os.Stat(alt); aerr == nil {
+					opencodeDir = alt
+				}
+			}
+		}
+	}
 	return []localHistoryRoot{
 		{provider: "agy", baseDir: filepath.Join(home, ".gemini")},
 		{provider: "claude", baseDir: filepath.Join(home, ".claude", "projects")},
 		{provider: "codex", baseDir: filepath.Join(home, ".codex", "sessions")},
 		{provider: "copilot", baseDir: filepath.Join(home, ".copilot", "session-state")},
 		{provider: "gemini", baseDir: filepath.Join(home, ".gemini", "tmp")},
-		{provider: "opencode", baseDir: filepath.Join(home, ".local", "share", "opencode", "storage")},
+		{provider: "opencode", baseDir: opencodeDir},
 	}
 }
 

@@ -5,13 +5,41 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 )
 
-// ResolveSafePath resolves relPath strictly inside rootDir, blocking symlink escapes and ".." traversal.
+func hasWindowsDrivePrefix(p string) bool {
+	return len(p) >= 2 && ((p[0] >= 'a' && p[0] <= 'z') || (p[0] >= 'A' && p[0] <= 'Z')) && p[1] == ':'
+}
+
+func pathEqualForOS(a, b string) bool {
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(filepath.Clean(a), filepath.Clean(b))
+	}
+	return filepath.Clean(a) == filepath.Clean(b)
+}
+
+func relHasSubdirForOS(rel, subdir string) bool {
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(rel, subdir) ||
+			(len(rel) > len(subdir) && strings.EqualFold(rel[:len(subdir)], subdir) && (rel[len(subdir)] == filepath.Separator || rel[len(subdir)] == '/'))
+	}
+	return rel == subdir || strings.HasPrefix(rel, subdir+string(filepath.Separator))
+}
+
+// ResolveSafePath resolves relPath strictly inside rootDir, blocking symlink escapes,
+// Windows drive/UNC escapes, and ".." traversal.
 func ResolveSafePath(rootDir, relPath string) (string, error) {
 	if rootDir == "" {
 		return "", errors.New("workspace root is empty")
+	}
+	if strings.ContainsRune(relPath, 0) {
+		return "", errors.New("invalid NUL byte in path")
+	}
+	// Reject Windows drive-letter paths (e.g. C:\..., C:foo) and UNC paths (\\host\share, //host/share).
+	if hasWindowsDrivePrefix(relPath) || strings.HasPrefix(relPath, `\\`) || strings.HasPrefix(relPath, "//") {
+		return "", errors.New("path escapes workspace boundary")
 	}
 	absRoot, err := filepath.Abs(rootDir)
 	if err != nil {
@@ -22,9 +50,14 @@ func ResolveSafePath(rootDir, relPath string) (string, error) {
 		evalRoot = absRoot
 	}
 
-	cleaned := filepath.Clean(strings.TrimPrefix(relPath, "/"))
+	normalized := strings.ReplaceAll(relPath, `\`, "/")
+	normalized = strings.TrimLeft(normalized, "/")
+	cleaned := filepath.Clean(filepath.FromSlash(normalized))
 	if cleaned == "." || cleaned == "" {
 		return evalRoot, nil
+	}
+	if cleaned == ".." || strings.HasPrefix(cleaned, ".."+string(filepath.Separator)) {
+		return "", errors.New("path escapes workspace boundary")
 	}
 	candidate := filepath.Join(evalRoot, cleaned)
 
@@ -98,6 +131,7 @@ func ValidateAllowedRoot(targetPath string, allowedRoots []string, worktreesDir 
 
 // SanitizedEnv returns the process environment stripped of Vibe Planet agent/server secrets
 // so spawned coding agents and PTY shells cannot read control plane credentials.
+// Matching is case-insensitive so Windows mixed-case environment variables cannot bypass filtering.
 func SanitizedEnv(workDir string) []string {
 	blockedPrefixes := []string{
 		"VP_MASTER_KEY=",
@@ -112,18 +146,24 @@ func SanitizedEnv(workDir string) []string {
 		"CLOUDFLARE_API_TOKEN=",
 	}
 	in := os.Environ()
-	out := make([]string, 0, len(in)+2)
+	out := make([]string, 0, len(in)+3)
 	for _, kv := range in {
+		upper := strings.ToUpper(kv)
 		blocked := false
 		for _, p := range blockedPrefixes {
-			if strings.HasPrefix(kv, p) {
+			if strings.HasPrefix(upper, p) {
 				blocked = true
 				break
 			}
 		}
-		if !blocked {
-			out = append(out, kv)
+		if blocked {
+			continue
 		}
+		// Deduplicate keys we explicitly set below (important on Windows where env keys are case-insensitive).
+		if strings.HasPrefix(upper, "TERM=") || strings.HasPrefix(upper, "COLORTERM=") || (workDir != "" && strings.HasPrefix(upper, "PWD=")) {
+			continue
+		}
+		out = append(out, kv)
 	}
 	out = append(out, "TERM=xterm-256color", "COLORTERM=truecolor")
 	if workDir != "" {

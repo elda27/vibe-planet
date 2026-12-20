@@ -7,13 +7,25 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"runtime"
+	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
-	"github.com/creack/pty"
 	"github.com/elda27/vibe-planet/internal/hub"
 )
+
+type ptyBackend interface {
+	Read(p []byte) (int, error)
+	Write(p []byte) (int, error)
+	Resize(cols, rows uint16) error
+	Wait() (exitCode int, err error)
+	Terminate()
+	Close() error
+}
 
 const (
 	defaultMaxPTYSessions        = 8
@@ -109,8 +121,7 @@ func (rb *ptyReplayBuffer) ReadSince(afterOffset uint64) (snapshot []byte, baseO
 type ptySession struct {
 	id           string
 	workDir      string
-	cmd          *exec.Cmd
-	ptmx         *os.File
+	backend      ptyBackend
 	createdAt    time.Time
 	sizeMu       sync.Mutex
 	cols         uint16
@@ -129,8 +140,9 @@ func (ps *ptySession) terminate() {
 	ps.stopOnce.Do(func() {
 		close(ps.stopWatch)
 	})
-	_ = ps.ptmx.Close()
-	killPTYProcessGroup(ps.cmd)
+	if ps.backend != nil {
+		ps.backend.Terminate()
+	}
 }
 
 type TerminalManager struct {
@@ -196,15 +208,90 @@ func (tm *TerminalManager) ActiveCount() int {
 	return len(tm.sessions)
 }
 
-func (tm *TerminalManager) Open(p hub.TerminalOpenParams, validatedWorkDir string) error {
-	shell := os.Getenv("SHELL")
-	if shell == "" {
-		if _, err := exec.LookPath("bash"); err == nil {
-			shell = "bash"
-		} else {
-			shell = "sh"
+func resolveInteractiveShellForOS(goos string, getenv func(string) string, lookPath func(string) (string, error)) string {
+	get := func(k string) string {
+		if getenv == nil {
+			return ""
+		}
+		return strings.TrimSpace(getenv(k))
+	}
+	if custom := get("VP_SHELL"); custom != "" {
+		return custom
+	}
+	if sh := get("SHELL"); sh != "" {
+		return sh
+	}
+	if goos == "windows" {
+		if lookPath != nil {
+			for _, cand := range []string{"pwsh.exe", "pwsh", "powershell.exe", "powershell"} {
+				if p, err := lookPath(cand); err == nil && p != "" {
+					return p
+				}
+			}
+		}
+		if comspec := get("COMSPEC"); comspec != "" {
+			return comspec
+		}
+		return "cmd.exe"
+	}
+	if lookPath != nil {
+		if _, err := lookPath("bash"); err == nil {
+			return "bash"
 		}
 	}
+	return "sh"
+}
+
+// normalizeWindowsEnv deduplicates environment variables case-insensitively (last wins)
+// and sorts them alphabetically by uppercase key name as required by Win32 CreateProcess
+// with CREATE_UNICODE_ENVIRONMENT.
+func normalizeWindowsEnv(env []string) []string {
+	type entry struct {
+		keyUpper string
+		raw      string
+	}
+	byKey := make(map[string]string, len(env))
+	for _, kv := range env {
+		idx := strings.IndexByte(kv, '=')
+		if idx <= 0 {
+			continue
+		}
+		keyUpper := strings.ToUpper(kv[:idx])
+		byKey[keyUpper] = kv
+	}
+	items := make([]entry, 0, len(byKey))
+	for k, v := range byKey {
+		items = append(items, entry{keyUpper: k, raw: v})
+	}
+	sort.Slice(items, func(i, j int) bool {
+		return items[i].keyUpper < items[j].keyUpper
+	})
+	out := make([]string, len(items))
+	for i, it := range items {
+		out[i] = it.raw
+	}
+	return out
+}
+
+// prepareWindowsPTYCommand wraps .cmd / .bat batch scripts with COMSPEC /c so
+// CreateProcess inside ConPTY can launch npm-installed CLIs seamlessly.
+func prepareWindowsPTYCommand(bin string, args []string, comspec string) (string, []string) {
+	ext := strings.ToLower(filepath.Ext(strings.TrimSpace(bin)))
+	if ext == ".cmd" || ext == ".bat" {
+		shell := strings.TrimSpace(comspec)
+		if shell == "" {
+			shell = "cmd.exe"
+		}
+		wrapped := make([]string, 0, len(args)+2)
+		wrapped = append(wrapped, "/c", bin)
+		wrapped = append(wrapped, args...)
+		return shell, wrapped
+	}
+	return bin, args
+}
+
+func (tm *TerminalManager) Open(p hub.TerminalOpenParams, validatedWorkDir string) error {
+	shell := resolveInteractiveShellForOS(runtime.GOOS, os.Getenv, exec.LookPath)
 	return tm.OpenCommand(p, validatedWorkDir, shell, nil, SanitizedEnv(validatedWorkDir))
 }
 
@@ -230,12 +317,8 @@ func (tm *TerminalManager) OpenCommand(p hub.TerminalOpenParams, validatedWorkDi
 	}
 	tm.mu.Unlock()
 
-	cmd := exec.Command(bin, args...)
-	cmd.Dir = validatedWorkDir
-	if len(env) > 0 {
-		cmd.Env = env
-	} else {
-		cmd.Env = SanitizedEnv(validatedWorkDir)
+	if len(env) == 0 {
+		env = SanitizedEnv(validatedWorkDir)
 	}
 
 	cols, rows := p.Cols, p.Rows
@@ -245,7 +328,7 @@ func (tm *TerminalManager) OpenCommand(p hub.TerminalOpenParams, validatedWorkDi
 	if rows == 0 {
 		rows = 30
 	}
-	ptmx, err := pty.StartWithSize(cmd, &pty.Winsize{Cols: cols, Rows: rows})
+	backend, err := startPTYProcess(validatedWorkDir, bin, args, env, cols, rows)
 	if err != nil {
 		return err
 	}
@@ -253,8 +336,7 @@ func (tm *TerminalManager) OpenCommand(p hub.TerminalOpenParams, validatedWorkDi
 	ps := &ptySession{
 		id:        p.TerminalID,
 		workDir:   validatedWorkDir,
-		cmd:       cmd,
-		ptmx:      ptmx,
+		backend:   backend,
 		createdAt: time.Now().UTC(),
 		cols:      cols,
 		rows:      rows,
@@ -270,7 +352,8 @@ func (tm *TerminalManager) OpenCommand(p hub.TerminalOpenParams, validatedWorkDi
 	} else if len(tm.sessions) >= maxSessions {
 		tm.mu.Unlock()
 		ps.terminate()
-		_ = cmd.Wait()
+		_, _ = backend.Wait()
+		_ = backend.Close()
 		return fmt.Errorf("concurrent PTY session limit reached (max %d)", maxSessions)
 	}
 	tm.sessions[p.TerminalID] = ps
@@ -287,7 +370,7 @@ func (tm *TerminalManager) OpenCommand(p hub.TerminalOpenParams, validatedWorkDi
 	go func() {
 		buf := make([]byte, 4096)
 		for {
-			n, rerr := ptmx.Read(buf)
+			n, rerr := backend.Read(buf)
 			if n > 0 {
 				ps.touch()
 				_, endOffset := ps.replay.Append(buf[:n])
@@ -300,18 +383,13 @@ func (tm *TerminalManager) OpenCommand(p hub.TerminalOpenParams, validatedWorkDi
 				break
 			}
 		}
-		exitCode := 0
+		exitCode, werr := backend.Wait()
 		var errMsg string
-		if werr := cmd.Wait(); werr != nil {
-			var ee *exec.ExitError
-			if errors.As(werr, &ee) {
-				exitCode = ee.ExitCode()
-			} else {
-				errMsg = werr.Error()
-			}
+		if werr != nil {
+			errMsg = werr.Error()
 		}
 		ps.stopOnce.Do(func() { close(ps.stopWatch) })
-		_ = ptmx.Close()
+		_ = backend.Close()
 		tm.mu.Lock()
 		if cur, ok := tm.sessions[p.TerminalID]; ok && cur == ps {
 			delete(tm.sessions, p.TerminalID)
@@ -359,7 +437,7 @@ func (tm *TerminalManager) Input(p hub.TerminalInputParams) error {
 		return err
 	}
 	ps.touch()
-	_, err = ps.ptmx.Write(raw)
+	_, err = ps.backend.Write(raw)
 	return err
 }
 
@@ -371,7 +449,7 @@ func (tm *TerminalManager) Resize(p hub.TerminalResizeParams) error {
 		return ErrTerminalNotFound
 	}
 	ps.touch()
-	if err := pty.Setsize(ps.ptmx, &pty.Winsize{Cols: p.Cols, Rows: p.Rows}); err != nil {
+	if err := ps.backend.Resize(p.Cols, p.Rows); err != nil {
 		return err
 	}
 	ps.sizeMu.Lock()
@@ -394,7 +472,7 @@ func (tm *TerminalManager) Attach(p hub.TerminalAttachParams) (hub.TerminalAttac
 	ps.touch()
 
 	if p.Cols > 0 && p.Rows > 0 {
-		if err := pty.Setsize(ps.ptmx, &pty.Winsize{Cols: p.Cols, Rows: p.Rows}); err == nil {
+		if err := ps.backend.Resize(p.Cols, p.Rows); err == nil {
 			ps.sizeMu.Lock()
 			ps.cols = p.Cols
 			ps.rows = p.Rows

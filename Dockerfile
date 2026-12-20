@@ -17,6 +17,8 @@ RUN LDFLAGS="-s -w -X github.com/elda27/vibe-planet/internal/version.Version=${V
  && CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -buildvcs=false -trimpath -ldflags "${LDFLAGS}" -o /out/agent-binaries/vibe-planet-agent-linux-arm64 ./cmd/vibe-planet-agent \
  && CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -buildvcs=false -trimpath -ldflags "${LDFLAGS}" -o /out/agent-binaries/vibe-planet-agent-darwin-amd64 ./cmd/vibe-planet-agent \
  && CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -buildvcs=false -trimpath -ldflags "${LDFLAGS}" -o /out/agent-binaries/vibe-planet-agent-darwin-arm64 ./cmd/vibe-planet-agent \
+ && CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -buildvcs=false -trimpath -ldflags "${LDFLAGS}" -o /out/agent-binaries/vibe-planet-agent-windows-amd64.exe ./cmd/vibe-planet-agent \
+ && CGO_ENABLED=0 GOOS=windows GOARCH=arm64 go build -buildvcs=false -trimpath -ldflags "${LDFLAGS}" -o /out/agent-binaries/vibe-planet-agent-windows-arm64.exe ./cmd/vibe-planet-agent \
  && cp /out/agent-binaries/vibe-planet-agent-linux-amd64 /out/vibe-planet-agent
 
 FROM node:22-bookworm-slim AS web-builder

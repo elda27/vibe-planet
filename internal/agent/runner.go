@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"sync"
 
@@ -18,10 +19,93 @@ import (
 )
 
 func resolveProviderBin(bin string) (string, error) {
-	if p, err := exec.LookPath(bin); err == nil {
-		return p, nil
+	home, _ := os.UserHomeDir()
+	return resolveProviderBinForOS(runtime.GOOS, bin, home, os.Getenv, exec.LookPath)
+}
+
+func windowsPathExts(getenv func(string) string) []string {
+	// Prefer native executables (.exe) ahead of batch/cmd shims (.cmd, .bat) when scanning fallback dirs.
+	ordered := []string{".exe", ".cmd", ".bat", ".com"}
+	seen := map[string]bool{".exe": true, ".cmd": true, ".bat": true, ".com": true}
+	if getenv != nil {
+		if raw := strings.TrimSpace(getenv("PATHEXT")); raw != "" {
+			for _, part := range strings.Split(raw, ";") {
+				ext := strings.ToLower(strings.TrimSpace(part))
+				if ext == "" {
+					continue
+				}
+				if !strings.HasPrefix(ext, ".") {
+					ext = "." + ext
+				}
+				if !seen[ext] {
+					seen[ext] = true
+					ordered = append(ordered, ext)
+				}
+			}
+		}
 	}
-	if home, err := os.UserHomeDir(); err == nil && home != "" {
+	return ordered
+}
+
+func resolveProviderBinForOS(goos, bin, home string, getenv func(string) string, lookPath func(string) (string, error)) (string, error) {
+	if lookPath != nil {
+		if p, err := lookPath(bin); err == nil && p != "" {
+			return p, nil
+		}
+	}
+
+	if goos == "windows" {
+		var dirs []string
+		addDir := func(d string) {
+			d = strings.TrimSpace(d)
+			if d != "" {
+				dirs = append(dirs, d)
+			}
+		}
+		if home != "" {
+			addDir(filepath.Join(home, ".local", "bin"))
+			addDir(filepath.Join(home, ".gemini", "antigravity-cli", "bin"))
+			addDir(filepath.Join(home, "scoop", "shims"))
+			addDir(filepath.Join(home, ".cargo", "bin"))
+			addDir(filepath.Join(home, ".bun", "bin"))
+			addDir(filepath.Join(home, ".npm-global"))
+		}
+		if getenv != nil {
+			if appData := getenv("APPDATA"); appData != "" {
+				addDir(filepath.Join(appData, "npm"))
+			}
+			if localAppData := getenv("LOCALAPPDATA"); localAppData != "" {
+				addDir(filepath.Join(localAppData, "Microsoft", "WinGet", "Links"))
+				addDir(filepath.Join(localAppData, "Programs", "antigravity", "bin"))
+				addDir(filepath.Join(localAppData, "Programs", "vibe-planet"))
+			}
+			if pf := getenv("ProgramFiles"); pf != "" {
+				addDir(filepath.Join(pf, "GitHub CLI"))
+				addDir(filepath.Join(pf, "nodejs"))
+			}
+		}
+
+		exts := windowsPathExts(getenv)
+		hasExt := filepath.Ext(bin) != ""
+		for _, dir := range dirs {
+			if hasExt {
+				c := filepath.Join(dir, bin)
+				if info, err := os.Stat(c); err == nil && !info.IsDir() {
+					return c, nil
+				}
+				continue
+			}
+			for _, ext := range exts {
+				c := filepath.Join(dir, bin+ext)
+				if info, err := os.Stat(c); err == nil && !info.IsDir() {
+					return c, nil
+				}
+			}
+		}
+		return "", exec.ErrNotFound
+	}
+
+	if home != "" {
 		candidates := []string{
 			filepath.Join(home, ".local", "bin", bin),
 			filepath.Join(home, ".npm-global", "bin", bin),
@@ -34,6 +118,36 @@ func resolveProviderBin(bin string) (string, error) {
 		}
 	}
 	return "", exec.ErrNotFound
+}
+
+func buildShellExecCommand(script string) (bin string, args []string, desc string) {
+	return buildShellExecCommandForOS(runtime.GOOS, script, os.Getenv, exec.LookPath)
+}
+
+func buildShellExecCommandForOS(goos, script string, getenv func(string) string, lookPath func(string) (string, error)) (bin string, args []string, desc string) {
+	if goos == "windows" {
+		if lookPath != nil {
+			for _, cand := range []string{"pwsh.exe", "pwsh"} {
+				if p, err := lookPath(cand); err == nil && p != "" {
+					return p, []string{"-NoProfile", "-NonInteractive", "-Command", script}, "pwsh -Command <command>"
+				}
+			}
+			for _, cand := range []string{"powershell.exe", "powershell"} {
+				if p, err := lookPath(cand); err == nil && p != "" {
+					return p, []string{"-NoProfile", "-NonInteractive", "-Command", script}, "powershell -Command <command>"
+				}
+			}
+		}
+		comspec := ""
+		if getenv != nil {
+			comspec = strings.TrimSpace(getenv("COMSPEC"))
+		}
+		if comspec == "" {
+			comspec = "cmd.exe"
+		}
+		return comspec, []string{"/C", script}, "cmd /C <command>"
+	}
+	return "sh", []string{"-c", script}, "sh -c <command>"
 }
 
 // DetectProviders checks which coding agent CLIs are installed on the host.
@@ -293,6 +407,7 @@ func (r *SessionRunner) execute(ctx context.Context, ar *activeRun, p hub.StartS
 	cmd := exec.CommandContext(ctx, resolvedBin, cmdArgs...)
 	cmd.Dir = workDir
 	cmd.Env = SanitizedEnv(workDir)
+	hideSubprocessWindow(cmd)
 
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
@@ -588,7 +703,7 @@ func buildProviderCommand(provider, model, reasoningEffort, prompt, externalSess
 
 	case "shell":
 		// Built-in safe shell runner: runs prompt as a shell command inside the working directory
-		return "sh", []string{"-c", prompt}, "sh -c <command>"
+		return buildShellExecCommand(prompt)
 
 	default:
 		// Reject any unlisted/arbitrary provider name instead of falling through to shell execution.

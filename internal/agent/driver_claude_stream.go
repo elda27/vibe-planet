@@ -40,6 +40,7 @@ func (r *SessionRunner) runClaudeDriver(ctx context.Context, ds *driverSession) 
 	cmd := exec.CommandContext(ctx, resolvedBin, args...)
 	cmd.Dir = ds.workDir
 	cmd.Env = SanitizedEnv(ds.workDir)
+	hideSubprocessWindow(cmd)
 
 	stdin, err := cmd.StdinPipe()
 	if err != nil {

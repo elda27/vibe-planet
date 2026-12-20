@@ -11,7 +11,7 @@ Vibe Planet は、**Paseo** のマルチエージェント管理と **Vibe Kanba
 - **Git Worktree による隔離ワークスペース**: 並列タスクごとに専用ブランチと独立した Git Worktree を自動作成し、複数エージェント間のファイル競合を防止。
 - **マルチプロバイダ対応**: `claude` (Claude Code)、`codex` (OpenAI Codex)、`copilot`、`opencode`、`gemini`、`agy`、および組み込み `shell` ランナーを統一 UI で実行・監視。
 - **リアルタイム・タイムライン & 権限承認ゲート**: WebSocket でエージェント出力・ツール実行をライブ配信し、実行前承認 (`Approve` / `Deny`) を UI から対話的に操作可能。
-- **統合 PTY ターミナル**: `creack/pty` + `xterm.js` による対話型シェルを mTLS トンネル経由でワークスペースに直結。
+- **統合 PTY ターミナル**: Unix (`creack/pty`) / Windows (ネイティブ ConPTY + Job Object プロセスツリー管理) + `xterm.js` による対話型シェルを mTLS トンネル経由でワークスペースに直結。
 - **ファイルエクスプローラ & エディタ**: ワークスペース境界内に厳格にサンドボックス化されたファイル閲覧・編集。
 - **Git ステータス / Diff / コミット / Push**: 差分プレビュー、インラインレビューコメント、コミット・Push 実行。
 - **MCP サーバー**: ユーザー分離された JSON-RPC 2.0 MCP サーバー (`/api/v1/mcp`)。
@@ -96,7 +96,7 @@ vibe-planet-agent enroll \
 # フォアグラウンド実行（非デーモン）
 vibe-planet-agent run
 
-# OS サービスとして常駐化（Linux: systemd --user / macOS: launchd）
+# OS サービスとして常駐化（Linux: systemd --user / macOS: launchd / Windows: Task Scheduler）
 vibe-planet-agent service install
 # 状態確認・停止・アンインストール:
 # vibe-planet-agent service status | restart | stop | uninstall
@@ -104,9 +104,9 @@ vibe-planet-agent service install
 
 ### エージェントのワンクリック更新 (サーバー配信 & 耐量子署名検証)
 
-サーバーコンテナには `linux/amd64`, `linux/arm64`, `darwin/amd64`, `darwin/arm64` 向けの `vibe-planet-agent` バイナリが同梱 (`/app/agent-binaries`, `VP_AGENT_BIN_DIR` で変更可能) され、内部 Post-Quantum Root CA (`ML-DSA-87`) で署名されたメタデータと共に配信されます。
+サーバーコンテナには `linux/amd64`, `linux/arm64`, `darwin/amd64`, `darwin/arm64`, `windows/amd64`, `windows/arm64` 向けの `vibe-planet-agent` バイナリが同梱 (`/app/agent-binaries`, `VP_AGENT_BIN_DIR` で変更可能) され、内部 Post-Quantum Root CA (`ML-DSA-87`) で署名されたメタデータと共に配信されます。
 
-- **Web UI からのワンクリック更新**: **Agents** 画面の各エージェントカードの **Update** ボタン（またはヘッダーの **Update All** ボタン）をクリックすると、エージェントが mTLS / PoP 経路で最新バイナリを取得し、ML-DSA-87 署名・SHA-256・自己起動テストを検証した上でバイナリをアトミックに置換し、同一 PID のまま自動再起動・再接続します。
+- **Web UI からのワンクリック更新**: **Agents** 画面の各エージェントカードの **Update** ボタン（またはヘッダーの **Update All** ボタン）をクリックすると、エージェントが mTLS / PoP 経路で最新バイナリを取得し、ML-DSA-87 署名・SHA-256・自己起動テストを検証した上でバイナリを安全に置換し（Windows でも実行中 `.exe` を退避してロールバック可能に置換）、自動再起動・再接続します。
 - **CLI からの手動更新**: `vibe-planet-agent update`
 
 ### OIDC (Keycloak など) の有効化

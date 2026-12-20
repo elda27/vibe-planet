@@ -837,6 +837,7 @@ func (d *Daemon) saveSessionAttachments(sessionID string, atts []hub.SessionAtta
 	if err := os.MkdirAll(attDir, 0o700); err != nil {
 		return nil, "", fmt.Errorf("create attachments dir: %w", err)
 	}
+	_ = restrictOwnerOnly(attDir, true)
 	ts := time.Now().UnixMilli()
 	out := make([]savedAttachment, 0, len(atts))
 	for i, a := range atts {

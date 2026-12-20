@@ -447,12 +447,12 @@ func buildAgentHTTPClient(targetURL string, caPEM []byte, timeout time.Duration,
 	return hc
 }
 
-// SaveCredentials atomically writes CA cert, client cert, private key (0600), and agent.json.
+// SaveCredentials atomically writes CA cert, client cert, private key (0600 / owner-only ACL), and agent.json.
 func SaveCredentials(stateDir string, st State, caPEM, certPEM, keyPEM []byte) error {
 	if err := os.MkdirAll(stateDir, 0o700); err != nil {
 		return err
 	}
-	if err := os.Chmod(stateDir, 0o700); err != nil {
+	if err := restrictOwnerOnly(stateDir, true); err != nil {
 		return err
 	}
 	if err := writeAtomic(filepath.Join(stateDir, "ca.crt"), caPEM, 0o600); err != nil {
@@ -602,13 +602,42 @@ func DefaultStateDir() string {
 }
 
 func writeAtomic(path string, data []byte, perm os.FileMode) error {
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, perm); err != nil {
+	dir := filepath.Dir(path)
+	tmpFile, err := os.CreateTemp(dir, ".vp-atomic-*.tmp")
+	if err != nil {
 		return err
 	}
-	if err := os.Chmod(tmp, perm); err != nil {
-		_ = os.Remove(tmp)
+	tmp := tmpFile.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmp)
+		}
+	}()
+	if _, err := tmpFile.Write(data); err != nil {
+		_ = tmpFile.Close()
 		return err
 	}
-	return os.Rename(tmp, path)
+	if err := tmpFile.Sync(); err != nil {
+		_ = tmpFile.Close()
+		return err
+	}
+	if err := tmpFile.Close(); err != nil {
+		return err
+	}
+	if perm == 0o600 {
+		if err := restrictOwnerOnly(tmp, false); err != nil {
+			return err
+		}
+	} else if err := os.Chmod(tmp, perm); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		return err
+	}
+	cleanup = false
+	if perm == 0o600 {
+		_ = restrictOwnerOnly(path, false)
+	}
+	return nil
 }

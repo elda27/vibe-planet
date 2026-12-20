@@ -155,10 +155,19 @@ func ApplyUpdate(ctx context.Context, stateDir string, params hub.AgentUpdatePar
 
 	// Ensure target directory is writable before downloading the binary so we fail fast on permission issues.
 	targetDir := filepath.Dir(targetPath)
-	tmpFile, err := os.CreateTemp(targetDir, ".vibe-planet-agent-update-*")
+	tempPattern := ".vibe-planet-agent-update-*"
+	if runtime.GOOS == "windows" {
+		// Windows requires an executable extension (.exe) to run the smoke test cleanly.
+		tempPattern = ".vibe-planet-agent-update-*.exe"
+	}
+	tmpFile, err := os.CreateTemp(targetDir, tempPattern)
 	if err != nil {
 		if os.IsPermission(err) {
-			return hub.AgentUpdateResult{}, "", fmt.Errorf("cannot write updated binary into %s (permission denied; install vibe-planet-agent in a user-writable directory such as ~/.local/bin or grant write access)", targetDir)
+			hintDir := "~/.local/bin"
+			if runtime.GOOS == "windows" {
+				hintDir = `%LOCALAPPDATA%\Programs\vibe-planet`
+			}
+			return hub.AgentUpdateResult{}, "", fmt.Errorf("cannot write updated binary into %s (permission denied; install vibe-planet-agent in a user-writable directory such as %s or grant write access)", targetDir, hintDir)
 		}
 		return hub.AgentUpdateResult{}, "", fmt.Errorf("create staging file in %s: %w", targetDir, err)
 	}
@@ -226,15 +235,18 @@ func ApplyUpdate(ctx context.Context, stateDir string, params hub.AgentUpdatePar
 	// Smoke-test the staged binary before replacing the live executable!
 	if !opts.SkipSmokeTest {
 		smokeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		out, serr := exec.CommandContext(smokeCtx, tmpPath, "version").CombinedOutput()
+		smokeCmd := exec.CommandContext(smokeCtx, tmpPath, "version")
+		hideSubprocessWindow(smokeCmd)
+		out, serr := smokeCmd.CombinedOutput()
 		cancel()
 		if serr != nil {
 			return hub.AgentUpdateResult{}, "", fmt.Errorf("staged binary failed self-check (%v): %s", serr, strings.TrimSpace(string(out)))
 		}
 	}
 
-	// Atomic same-filesystem replacement! On Unix the running process continues cleanly from its open inode.
-	if err := os.Rename(tmpPath, targetPath); err != nil {
+	// Replace the live executable. On Unix, os.Rename swaps atomically while the running inode stays open.
+	// On Windows, a running .exe cannot be overwritten directly, so we rename it aside to <target>.old first.
+	if err := replaceExecutableBinary(tmpPath, targetPath); err != nil {
 		return hub.AgentUpdateResult{}, "", fmt.Errorf("atomically replace %s: %w", targetPath, err)
 	}
 	cleanupTmp = false
@@ -308,4 +320,74 @@ func doAuthenticatedAgentGET(ctx context.Context, st State, caPEM, certPEM, keyP
 	}
 	req.Header.Set("X-Agent-PoP-Ticket", ticket)
 	return hc.Do(req)
+}
+
+func replaceExecutableBinary(stagedPath, targetPath string) error {
+	if runtime.GOOS == "windows" {
+		return replaceBinaryWithBackup(stagedPath, targetPath)
+	}
+	return os.Rename(stagedPath, targetPath)
+}
+
+// replaceBinaryWithBackup swaps targetPath with stagedPath safely on Windows, where
+// a running .exe image cannot be overwritten in-place but CAN be renamed aside.
+func replaceBinaryWithBackup(stagedPath, targetPath string) error {
+	oldPath := targetPath + ".old"
+	_ = os.Remove(oldPath)
+
+	movedOld := false
+	if _, err := os.Stat(targetPath); err == nil {
+		if err := os.Rename(targetPath, oldPath); err != nil {
+			return fmt.Errorf("move current binary aside to %s: %w", oldPath, err)
+		}
+		movedOld = true
+	}
+
+	if err := os.Rename(stagedPath, targetPath); err != nil {
+		if movedOld {
+			_ = os.Rename(oldPath, targetPath)
+		}
+		return err
+	}
+
+	// Best-effort cleanup; if targetPath was the currently running Windows image,
+	// removal will succeed on the next process startup via CleanupStaleUpdateFiles.
+	if movedOld {
+		_ = os.Remove(oldPath)
+	}
+	return nil
+}
+
+// CleanupStaleUpdateFiles removes any leftover "<exe>.old" binary created during
+// a previous Windows self-update once the old process has exited.
+func CleanupStaleUpdateFiles() {
+	exe, err := os.Executable()
+	if err != nil || exe == "" {
+		return
+	}
+	if resolved, err := filepath.EvalSymlinks(exe); err == nil && resolved != "" {
+		exe = resolved
+	}
+	if cleanupStaleUpdateFileForPath(exe) {
+		return
+	}
+	// On Windows, the previous process may take a few milliseconds to finish os.Exit(0)
+	// and release its image lock on <exe>.old; retry briefly in the background.
+	go func(path string) {
+		for _, delay := range []time.Duration{2 * time.Second, 5 * time.Second} {
+			time.Sleep(delay)
+			if cleanupStaleUpdateFileForPath(path) {
+				return
+			}
+		}
+	}(exe)
+}
+
+func cleanupStaleUpdateFileForPath(exePath string) bool {
+	if strings.TrimSpace(exePath) == "" {
+		return true
+	}
+	oldPath := exePath + ".old"
+	err := os.Remove(oldPath)
+	return err == nil || os.IsNotExist(err)
 }

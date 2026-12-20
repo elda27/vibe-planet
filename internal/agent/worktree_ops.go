@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -117,14 +118,18 @@ func canonicalPathForCompare(p string) string {
 	if strings.TrimSpace(p) == "" {
 		return ""
 	}
-	abs, err := filepath.Abs(p)
-	if err != nil {
-		return filepath.Clean(p)
+	norm := filepath.Clean(p)
+	if abs, err := filepath.Abs(p); err == nil {
+		if eval, err := filepath.EvalSymlinks(abs); err == nil {
+			norm = filepath.Clean(eval)
+		} else {
+			norm = filepath.Clean(abs)
+		}
 	}
-	if eval, err := filepath.EvalSymlinks(abs); err == nil {
-		return eval
+	if runtime.GOOS == "windows" {
+		return strings.ToLower(norm)
 	}
-	return abs
+	return norm
 }
 
 func (d *Daemon) isManagedWorktreePath(p string) bool {
@@ -253,12 +258,13 @@ func (d *Daemon) resolveWorktreeTargetPath(ctx context.Context, repoRoot, dirSlu
 
 func expandLeadingTilde(p string) string {
 	trimmed := strings.TrimSpace(p)
-	if trimmed == "~" || strings.HasPrefix(trimmed, "~/") {
+	if trimmed == "~" || strings.HasPrefix(trimmed, "~/") || strings.HasPrefix(trimmed, `~\`) {
 		if home, err := os.UserHomeDir(); err == nil && home != "" {
 			if trimmed == "~" {
 				return home
 			}
-			return filepath.Join(home, trimmed[2:])
+			rest := strings.ReplaceAll(trimmed[2:], `\`, "/")
+			return filepath.Join(home, filepath.FromSlash(rest))
 		}
 	}
 	return trimmed
@@ -558,9 +564,11 @@ func (d *Daemon) CreateGitWorktree(ctx context.Context, p hub.GitWorktreeCreateP
 
 	var setupOut string
 	if strings.TrimSpace(p.SetupScript) != "" {
-		cmd := exec.CommandContext(ctx, "sh", "-c", p.SetupScript)
+		shBin, shArgs, _ := buildShellExecCommand(p.SetupScript)
+		cmd := exec.CommandContext(ctx, shBin, shArgs...)
 		cmd.Dir = wtPath
 		cmd.Env = SanitizedEnv(wtPath)
+		hideSubprocessWindow(cmd)
 		out, serr := cmd.CombinedOutput()
 		setupOut = string(out)
 		if serr != nil {
@@ -1076,6 +1084,7 @@ func (d *Daemon) CreateWorktreePRViaGH(ctx context.Context, p hub.GitWorktreePRP
 	cmd := exec.CommandContext(ctx, ghPath, args...)
 	cmd.Dir = repoRoot
 	cmd.Env = append(SanitizedEnv(repoRoot), "GH_PROMPT_DISABLED=1")
+	hideSubprocessWindow(cmd)
 	cmd.Stdin = strings.NewReader(p.Body)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout

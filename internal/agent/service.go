@@ -8,14 +8,17 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"unicode/utf16"
 )
 
 const (
 	defaultLinuxServiceName = "vibe-planet-agent.service"
 	defaultMacServiceLabel  = "com.vibe-planet.agent"
+	defaultWindowsTaskName  = "VibePlanetAgent"
 )
 
 // ServiceOptions configures OS daemon installation for vibe-planet-agent.
@@ -44,11 +47,14 @@ type ServiceStatus struct {
 	State       string
 }
 
-// ServiceManager manages OS-level user background services (Linux systemd --user, macOS launchd).
+// ServiceManager manages OS-level user background services
+// (Linux systemd --user, macOS launchd, Windows Task Scheduler).
 type ServiceManager struct {
 	GOOS          string
 	HomeDir       string
 	XDGConfigHome string
+	AppDataDir    string
+	Username      string
 	UID           int
 	ExecPath      string
 	EnvPath       string
@@ -58,6 +64,16 @@ type ServiceManager struct {
 // DefaultServiceManager constructs a ServiceManager bound to the current host environment.
 func DefaultServiceManager() *ServiceManager {
 	home, _ := os.UserHomeDir()
+	appData := strings.TrimSpace(os.Getenv("APPDATA"))
+	if appData == "" {
+		if cfgDir, err := os.UserConfigDir(); err == nil {
+			appData = cfgDir
+		}
+	}
+	username := ""
+	if curUser, err := user.Current(); err == nil && curUser != nil {
+		username = strings.TrimSpace(curUser.Username)
+	}
 	execPath, _ := os.Executable()
 	if execPath != "" {
 		if resolved, err := filepath.EvalSymlinks(execPath); err == nil {
@@ -71,11 +87,15 @@ func DefaultServiceManager() *ServiceManager {
 		GOOS:          runtime.GOOS,
 		HomeDir:       home,
 		XDGConfigHome: os.Getenv("XDG_CONFIG_HOME"),
+		AppDataDir:    appData,
+		Username:      username,
 		UID:           os.Getuid(),
 		ExecPath:      execPath,
 		EnvPath:       os.Getenv("PATH"),
 		RunCmd: func(ctx context.Context, name string, args ...string) ([]byte, error) {
-			return exec.CommandContext(ctx, name, args...).CombinedOutput()
+			cmd := exec.CommandContext(ctx, name, args...)
+			hideSubprocessWindow(cmd)
+			return cmd.CombinedOutput()
 		},
 	}
 }
@@ -107,8 +127,10 @@ func (m *ServiceManager) execPath() (string, error) {
 			return "", fmt.Errorf("resolve executable path: %w", err)
 		}
 	}
-	if abs, err := filepath.Abs(p); err == nil {
-		p = abs
+	if !hasWindowsDrivePrefix(p) && !strings.HasPrefix(p, `\\`) {
+		if abs, err := filepath.Abs(p); err == nil {
+			p = abs
+		}
 	}
 	if err := validateNoControlChars("executable path", p); err != nil {
 		return "", err
@@ -120,7 +142,9 @@ func (m *ServiceManager) run(ctx context.Context, name string, args ...string) (
 	if m.RunCmd != nil {
 		return m.RunCmd(ctx, name, args...)
 	}
-	return exec.CommandContext(ctx, name, args...).CombinedOutput()
+	cmd := exec.CommandContext(ctx, name, args...)
+	hideSubprocessWindow(cmd)
+	return cmd.CombinedOutput()
 }
 
 func (m *ServiceManager) resolveService(rawName string) (managerName, serviceName, servicePath string, err error) {
@@ -157,8 +181,21 @@ func (m *ServiceManager) resolveService(rawName string) (managerName, serviceNam
 		}
 		return "launchd", label, filepath.Join(home, "Library", "LaunchAgents", label+".plist"), nil
 
+	case "windows":
+		taskName := strings.TrimSpace(rawName)
+		if taskName == "" {
+			taskName = defaultWindowsTaskName
+		} else if err := validateServiceName(taskName); err != nil {
+			return "", "", "", err
+		}
+		appData := strings.TrimSpace(m.AppDataDir)
+		if appData == "" {
+			appData = filepath.Join(home, "AppData", "Roaming")
+		}
+		return "task-scheduler", taskName, filepath.Join(appData, "vibe-planet", "service", taskName+".xml"), nil
+
 	default:
-		return "", "", "", fmt.Errorf("unsupported operating system %q: vibe-planet-agent service supports Linux (systemd --user) and macOS (launchd)", m.goos())
+		return "", "", "", fmt.Errorf("unsupported operating system %q: vibe-planet-agent service supports Linux (systemd --user), macOS (launchd), and Windows (task-scheduler)", m.goos())
 	}
 }
 
@@ -293,6 +330,20 @@ func (m *ServiceManager) Install(ctx context.Context, opts ServiceOptions) (Serv
 		if out, err := m.run(ctx, "launchctl", "bootstrap", domain, svcPath); err != nil {
 			return ServiceResult{}, fmt.Errorf("launchctl bootstrap failed: %w (%s)", err, strings.TrimSpace(string(out)))
 		}
+
+	case "task-scheduler":
+		username := sanitizeEnvValue(strings.TrimSpace(m.Username))
+		xmlContent := renderWindowsTaskXML(svcName, username, execPath, stateDir, cleanRoots)
+		if err := os.WriteFile(svcPath, encodeUTF16LEWithBOM(xmlContent), 0o600); err != nil {
+			return ServiceResult{}, fmt.Errorf("write windows task xml: %w", err)
+		}
+		_ = restrictOwnerOnly(svcPath, false)
+		if out, err := m.run(ctx, "schtasks.exe", "/Create", "/TN", svcName, "/XML", svcPath, "/F"); err != nil {
+			return ServiceResult{}, fmt.Errorf("schtasks /Create failed: %w (%s)", err, strings.TrimSpace(string(out)))
+		}
+		if out, err := m.run(ctx, "schtasks.exe", "/Run", "/TN", svcName); err != nil {
+			return ServiceResult{}, fmt.Errorf("schtasks /Run failed: %w (%s)", err, strings.TrimSpace(string(out)))
+		}
 	}
 
 	return ServiceResult{
@@ -327,6 +378,13 @@ func (m *ServiceManager) Uninstall(ctx context.Context, rawName string) error {
 		if err := os.Remove(svcPath); err != nil && !os.IsNotExist(err) {
 			return fmt.Errorf("remove launchd plist: %w", err)
 		}
+
+	case "task-scheduler":
+		_, _ = m.run(ctx, "schtasks.exe", "/End", "/TN", svcName)
+		_, _ = m.run(ctx, "schtasks.exe", "/Delete", "/TN", svcName, "/F")
+		if err := os.Remove(svcPath); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("remove windows task xml: %w", err)
+		}
 	}
 	return nil
 }
@@ -347,6 +405,10 @@ func (m *ServiceManager) Start(ctx context.Context, rawName string) error {
 		if out, err := m.run(ctx, "launchctl", "bootstrap", domain, svcPath); err != nil {
 			return fmt.Errorf("launchctl bootstrap failed: %w (%s)", err, strings.TrimSpace(string(out)))
 		}
+	case "task-scheduler":
+		if out, err := m.run(ctx, "schtasks.exe", "/Run", "/TN", svcName); err != nil {
+			return fmt.Errorf("schtasks /Run failed: %w (%s)", err, strings.TrimSpace(string(out)))
+		}
 	}
 	return nil
 }
@@ -366,6 +428,10 @@ func (m *ServiceManager) Stop(ctx context.Context, rawName string) error {
 		domain := fmt.Sprintf("gui/%d", m.UID)
 		if out, err := m.run(ctx, "launchctl", "bootout", domain, svcPath); err != nil {
 			return fmt.Errorf("launchctl bootout failed: %w (%s)", err, strings.TrimSpace(string(out)))
+		}
+	case "task-scheduler":
+		if out, err := m.run(ctx, "schtasks.exe", "/End", "/TN", svcName); err != nil {
+			return fmt.Errorf("schtasks /End failed: %w (%s)", err, strings.TrimSpace(string(out)))
 		}
 	}
 	return nil
@@ -390,6 +456,12 @@ func (m *ServiceManager) Restart(ctx context.Context, rawName string) error {
 			if out, err2 := m.run(ctx, "launchctl", "bootstrap", domain, svcPath); err2 != nil {
 				return fmt.Errorf("launchctl restart failed: %w (%s)", err2, strings.TrimSpace(string(out)))
 			}
+		}
+	case "task-scheduler":
+		// Best-effort end in case the task is not currently running
+		_, _ = m.run(ctx, "schtasks.exe", "/End", "/TN", svcName)
+		if out, err := m.run(ctx, "schtasks.exe", "/Run", "/TN", svcName); err != nil {
+			return fmt.Errorf("schtasks /Run failed: %w (%s)", err, strings.TrimSpace(string(out)))
 		}
 	}
 	return nil
@@ -443,6 +515,18 @@ func (m *ServiceManager) Status(ctx context.Context, rawName string) (ServiceSta
 		} else {
 			st.State = "loaded"
 			st.Running = false
+		}
+
+	case "task-scheduler":
+		// Query locale-independent integer TASK_STATE (0=Unknown, 1=Disabled, 2=Queued, 3=Ready, 4=Running).
+		// svcName is strictly validated by validateServiceName ([a-zA-Z0-9._-]).
+		psCmd := fmt.Sprintf("[int](Get-ScheduledTask -TaskName '%s' -ErrorAction Stop).State", svcName)
+		out, err := m.run(ctx, "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", psCmd)
+		if err != nil {
+			st.State = "stopped"
+			st.Running = false
+		} else {
+			st.State, st.Running = parseWindowsTaskState(string(out))
 		}
 	}
 
@@ -512,4 +596,168 @@ func renderLaunchdPlist(label, execPath, stateDir string, allowedRoots []string,
 	b.WriteString("</dict>\n")
 	b.WriteString("</plist>\n")
 	return b.String()
+}
+
+func quoteWindowsArg(s string) string {
+	if s == "" {
+		return `""`
+	}
+	needsQuotes := false
+	for i := 0; i < len(s); i++ {
+		if s[i] == ' ' || s[i] == '\t' || s[i] == '"' {
+			needsQuotes = true
+			break
+		}
+	}
+	if !needsQuotes {
+		return s
+	}
+	var b strings.Builder
+	b.WriteByte('"')
+	slashes := 0
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '\\':
+			slashes++
+		case '"':
+			for j := 0; j < slashes*2; j++ {
+				b.WriteByte('\\')
+			}
+			slashes = 0
+			b.WriteString(`\"`)
+		default:
+			for j := 0; j < slashes; j++ {
+				b.WriteByte('\\')
+			}
+			slashes = 0
+			b.WriteByte(s[i])
+		}
+	}
+	for j := 0; j < slashes*2; j++ {
+		b.WriteByte('\\')
+	}
+	b.WriteByte('"')
+	return b.String()
+}
+
+func renderWindowsTaskXML(taskName, username, execPath, stateDir string, allowedRoots []string) string {
+	logPath := filepath.Join(stateDir, "agent.log")
+	args := []string{
+		"run",
+		"--state-dir", quoteWindowsArg(stateDir),
+		"--log-file", quoteWindowsArg(logPath),
+	}
+	if len(allowedRoots) > 0 {
+		args = append(args, "--roots", quoteWindowsArg(strings.Join(allowedRoots, ",")))
+	}
+
+	var b strings.Builder
+	b.WriteString(`<?xml version="1.0" encoding="UTF-16"?>` + "\r\n")
+	b.WriteString(`<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">` + "\r\n")
+	b.WriteString("  <RegistrationInfo>\r\n")
+	if username != "" {
+		b.WriteString("    <Author>" + xmlEscape(username) + "</Author>\r\n")
+	}
+	b.WriteString("    <Description>Vibe Planet Execution Agent (" + xmlEscape(taskName) + ")</Description>\r\n")
+	b.WriteString("  </RegistrationInfo>\r\n")
+	b.WriteString("  <Triggers>\r\n")
+	b.WriteString("    <LogonTrigger>\r\n")
+	b.WriteString("      <Enabled>true</Enabled>\r\n")
+	if username != "" {
+		b.WriteString("      <UserId>" + xmlEscape(username) + "</UserId>\r\n")
+	}
+	b.WriteString("    </LogonTrigger>\r\n")
+	b.WriteString("  </Triggers>\r\n")
+	b.WriteString("  <Principals>\r\n")
+	b.WriteString(`    <Principal id="Author">` + "\r\n")
+	if username != "" {
+		b.WriteString("      <UserId>" + xmlEscape(username) + "</UserId>\r\n")
+	}
+	b.WriteString("      <LogonType>InteractiveToken</LogonType>\r\n")
+	b.WriteString("      <RunLevel>LeastPrivilege</RunLevel>\r\n")
+	b.WriteString("    </Principal>\r\n")
+	b.WriteString("  </Principals>\r\n")
+	b.WriteString("  <Settings>\r\n")
+	b.WriteString("    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\r\n")
+	b.WriteString("    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\r\n")
+	b.WriteString("    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\r\n")
+	b.WriteString("    <AllowHardTerminate>true</AllowHardTerminate>\r\n")
+	b.WriteString("    <StartWhenAvailable>true</StartWhenAvailable>\r\n")
+	b.WriteString("    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>\r\n")
+	b.WriteString("    <IdleSettings>\r\n")
+	b.WriteString("      <StopOnIdleEnd>false</StopOnIdleEnd>\r\n")
+	b.WriteString("      <RestartOnIdle>false</RestartOnIdle>\r\n")
+	b.WriteString("    </IdleSettings>\r\n")
+	b.WriteString("    <AllowStartOnDemand>true</AllowStartOnDemand>\r\n")
+	b.WriteString("    <Enabled>true</Enabled>\r\n")
+	b.WriteString("    <Hidden>true</Hidden>\r\n")
+	b.WriteString("    <RunOnlyIfIdle>false</RunOnlyIfIdle>\r\n")
+	b.WriteString("    <WakeToRun>false</WakeToRun>\r\n")
+	b.WriteString("    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\r\n")
+	b.WriteString("    <Priority>7</Priority>\r\n")
+	b.WriteString("    <RestartOnFailure>\r\n")
+	b.WriteString("      <Interval>PT1M</Interval>\r\n")
+	b.WriteString("      <Count>999</Count>\r\n")
+	b.WriteString("    </RestartOnFailure>\r\n")
+	b.WriteString("  </Settings>\r\n")
+	b.WriteString(`  <Actions Context="Author">` + "\r\n")
+	b.WriteString("    <Exec>\r\n")
+	b.WriteString("      <Command>" + xmlEscape(execPath) + "</Command>\r\n")
+	b.WriteString("      <Arguments>" + xmlEscape(strings.Join(args, " ")) + "</Arguments>\r\n")
+	b.WriteString("    </Exec>\r\n")
+	b.WriteString("  </Actions>\r\n")
+	b.WriteString("</Task>\r\n")
+	return b.String()
+}
+
+func parseWindowsTaskState(raw string) (state string, running bool) {
+	s := strings.TrimSpace(raw)
+	switch strings.ToLower(s) {
+	case "4", "running", "実行中":
+		return "running", true
+	case "3", "ready", "準備完了":
+		return "ready", false
+	case "2", "queued":
+		return "queued", false
+	case "1", "disabled", "無効":
+		return "disabled", false
+	case "0", "unknown":
+		return "unknown", false
+	case "":
+		return "unknown", false
+	default:
+		return strings.ToLower(s), false
+	}
+}
+
+func encodeUTF16LEWithBOM(s string) []byte {
+	encoded := utf16.Encode([]rune(s))
+	out := make([]byte, 2+len(encoded)*2)
+	out[0] = 0xFF
+	out[1] = 0xFE
+	for i, u := range encoded {
+		out[2+i*2] = byte(u)
+		out[2+i*2+1] = byte(u >> 8)
+	}
+	return out
+}
+
+func decodeTextFileAutoUTF16(raw []byte) string {
+	if len(raw) >= 2 && raw[0] == 0xFF && raw[1] == 0xFE {
+		n := (len(raw) - 2) / 2
+		u16 := make([]uint16, n)
+		for i := 0; i < n; i++ {
+			u16[i] = uint16(raw[2+i*2]) | uint16(raw[2+i*2+1])<<8
+		}
+		return string(utf16.Decode(u16))
+	}
+	if len(raw) >= 2 && raw[0] == 0xFE && raw[1] == 0xFF {
+		n := (len(raw) - 2) / 2
+		u16 := make([]uint16, n)
+		for i := 0; i < n; i++ {
+			u16[i] = uint16(raw[2+i*2])<<8 | uint16(raw[2+i*2+1])
+		}
+		return string(utf16.Decode(u16))
+	}
+	return string(raw)
 }
