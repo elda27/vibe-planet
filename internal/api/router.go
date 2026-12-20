@@ -224,7 +224,7 @@ func (s *Server) authedMux() *http.ServeMux {
 	authed.HandleFunc("POST /api/v1/agents/{id}/revoke", requireScope("agents:manage", s.handleRevokeAgent))
 	authed.HandleFunc("DELETE /api/v1/agents/{id}", requireScope("agents:manage", s.handleDeleteAgent))
 
-	// Paseo Projects, Workspaces (Git Worktrees), Files, Git, Sessions, PTY Terminal
+	// Projects, Workspaces (Git Worktrees), Files, Git, Sessions, PTY Terminal
 	authed.HandleFunc("GET /api/v1/projects", requireScope("workspace:read", s.handleListProjects))
 	authed.HandleFunc("POST /api/v1/projects", requireScope("workspace:write", s.handleCreateProject))
 	authed.HandleFunc("GET /api/v1/projects/discover", requireScope("workspace:read", s.handleDiscoverProjects))
