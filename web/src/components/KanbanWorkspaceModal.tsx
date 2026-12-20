@@ -10,6 +10,7 @@ import {
   ChevronRight,
   Code2,
   ExternalLink,
+  FileCode2,
   FolderKanban,
   GitBranch,
   Plus,
@@ -17,6 +18,7 @@ import {
   RotateCcw,
   Server,
   Sparkles,
+  Tag,
   Trash2,
   Wand2,
   X,
@@ -28,7 +30,12 @@ import {
   KanbanColumnConfig,
   KanbanColumnHook,
   KanbanColumnHookAction,
+  KanbanLabelDef,
+  KanbanSkillConfig,
+  KanbanSortMode,
   KanbanWorkspace,
+  KanbanWorkspaceSyncResponse,
+  KanbanWorkspaceSyncState,
   Project,
   ProjectRemoteInfo,
   ResolveProjectRemotesResponse,
@@ -46,6 +53,12 @@ import {
   isValidTaskStatus,
   suggestProjectCELPresets,
 } from '../utils/cel';
+import {
+  buildManagedSkillName,
+  defaultTemplateLabelCatalog,
+  defaultTemplateSkillConfig,
+  labelBadgeClass,
+} from '../utils/kanbanPresets';
 import { KanbanCelBuilder } from './KanbanCelBuilder';
 
 export const CEL_DOCS_URL = '/docs/cel.html';
@@ -148,23 +161,29 @@ export const DEFAULT_KANBAN_COLUMNS: {
   color: ColumnColorName;
   accent: string;
 }[] = [
-  { id: 'backlog', label: 'Backlog', cel: 'status == "backlog"', color: 'slate', accent: 'border-slate-700' },
-  { id: 'todo', label: 'Todo', cel: 'status == "todo"', color: 'sky', accent: 'border-sky-500/45' },
+  { id: 'backlog', label: 'Backlog', cel: 'status == "backlog" && !needs_attention && agent_status != "waiting_permission"', color: 'slate', accent: 'border-slate-700' },
+  { id: 'todo', label: 'Todo', cel: 'status == "todo" && !needs_attention && agent_status != "waiting_permission"', color: 'sky', accent: 'border-sky-500/45' },
   {
     id: 'in_progress',
     label: 'In Progress',
-    cel: 'status == "in_progress" && !needs_attention',
+    cel: 'status == "in_progress" && !needs_attention && agent_status != "waiting_permission"',
     color: 'indigo',
     accent: 'border-indigo-500/60',
   },
   {
     id: 'needs_attention',
-    label: '未処理・要対応',
+    label: '異常・未処理',
     cel: 'status == "needs_attention" || needs_attention',
     color: 'rose',
     accent: 'border-rose-500/60',
   },
-  { id: 'in_review', label: 'In Review', cel: 'status == "in_review"', color: 'amber', accent: 'border-amber-500/60' },
+  {
+    id: 'in_review',
+    label: '確認・レビュー待ち',
+    cel: '(status == "in_review" || agent_status == "waiting_permission") && !needs_attention',
+    color: 'amber',
+    accent: 'border-amber-500/60',
+  },
   { id: 'done', label: 'Done', cel: 'status == "done"', color: 'emerald', accent: 'border-emerald-500/60' },
 ];
 
@@ -172,6 +191,7 @@ export interface WorkspaceTemplate {
   id: 'agent_automation' | 'infra_ops' | 'dev_flow' | 'incident_triage';
   name: string;
   subtitle: string;
+  defaultSort: KanbanSortMode;
   columns: Array<{ id: string; label: string; cel: string; color: ColumnColorName }>;
 }
 
@@ -179,52 +199,59 @@ export const WORKSPACE_TEMPLATES: WorkspaceTemplate[] = [
   {
     id: 'agent_automation',
     name: 'エージェント自動化',
-    subtitle: '作業中・未処理/要対応・レビュー待ちを軸に状態管理',
+    subtitle: '異常別枠・作業中・確認/レビュー待ち 1 列集約の基本構成',
+    defaultSort: 'position',
     columns: [
-      { id: 'todo', label: '待機中', cel: 'status in ["backlog", "todo"]', color: 'sky' },
-      { id: 'in_progress', label: '作業中', cel: 'status == "in_progress" && !needs_attention', color: 'indigo' },
-      { id: 'needs_attention', label: '未処理・要対応', cel: 'status == "needs_attention" || needs_attention', color: 'rose' },
-      { id: 'in_review', label: 'レビュー待ち', cel: 'status == "in_review"', color: 'amber' },
+      { id: 'needs_attention', label: '異常・未処理', cel: 'status == "needs_attention" || needs_attention', color: 'rose' },
+      { id: 'todo', label: '待機中', cel: 'status in ["backlog", "todo"] && !needs_attention && agent_status != "waiting_permission"', color: 'sky' },
+      { id: 'in_progress', label: '作業中', cel: 'status == "in_progress" && !needs_attention && agent_status != "waiting_permission"', color: 'indigo' },
+      { id: 'in_review', label: '確認・レビュー待ち', cel: '(status == "in_review" || agent_status == "waiting_permission") && !needs_attention', color: 'amber' },
       { id: 'done', label: '完了', cel: 'status == "done"', color: 'emerald' },
     ],
   },
   {
     id: 'infra_ops',
     name: 'インフラ運用・変更管理',
-    subtitle: 'Plan承認・適用中・未処理障害・検証を一貫管理',
+    subtitle: '異常・ロールバック別枠＋確認/レビュー待ち 1 列集約（優先度順・GitHubラベル細分化）',
+    defaultSort: 'priority',
     columns: [
-      { id: 'detected', label: '検知・起票', cel: 'status in ["detected", "backlog", "todo"]', color: 'slate' },
-      {
-        id: 'plan_review',
-        label: 'Plan / 承認待ち',
-        cel: 'status == "plan_review" || agent_status == "waiting_permission"',
-        color: 'amber',
-      },
-      {
-        id: 'applying',
-        label: '適用・作業中',
-        cel: 'status in ["applying", "in_progress"] && !needs_attention',
-        color: 'indigo',
-      },
       {
         id: 'needs_attention',
-        label: '未処理・障害対応',
+        label: '異常・ロールバック',
         cel: 'status == "needs_attention" || agent_status in ["failed", "cancelled"]',
         color: 'rose',
       },
-      { id: 'verifying', label: '検証・レビュー', cel: 'status in ["verifying", "in_review"]', color: 'violet' },
-      { id: 'completed', label: '反映完了', cel: 'status in ["completed", "done"]', color: 'emerald' },
+      {
+        id: 'todo',
+        label: '待機',
+        cel: 'status in ["backlog", "todo", "detected"] && !needs_attention && agent_status != "waiting_permission"',
+        color: 'sky',
+      },
+      {
+        id: 'in_progress',
+        label: '作業中',
+        cel: 'status in ["in_progress", "applying", "investigating"] && !needs_attention && agent_status != "waiting_permission"',
+        color: 'indigo',
+      },
+      {
+        id: 'in_review',
+        label: '確認・レビュー待ち',
+        cel: '(status in ["in_review", "plan_review", "verifying", "triage"] || agent_status == "waiting_permission") && status != "needs_attention" && !(agent_status in ["failed", "cancelled"])',
+        color: 'amber',
+      },
+      { id: 'done', label: '完了', cel: 'status in ["done", "completed", "resolved"]', color: 'emerald' },
     ],
   },
   {
     id: 'dev_flow',
-    name: '機能開発フロー',
-    subtitle: 'Backlog → Todo → In Progress → In Review → Done',
+    name: 'アプリ開発フロー（責務単位）',
+    subtitle: 'アプリ単位の BackLog → Todo → In Progress → In Review → Done',
+    defaultSort: 'position',
     columns: [
       { id: 'backlog', label: 'Backlog', cel: 'status == "backlog"', color: 'slate' },
       { id: 'todo', label: 'Todo', cel: 'status == "todo"', color: 'sky' },
-      { id: 'in_progress', label: 'In Progress', cel: 'status == "in_progress"', color: 'indigo' },
-      { id: 'in_review', label: 'In Review', cel: 'status == "in_review"', color: 'amber' },
+      { id: 'in_progress', label: 'In Progress', cel: 'status == "in_progress" && !needs_attention && agent_status != "waiting_permission"', color: 'indigo' },
+      { id: 'in_review', label: 'In Review', cel: '(status == "in_review" || agent_status == "waiting_permission") && !needs_attention', color: 'amber' },
       { id: 'done', label: 'Done', cel: 'status == "done"', color: 'emerald' },
     ],
   },
@@ -232,21 +259,27 @@ export const WORKSPACE_TEMPLATES: WorkspaceTemplate[] = [
     id: 'incident_triage',
     name: '障害・トリアージ',
     subtitle: '初動トリアージ・エージェント調査・エスカレーション管理',
+    defaultSort: 'priority',
     columns: [
-      { id: 'triage', label: 'トリアージ', cel: 'status in ["triage", "backlog", "todo"]', color: 'sky' },
+      {
+        id: 'needs_attention',
+        label: 'エスカレーション・異常',
+        cel: 'status == "needs_attention" || agent_status in ["failed", "cancelled"]',
+        color: 'rose',
+      },
+      { id: 'triage', label: 'トリアージ', cel: 'status in ["triage", "backlog", "todo"] && !needs_attention', color: 'sky' },
       {
         id: 'investigating',
         label: '調査・対応中',
-        cel: 'status in ["investigating", "in_progress"] && !needs_attention',
+        cel: 'status in ["investigating", "in_progress"] && !needs_attention && agent_status != "waiting_permission"',
         color: 'indigo',
       },
       {
-        id: 'needs_attention',
-        label: 'エスカレーション・未処理',
-        cel: 'status == "needs_attention" || needs_attention',
-        color: 'rose',
+        id: 'mitigated',
+        label: '確認・緩和済',
+        cel: '(status in ["mitigated", "in_review"] || agent_status == "waiting_permission") && !needs_attention',
+        color: 'amber',
       },
-      { id: 'mitigated', label: '緩和済・確認待ち', cel: 'status in ["mitigated", "in_review"]', color: 'amber' },
       { id: 'resolved', label: '解決済', cel: 'status in ["resolved", "done"]', color: 'emerald' },
     ],
   },
@@ -472,8 +505,12 @@ interface Props {
     github_repo: string;
     filter_cel: string;
     group_by_parent: boolean;
+    default_sort: KanbanSortMode;
     columns: KanbanColumnConfig[];
+    label_catalog: KanbanLabelDef[];
+    skill_config: KanbanSkillConfig;
   }) => Promise<void>;
+  onWorkspaceSynced?: (updated: KanbanWorkspace) => void;
   onDelete?: (id: string) => Promise<void>;
 }
 
@@ -489,6 +526,7 @@ export function KanbanWorkspaceModal({
   busy = false,
   onClose,
   onSave,
+  onWorkspaceSynced,
   onDelete,
 }: Props) {
   const [name, setName] = useState('');
@@ -500,7 +538,18 @@ export function KanbanWorkspaceModal({
   const [showBoardCelAdvanced, setShowBoardCelAdvanced] = useState(false);
   const [showBoardCelHelper, setShowBoardCelHelper] = useState(false);
   const [groupByParent, setGroupByParent] = useState(false);
+  const [defaultSort, setDefaultSort] = useState<KanbanSortMode>('position');
   const [columns, setColumns] = useState<EditableColumnRow[]>([]);
+  const [labelCatalog, setLabelCatalog] = useState<KanbanLabelDef[]>([]);
+  const [newLabelName, setNewLabelName] = useState('');
+  const [newLabelColor, setNewLabelColor] = useState<ColumnColorName>('sky');
+  const [newLabelDesc, setNewLabelDesc] = useState('');
+  const [newLabelExclusive, setNewLabelExclusive] = useState(true);
+  const [skillConfig, setSkillConfig] = useState<KanbanSkillConfig>(() => defaultTemplateSkillConfig('agent_automation'));
+  const [syncState, setSyncState] = useState<KanbanWorkspaceSyncState>({});
+  const [syncingSkills, setSyncingSkills] = useState(false);
+  const [syncError, setSyncError] = useState('');
+  const [syncGitHubToken, setSyncGitHubToken] = useState('');
   const [activeTemplateId, setActiveTemplateId] = useState<WorkspaceTemplate['id'] | ''>('agent_automation');
   const [activeColHelperKey, setActiveColHelperKey] = useState<string | null>(null);
   const [expandedHooksKey, setExpandedHooksKey] = useState<string | null>(null);
@@ -552,6 +601,24 @@ export function KanbanWorkspaceModal({
       setFilterCEL(bCel);
       setShowBoardCelAdvanced(Boolean(bCel.trim()));
       setGroupByParent(Boolean(workspace.group_by_parent));
+      setDefaultSort(workspace.default_sort || 'position');
+      setLabelCatalog(
+        Array.isArray(workspace.label_catalog) && workspace.label_catalog.length > 0
+          ? workspace.label_catalog.map((l) => ({ ...l }))
+          : defaultTemplateLabelCatalog('agent_automation')
+      );
+      setSkillConfig({
+        enabled: Boolean(workspace.skill_config?.enabled),
+        skill_slug: workspace.skill_config?.skill_slug || '',
+        auto_commit: Boolean(workspace.skill_config?.auto_commit),
+        sync_mode: workspace.skill_config?.sync_mode || 'commit',
+        sync_github_labels: Boolean(workspace.skill_config?.sync_github_labels),
+        custom_instructions: workspace.skill_config?.custom_instructions || '',
+        rules: Array.isArray(workspace.skill_config?.rules)
+          ? workspace.skill_config.rules.map((r) => ({ ...r }))
+          : [],
+      });
+      setSyncState(workspace.sync_state || {});
       setActiveTemplateId('');
       setColumns(
         resolveWorkspaceColumns(workspace.columns).map((c) => ({
@@ -573,6 +640,10 @@ export function KanbanWorkspaceModal({
       setFilterCEL(initialFilterCEL || '');
       setShowBoardCelAdvanced(Boolean(initialFilterCEL?.trim()));
       setGroupByParent(initialGroupByParent);
+      setDefaultSort('position');
+      setLabelCatalog(defaultTemplateLabelCatalog('agent_automation'));
+      setSkillConfig(defaultTemplateSkillConfig('agent_automation'));
+      setSyncState({});
       setActiveTemplateId('agent_automation');
       setColumns(templateToEditableRows('agent_automation'));
     }
@@ -581,6 +652,10 @@ export function KanbanWorkspaceModal({
     setShowBoardCelHelper(false);
     setProjectPrompt('');
     setProjectCelNotice('');
+    setNewLabelName('');
+    setNewLabelDesc('');
+    setSyncError('');
+    setSyncGitHubToken('');
   }, [open, workspace, initialProjectCEL, initialFilterCEL, initialGroupByParent]);
 
   const compiledProject = useMemo(() => compileProjectCEL(projectCEL), [projectCEL]);
@@ -747,12 +822,105 @@ export function KanbanWorkspaceModal({
     }
   };
 
+  const skillPreview = useMemo(
+    () => buildManagedSkillName(name || 'workspace', skillConfig.skill_slug, workspace?.id),
+    [name, skillConfig.skill_slug, workspace?.id]
+  );
+
+  const groupedLabels = useMemo(() => {
+    const groups = new Map<string, KanbanLabelDef[]>();
+    for (const def of labelCatalog) {
+      const grp = def.group || (def.name.includes(':') ? def.name.split(':')[0] : 'general');
+      if (!groups.has(grp)) groups.set(grp, []);
+      groups.get(grp)!.push(def);
+    }
+    return [...groups.entries()];
+  }, [labelCatalog]);
+
   if (!open) return null;
 
   const applyTemplate = (templateId: WorkspaceTemplate['id']) => {
+    const tpl = WORKSPACE_TEMPLATES.find((t) => t.id === templateId) || WORKSPACE_TEMPLATES[0];
     setActiveTemplateId(templateId);
+    setDefaultSort(tpl.defaultSort || 'position');
     setColumns(templateToEditableRows(templateId));
+    setLabelCatalog(defaultTemplateLabelCatalog(templateId));
+    setSkillConfig((prev) => {
+      const defaults = defaultTemplateSkillConfig(templateId);
+      return {
+        ...defaults,
+        skill_slug: prev.skill_slug || '',
+        auto_commit: prev.auto_commit,
+        sync_mode: prev.sync_mode || defaults.sync_mode,
+        sync_github_labels: prev.sync_github_labels,
+      };
+    });
     setActiveColHelperKey(null);
+  };
+
+  const toggleCatalogLabel = (labelName: string) => {
+    setLabelCatalog((prev) =>
+      prev.map((l) => (l.name === labelName ? { ...l, enabled: !l.enabled } : l))
+    );
+  };
+
+  const setCatalogGroupEnabled = (groupName: string, enabled: boolean) => {
+    setLabelCatalog((prev) =>
+      prev.map((l) => {
+        const grp = l.group || (l.name.includes(':') ? l.name.split(':')[0] : 'general');
+        return grp === groupName ? { ...l, enabled } : l;
+      })
+    );
+  };
+
+  const handleAddCustomLabel = () => {
+    const trimmed = newLabelName.trim();
+    if (!trimmed) return;
+    if (labelCatalog.some((l) => l.name.toLowerCase() === trimmed.toLowerCase())) {
+      setNewLabelName('');
+      return;
+    }
+    const grp = trimmed.includes(':') ? trimmed.split(':')[0].toLowerCase() : 'custom';
+    setLabelCatalog((prev) => [
+      ...prev,
+      {
+        name: trimmed,
+        group: grp,
+        color: newLabelColor,
+        description: newLabelDesc.trim(),
+        exclusive: newLabelExclusive,
+        enabled: true,
+      },
+    ]);
+    setNewLabelName('');
+    setNewLabelDesc('');
+  };
+
+  const handleManualSyncSkills = async () => {
+    if (!workspace?.id) return;
+    setSyncingSkills(true);
+    setSyncError('');
+    try {
+      const res = await apiFetch<KanbanWorkspaceSyncResponse>(
+        `/api/v1/kanban/workspaces/${workspace.id}/sync-skills`,
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            github_token: syncGitHubToken.trim() || undefined,
+          }),
+        }
+      );
+      if (res?.sync_state) {
+        setSyncState(res.sync_state);
+      }
+      if (res?.workspace && onWorkspaceSynced) {
+        onWorkspaceSynced(res.workspace);
+      }
+    } catch (err: any) {
+      setSyncError(err?.message || 'スキル同期に失敗しました');
+    } finally {
+      setSyncingSkills(false);
+    }
   };
 
   const moveCol = (idx: number, dir: -1 | 1) => {
@@ -877,6 +1045,7 @@ export function KanbanWorkspaceModal({
       github_repo: primaryGitHubRepo,
       filter_cel: filterCEL.trim(),
       group_by_parent: groupByParent,
+      default_sort: defaultSort,
       columns: columns.map((c) => {
         const cleanId = c.id.trim();
         const colOut: KanbanColumnConfig = {
@@ -899,6 +1068,12 @@ export function KanbanWorkspaceModal({
         }
         return colOut;
       }),
+      label_catalog: labelCatalog,
+      skill_config: {
+        ...skillConfig,
+        skill_slug: (skillConfig.skill_slug || '').trim(),
+        custom_instructions: (skillConfig.custom_instructions || '').trim(),
+      },
     });
   };
 
@@ -1807,17 +1982,429 @@ export function KanbanWorkspaceModal({
           </div>
         </div>
 
-        {/* Parent grouping & Optional board-wide CEL filter */}
-        <div className="space-y-2.5 pt-2 border-t border-slate-800">
-          <label className="flex items-center gap-2 text-xs text-slate-200 cursor-pointer">
+        {/* Workspace Label Catalog (Checkboxes by namespace) */}
+        <div
+          data-testid="workspace-label-catalog-section"
+          className="space-y-2.5 pt-3 border-t border-slate-800"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <span className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-200">
+                <Tag className="w-3.5 h-3.5 text-amber-400" />
+                使うラベルセット（GitHub ラベル / タスク分類）
+              </span>
+              <p className="text-[11px] text-slate-400">
+                チェックしたラベルがタスク編集のワンクリック候補・生成スキル規約・GitHub ラベル同期の対象になります
+              </p>
+            </div>
+            <span className="text-[11px] font-mono text-slate-400">
+              {labelCatalog.filter((l) => l.enabled).length} / {labelCatalog.length} 有効
+            </span>
+          </div>
+
+          <div className="space-y-2 max-h-64 overflow-y-auto pr-1">
+            {groupedLabels.map(([groupName, items]) => {
+              const allOn = items.every((i) => i.enabled);
+              const isExclusive = items.some((i) => i.exclusive);
+              return (
+                <div
+                  key={groupName}
+                  className="p-2.5 rounded-xl bg-slate-950/70 border border-slate-800 space-y-1.5"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5">
+                      <span className="text-[11px] font-mono font-semibold text-indigo-300">
+                        {groupName}:*
+                      </span>
+                      <span className="text-[10px] px-1.5 py-0.2 rounded bg-slate-900 border border-slate-800 text-slate-400">
+                        {isExclusive ? '単一選択（排他）' : '複数選択可'}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setCatalogGroupEnabled(groupName, !allOn)}
+                      className="text-[10px] text-indigo-300 hover:text-indigo-200"
+                    >
+                      {allOn ? 'すべて解除' : 'すべて選択'}
+                    </button>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                    {items.map((def) => (
+                      <label
+                        key={def.name}
+                        className={`flex items-start gap-2 px-2 py-1.5 rounded-lg border cursor-pointer transition ${
+                          def.enabled
+                            ? 'bg-slate-900/90 border-indigo-500/40 text-slate-100'
+                            : 'bg-slate-950/60 border-slate-800/80 text-slate-500 hover:border-slate-700'
+                        }`}
+                      >
+                        <input
+                          type="checkbox"
+                          data-testid={`workspace-label-checkbox-${def.name}`}
+                          checked={def.enabled}
+                          onChange={() => toggleCatalogLabel(def.name)}
+                          className="mt-0.5 rounded border-slate-600 text-indigo-500 shrink-0"
+                        />
+                        <div className="min-w-0 flex-1">
+                          <span
+                            className={`inline-block text-[10px] font-mono px-1.5 py-0.2 rounded border ${labelBadgeClass(
+                              def.name,
+                              labelCatalog
+                            )}`}
+                          >
+                            {def.name}
+                          </span>
+                          {def.description && (
+                            <div className="text-[10px] text-slate-400 leading-snug mt-0.5 truncate" title={def.description}>
+                              {def.description}
+                            </div>
+                          )}
+                        </div>
+                      </label>
+                    ))}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+
+          {/* Add custom label */}
+          <div className="flex flex-wrap items-center gap-1.5 p-2 rounded-lg bg-slate-950/60 border border-slate-800">
             <input
-              type="checkbox"
-              data-testid="workspace-group-by-parent-checkbox"
-              checked={groupByParent}
-              onChange={(e) => setGroupByParent(e.target.checked)}
+              data-testid="workspace-custom-label-input"
+              value={newLabelName}
+              onChange={(e) => setNewLabelName(e.target.value)}
+              placeholder="カスタムラベル追加 (例: layer:k8s)"
+              className="flex-1 min-w-[140px] bg-slate-900 border border-slate-700 rounded px-2 py-1 text-xs font-mono text-slate-100"
             />
-            デフォルトで親Issue単位の集約表示を有効にする
-          </label>
+            <input
+              value={newLabelDesc}
+              onChange={(e) => setNewLabelDesc(e.target.value)}
+              placeholder="説明（任意）"
+              className="flex-1 min-w-[120px] bg-slate-900 border border-slate-700 rounded px-2 py-1 text-xs text-slate-200"
+            />
+            <select
+              aria-label="カスタムラベル色"
+              value={newLabelColor}
+              onChange={(e) => setNewLabelColor(e.target.value as ColumnColorName)}
+              className="bg-slate-900 border border-slate-700 rounded px-1.5 py-1 text-[11px] text-slate-300"
+            >
+              {COLUMN_COLOR_OPTIONS.map((opt) => (
+                <option key={opt.id} value={opt.id}>
+                  {opt.label}
+                </option>
+              ))}
+            </select>
+            <label className="inline-flex items-center gap-1 text-[11px] text-slate-400 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={newLabelExclusive}
+                onChange={(e) => setNewLabelExclusive(e.target.checked)}
+              />
+              排他
+            </label>
+            <button
+              type="button"
+              onClick={handleAddCustomLabel}
+              disabled={!newLabelName.trim()}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-xs text-slate-200"
+            >
+              <Plus className="w-3 h-3" /> 追加
+            </button>
+          </div>
+        </div>
+
+        {/* Workspace Repository Skill & Auto-Commit Sync */}
+        <div
+          data-testid="workspace-skill-config-section"
+          className="space-y-2.5 pt-3 border-t border-slate-800"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <label className="inline-flex items-center gap-2 text-xs font-medium text-slate-200 cursor-pointer">
+              <input
+                type="checkbox"
+                data-testid="workspace-skill-enabled-checkbox"
+                checked={Boolean(skillConfig.enabled)}
+                onChange={(e) =>
+                  setSkillConfig((prev) => ({ ...prev, enabled: e.target.checked }))
+                }
+                className="rounded border-slate-600 text-indigo-500"
+              />
+              <FileCode2 className="w-3.5 h-3.5 text-emerald-400" />
+              <span>配下リポジトリへ Workspace 専用スキルを導入・管理する</span>
+            </label>
+          </div>
+
+          {skillConfig.enabled && (
+            <div className="space-y-3 p-3 rounded-xl bg-slate-950/70 border border-slate-800">
+              {/* Skill Name Preview & Custom Slug */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 items-start">
+                <div>
+                  <label className="block text-[11px] text-slate-400 mb-1">
+                    スキル識別名 (slug・任意 / 空欄時は Workspace 名から自動生成)
+                  </label>
+                  <input
+                    data-testid="workspace-skill-slug-input"
+                    value={skillConfig.skill_slug || ''}
+                    onChange={(e) =>
+                      setSkillConfig((prev) => ({ ...prev, skill_slug: e.target.value }))
+                    }
+                    placeholder="例: prod-infra / vibe-planet"
+                    className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs font-mono text-indigo-200"
+                  />
+                  {skillPreview.usedFallback && !(skillConfig.skill_slug || '').trim() && (
+                    <p className="text-[10px] text-amber-300/90 mt-1">
+                      日本語のみの Workspace 名のため仮スラッグになります。識別しやすい英数字 slug（例: prod-infra）の指定をおすすめします。
+                    </p>
+                  )}
+                </div>
+                <div className="p-2.5 rounded-lg bg-slate-900/90 border border-slate-800 space-y-1">
+                  <div className="text-[10px] text-slate-400">生成されるスキル名 / 配置パス</div>
+                  <div
+                    data-testid="workspace-skill-name-preview"
+                    className="text-xs font-mono font-semibold text-emerald-300 break-all"
+                  >
+                    {skillPreview.skillName}
+                  </div>
+                  <div
+                    data-testid="workspace-skill-path-preview"
+                    className="text-[10px] font-mono text-slate-400 break-all"
+                  >
+                    {skillPreview.relPath}
+                  </div>
+                </div>
+              </div>
+
+              {/* Workflow / Ops Rules Checkboxes */}
+              <div className="space-y-1.5">
+                <div className="text-[11px] font-medium text-slate-300">
+                  スキルに組み込む運用ルール（Checkbox で選択）
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                  {(skillConfig.rules || []).map((rule) => (
+                    <label
+                      key={rule.id}
+                      className={`flex items-start gap-2 p-2 rounded-lg border cursor-pointer transition ${
+                        rule.enabled
+                          ? 'bg-emerald-500/10 border-emerald-500/40 text-slate-100'
+                          : 'bg-slate-900/70 border-slate-800 text-slate-400 hover:border-slate-700'
+                      }`}
+                    >
+                      <input
+                        type="checkbox"
+                        data-testid={`workspace-skill-rule-checkbox-${rule.id}`}
+                        checked={rule.enabled}
+                        onChange={() =>
+                          setSkillConfig((prev) => ({
+                            ...prev,
+                            rules: (prev.rules || []).map((r) =>
+                              r.id === rule.id ? { ...r, enabled: !r.enabled } : r
+                            ),
+                          }))
+                        }
+                        className="mt-0.5 rounded border-slate-600 text-emerald-500 shrink-0"
+                      />
+                      <div className="min-w-0 flex-1">
+                        <div className="text-xs font-medium leading-snug">{rule.name}</div>
+                        {rule.description && (
+                          <div className="text-[10px] text-slate-400 leading-snug mt-0.5">
+                            {rule.description}
+                          </div>
+                        )}
+                      </div>
+                    </label>
+                  ))}
+                </div>
+              </div>
+
+              {/* Custom Instructions */}
+              <div>
+                <label className="block text-[11px] text-slate-400 mb-1">
+                  追加ガードレール・Workspace 固有指示（任意 / SKILL.md に追記）
+                </label>
+                <textarea
+                  rows={2}
+                  data-testid="workspace-skill-custom-instructions"
+                  value={skillConfig.custom_instructions || ''}
+                  onChange={(e) =>
+                    setSkillConfig((prev) => ({
+                      ...prev,
+                      custom_instructions: e.target.value,
+                    }))
+                  }
+                  placeholder="例: 本番クラスタ更新は JST 02:00-05:00 のメンテナンス窓でのみ適用すること"
+                  className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-slate-100"
+                />
+              </div>
+
+              {/* Auto-Commit & GitHub Labels Sync Controls */}
+              <div className="space-y-2 pt-2 border-t border-slate-800/80">
+                <div className="flex flex-wrap items-center gap-3">
+                  <label className="inline-flex items-center gap-1.5 text-xs text-slate-200 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      data-testid="workspace-skill-auto-commit-checkbox"
+                      checked={Boolean(skillConfig.auto_commit)}
+                      onChange={(e) =>
+                        setSkillConfig((prev) => ({ ...prev, auto_commit: e.target.checked }))
+                      }
+                      className="rounded border-slate-600 text-indigo-500"
+                    />
+                    <span>保存時に配下リポジトリへ自動コミット（隔離 Worktree 経由）</span>
+                  </label>
+
+                  <select
+                    aria-label="同期反映方式"
+                    data-testid="workspace-skill-sync-mode-select"
+                    value={skillConfig.sync_mode || 'commit'}
+                    onChange={(e) =>
+                      setSkillConfig((prev) => ({ ...prev, sync_mode: e.target.value }))
+                    }
+                    className="bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 text-xs text-slate-200"
+                  >
+                    <option value="commit">ローカルコミットのみ (default branch)</option>
+                    <option value="commit_and_push">コミット & Push (default branch)</option>
+                    <option value="branch_pr">専用ブランチへ Push & PR 作成</option>
+                  </select>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-3">
+                  <label className="inline-flex items-center gap-1.5 text-xs text-slate-300 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      data-testid="workspace-skill-sync-gh-labels-checkbox"
+                      checked={Boolean(skillConfig.sync_github_labels)}
+                      onChange={(e) =>
+                        setSkillConfig((prev) => ({
+                          ...prev,
+                          sync_github_labels: e.target.checked,
+                        }))
+                      }
+                      className="rounded border-slate-600 text-indigo-500"
+                    />
+                    <span>有効ラベルを GitHub リポジトリの Labels にも同期する</span>
+                  </label>
+                  {skillConfig.sync_github_labels && workspace && (
+                    <input
+                      type="password"
+                      value={syncGitHubToken}
+                      onChange={(e) => setSyncGitHubToken(e.target.value)}
+                      placeholder="GitHub Token (空欄時はサーバー GITHUB_TOKEN)"
+                      className="flex-1 min-w-[200px] bg-slate-900 border border-slate-700 rounded px-2 py-1 text-[11px] font-mono text-slate-200"
+                    />
+                  )}
+                </div>
+              </div>
+
+              {/* Per-Repo Sync Status & Manual Re-sync (when editing an existing workspace) */}
+              {workspace && (
+                <div className="space-y-1.5 pt-2 border-t border-slate-800/80">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] font-medium text-slate-300">
+                      リポジトリ同期ステータス
+                      {syncState.skill_name && (
+                        <span className="ml-1.5 font-mono text-[10px] text-emerald-300">
+                          ({syncState.skill_name})
+                        </span>
+                      )}
+                    </span>
+                    <button
+                      type="button"
+                      data-testid="workspace-sync-now-btn"
+                      disabled={syncingSkills || busy}
+                      onClick={handleManualSyncSkills}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-emerald-600/20 hover:bg-emerald-600/30 border border-emerald-500/40 text-[11px] text-emerald-200 disabled:opacity-50"
+                    >
+                      <RefreshCw className={`w-3 h-3 ${syncingSkills ? 'animate-spin' : ''}`} />
+                      {syncingSkills ? '同期中...' : '今すぐ配下リポへ同期'}
+                    </button>
+                  </div>
+                  {syncError && (
+                    <div className="text-[11px] text-rose-400">{syncError}</div>
+                  )}
+                  {(syncState.repos || []).length === 0 ? (
+                    <div className="text-[11px] text-slate-500">
+                      まだ同期履歴がありません。保存または「今すぐ配下リポへ同期」で導入できます。
+                    </div>
+                  ) : (
+                    <div className="space-y-1">
+                      {(syncState.repos || []).map((repo) => (
+                        <div
+                          key={repo.project_id}
+                          data-testid={`workspace-sync-status-${repo.project_id}`}
+                          className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-slate-900/80 border border-slate-800 text-[11px]"
+                        >
+                          <div className="flex items-center gap-2 min-w-0">
+                            <span className="font-medium text-slate-200 truncate">
+                              {repo.project_name}
+                            </span>
+                            <span
+                              className={`px-1.5 py-0.2 rounded font-mono text-[10px] ${
+                                repo.status === 'synced' || repo.status === 'no_change'
+                                  ? 'bg-emerald-500/15 text-emerald-300'
+                                  : repo.status === 'offline' || repo.status === 'skipped'
+                                  ? 'bg-amber-500/15 text-amber-300'
+                                  : 'bg-rose-500/15 text-rose-300'
+                              }`}
+                            >
+                              {repo.status}
+                            </span>
+                            {repo.commit_hash && (
+                              <span className="font-mono text-[10px] text-slate-400">
+                                {repo.commit_hash.slice(0, 8)}
+                              </span>
+                            )}
+                            {repo.pr_url && (
+                              <a
+                                href={repo.pr_url}
+                                target="_blank"
+                                rel="noreferrer"
+                                className="inline-flex items-center gap-0.5 text-indigo-300 hover:underline"
+                              >
+                                PR <ExternalLink className="w-2.5 h-2.5" />
+                              </a>
+                            )}
+                          </div>
+                          {repo.error && (
+                            <span className="text-[10px] text-rose-300 truncate max-w-[260px]" title={repo.error}>
+                              {repo.error}
+                            </span>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+
+        {/* Default Sort, Parent grouping & Optional board-wide CEL filter */}
+        <div className="space-y-2.5 pt-2 border-t border-slate-800">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <label className="flex items-center gap-2 text-xs text-slate-200 cursor-pointer">
+              <input
+                type="checkbox"
+                data-testid="workspace-group-by-parent-checkbox"
+                checked={groupByParent}
+                onChange={(e) => setGroupByParent(e.target.checked)}
+              />
+              デフォルトで親Issue単位の集約表示を有効にする
+            </label>
+            <label className="inline-flex items-center gap-2 text-xs text-slate-300">
+              <span>カラム内並び順</span>
+              <select
+                data-testid="workspace-default-sort-select"
+                value={defaultSort || 'position'}
+                onChange={(e) => setDefaultSort(e.target.value as KanbanSortMode)}
+                className="bg-slate-950 border border-slate-700 rounded-lg px-2 py-1 text-xs text-slate-200"
+              >
+                <option value="position">手動順 (position)</option>
+                <option value="priority">優先度順 (urgent → low)</option>
+              </select>
+            </label>
+          </div>
 
           <div>
             <button

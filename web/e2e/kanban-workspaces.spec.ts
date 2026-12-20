@@ -1003,11 +1003,11 @@ test.describe('Kanban Workspaces, CEL Filtering, Editing & Parent Issue Grouping
     expect(docsResp.status()).toBe(200);
     expect(await docsResp.text()).toContain('CEL 式リファレンス');
 
-    // 2. Verify default new workspace uses Agent Automation template (includes needs_attention, no legacy-only backlog requirement)
-    await expect(page.getByTestId('workspace-col-cel-todo')).toHaveValue('status in ["backlog", "todo"]');
-    await expect(page.getByTestId('workspace-col-cel-in_progress')).toHaveValue('status == "in_progress" && !needs_attention');
+    // 2. Verify default new workspace uses Agent Automation template (abnormal needs_attention separate + unified in_review human queue)
+    await expect(page.getByTestId('workspace-col-cel-todo')).toHaveValue('status in ["backlog", "todo"] && !needs_attention && agent_status != "waiting_permission"');
+    await expect(page.getByTestId('workspace-col-cel-in_progress')).toHaveValue('status == "in_progress" && !needs_attention && agent_status != "waiting_permission"');
     await expect(page.getByTestId('workspace-col-cel-needs_attention')).toHaveValue('status == "needs_attention" || needs_attention');
-    await expect(page.getByTestId('workspace-col-cel-in_review')).toHaveValue('status == "in_review"');
+    await expect(page.getByTestId('workspace-col-cel-in_review')).toHaveValue('(status == "in_review" || agent_status == "waiting_permission") && !needs_attention');
     await expect(page.getByTestId('workspace-col-cel-done')).toHaveValue('status == "done"');
 
     // 3. Multi-select two projects (vibe-planet and vibe-agent)
@@ -1050,7 +1050,7 @@ test.describe('Kanban Workspaces, CEL Filtering, Editing & Parent Issue Grouping
     expect(createdPayloads[0].project_ids).toEqual(['proj-planet', 'proj-agent']);
     expect(createdPayloads[0].github_repo).toBe('elda27/vibe-planet');
     expect(createdPayloads[0].columns).toEqual([
-      { id: 'in_progress', label: '作業中', cel: 'status == "in_progress" && !needs_attention', color: 'indigo', hidden: false },
+      { id: 'in_progress', label: '作業中', cel: 'status == "in_progress" && !needs_attention && agent_status != "waiting_permission"', color: 'indigo', hidden: false },
       { id: 'urgent_bugs', label: 'Urgent Bugs', cel: 'priority == "urgent" && "bug" in labels', color: 'cyan', hidden: false },
     ]);
 
@@ -1223,7 +1223,7 @@ test.describe('Kanban Workspaces, CEL Filtering, Editing & Parent Issue Grouping
 
     await page.goto('/#kanban');
 
-    // 1. Default board shows Automation Summary Strip & surfaces unhandled/needs_attention tasks with failure notes
+    // 1. Default board shows Automation Summary Strip & separates abnormal/failed (needs_attention) from human review/approval (in_review)
     const summary = page.getByTestId('kanban-automation-summary');
     await expect(summary).toBeVisible();
     await expect(summary).toContainText('作業中');
@@ -1234,42 +1234,43 @@ test.describe('Kanban Workspaces, CEL Filtering, Editing & Parent Issue Grouping
     await expect(needsAttentionCol).toBeVisible();
     await expect(needsAttentionCol).toContainText('Rotate RDS root certificate');
     await expect(needsAttentionCol).toContainText('terraform apply failed: maintenance window locked');
-    await expect(needsAttentionCol).toContainText('Expand production VPC subnet');
+    await expect(needsAttentionCol).not.toContainText('Expand production VPC subnet');
+    await expect(page.getByTestId('kanban-col-in_review')).toContainText('Expand production VPC subnet');
 
-    // 2. Create an Infra / SRE Ops workspace using the built-in template
+    // 2. Create an Infra / SRE Ops workspace using the built-in 5-column template (abnormal separate + unified human review)
     await page.getByTestId('kanban-new-workspace-btn').click();
     await expect(page.getByTestId('kanban-workspace-modal')).toBeVisible();
     await page.getByTestId('workspace-name-input').fill('Infra Ops Control');
     await page.getByTestId('workspace-template-infra_ops').click();
 
-    // Verify Infra Ops template populates semantic state columns (plan_review, applying, needs_attention, verifying, completed)
-    await expect(page.getByTestId('workspace-col-row-plan_review')).toBeVisible();
-    await expect(page.getByTestId('workspace-col-row-applying')).toBeVisible();
+    // Verify Infra Ops template populates the 5 unified columns (needs_attention, todo, in_progress, in_review, done)
     await expect(page.getByTestId('workspace-col-row-needs_attention')).toBeVisible();
-    await expect(page.getByTestId('workspace-col-row-verifying')).toBeVisible();
-    await expect(page.getByTestId('workspace-col-row-completed')).toBeVisible();
+    await expect(page.getByTestId('workspace-col-row-todo')).toBeVisible();
+    await expect(page.getByTestId('workspace-col-row-in_progress')).toBeVisible();
+    await expect(page.getByTestId('workspace-col-row-in_review')).toBeVisible();
+    await expect(page.getByTestId('workspace-col-row-done')).toBeVisible();
 
     await page.getByTestId('workspace-save-btn').click();
     await expect(page.getByTestId('kanban-workspace-modal')).toHaveCount(0);
 
-    // 3. Infra Ops board routes tasks accurately into domain-specific lanes
-    await expect(page.getByTestId('kanban-col-plan_review')).toContainText('Expand production VPC subnet');
-    await expect(page.getByTestId('kanban-col-applying')).toContainText('Upgrade ingress controller');
+    // 3. Infra Ops board routes failed tasks into abnormal slot and both waiting_permission & review tasks into unified in_review column
     await expect(page.getByTestId('kanban-col-needs_attention')).toContainText('Rotate RDS root certificate');
-    await expect(page.getByTestId('kanban-col-verifying')).toContainText('Tune Prometheus alert rules');
+    await expect(page.getByTestId('kanban-col-in_progress')).toContainText('Upgrade ingress controller');
+    await expect(page.getByTestId('kanban-col-in_review')).toContainText('Expand production VPC subnet');
+    await expect(page.getByTestId('kanban-col-in_review')).toContainText('Tune Prometheus alert rules');
 
-    // 4. Dragging a card onto a domain state column (verifying) moves it to status="verifying"
-    const runningCard = page.getByTestId('kanban-col-applying').getByText('Upgrade ingress controller');
-    await runningCard.dragTo(page.getByTestId('kanban-col-verifying'));
+    // 4. Dragging a card onto the unified human review column moves it to status="in_review"
+    const runningCard = page.getByTestId('kanban-col-in_progress').getByText('Upgrade ingress controller');
+    await runningCard.dragTo(page.getByTestId('kanban-col-in_review'));
     await expect.poll(() => movedRequests.length).toBe(1);
-    expect(movedRequests[0]).toEqual({ taskId: 't-running', status: 'verifying' });
+    expect(movedRequests[0]).toEqual({ taskId: 't-running', status: 'in_review' });
 
-    // 5. Task drawer status selector includes the active Infra Ops states (e.g. plan_review, applying, verifying)
+    // 5. Task drawer status selector includes the active Infra Ops 5-column states
     await page.getByText('Rotate RDS root certificate').click();
     const drawerStatusSelect = page.getByTestId('task-drawer-status-select');
     await expect(drawerStatusSelect).toBeVisible();
-    await expect(drawerStatusSelect.locator('option[value="plan_review"]')).toHaveCount(1);
-    await expect(drawerStatusSelect.locator('option[value="verifying"]')).toHaveCount(1);
+    await expect(drawerStatusSelect.locator('option[value="needs_attention"]')).toHaveCount(1);
+    await expect(drawerStatusSelect.locator('option[value="in_review"]')).toHaveCount(1);
   });
 
   test('configures per-column hooks (auto review), shows column hook badge on board, and displays hook run history in task drawer', async ({ page }) => {

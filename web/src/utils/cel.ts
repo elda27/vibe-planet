@@ -358,9 +358,35 @@ export function computeTaskNeedsAttention(status?: string, agentStatus?: string)
   const as = (agentStatus || '').trim().toLowerCase();
   if (st === 'needs_attention') return true;
   if (TERMINAL_TASK_STATUSES.has(st)) return false;
-  if (as === 'waiting_permission') return true;
-  if (ACTIVE_WORKING_STATUSES.has(st) && (as === 'failed' || as === 'cancelled')) return true;
+  if (as === 'failed' || as === 'cancelled') return true;
   return false;
+}
+
+export function computeTaskWaitingHuman(status?: string, agentStatus?: string): boolean {
+  const st = (status || '').trim().toLowerCase();
+  const as = (agentStatus || '').trim().toLowerCase();
+  if (TERMINAL_TASK_STATUSES.has(st) || computeTaskNeedsAttention(st, as)) return false;
+  return as === 'waiting_permission' || st === 'in_review' || st === 'plan_review' || st === 'verifying' || st === 'triage';
+}
+
+const PRIORITY_RANK: Record<string, number> = {
+  urgent: 0,
+  high: 1,
+  medium: 2,
+  low: 3,
+};
+
+export function sortTasksForColumn(tasks: Task[], sortMode: 'priority' | 'position' = 'position'): Task[] {
+  if (sortMode !== 'priority') {
+    return tasks;
+  }
+  return [...tasks].sort((a, b) => {
+    const ra = PRIORITY_RANK[(a.priority || 'medium').toLowerCase()] ?? 2;
+    const rb = PRIORITY_RANK[(b.priority || 'medium').toLowerCase()] ?? 2;
+    if (ra !== rb) return ra - rb;
+    if ((a.position ?? 0) !== (b.position ?? 0)) return (a.position ?? 0) - (b.position ?? 0);
+    return (b.updated_at || '').localeCompare(a.updated_at || '');
+  });
 }
 
 export function inferStatusFromColumn(col: { id: string; cel?: string }): string | null {
@@ -423,6 +449,7 @@ function buildEnv(task: Task, project?: Project): Record<string, any> {
   const automationNote = task.automation_note || '';
   const hasSession = Boolean((task.active_session_id || '').trim() || (task.active_workspace_id || '').trim());
   const needsAttention = computeTaskNeedsAttention(task.status, agentStatus);
+  const waitingHuman = computeTaskWaitingHuman(task.status, agentStatus);
   const projRepo = extractGitHubRepoFromURL(project?.repo_url);
   const projObj = {
     id: project?.id || task.project_id || '',
@@ -461,6 +488,8 @@ function buildEnv(task: Task, project?: Project): Record<string, any> {
     needs_attention: needsAttention,
     is_unhandled: needsAttention,
     is_blocked: needsAttention,
+    waiting_human: waitingHuman,
+    needs_review: waitingHuman,
     is_github: isGitHub,
     project_id: projObj.id,
     project_name: projObj.name,

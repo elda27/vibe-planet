@@ -434,6 +434,67 @@ export interface KanbanHookRun {
   finished_at?: string;
 }
 
+export type KanbanSortMode = '' | 'position' | 'priority';
+
+export interface KanbanLabelDef {
+  name: string;
+  group?: string;
+  color?: string;
+  description?: string;
+  exclusive?: boolean;
+  enabled: boolean;
+}
+
+export interface KanbanSkillRule {
+  id: string;
+  name: string;
+  description?: string;
+  match_cel?: string;
+  guidance?: string;
+  enabled: boolean;
+}
+
+export interface KanbanSkillConfig {
+  enabled: boolean;
+  skill_slug?: string;
+  auto_commit?: boolean;
+  sync_mode?: 'commit' | 'commit_and_push' | 'branch_pr' | string;
+  sync_github_labels?: boolean;
+  custom_instructions?: string;
+  rules?: KanbanSkillRule[];
+}
+
+export interface KanbanRepoSyncStatus {
+  project_id: string;
+  project_name: string;
+  agent_id?: string;
+  repo_path?: string;
+  skill_name?: string;
+  skill_path?: string;
+  status: 'synced' | 'no_change' | 'removed' | 'offline' | 'skipped' | 'error' | string;
+  sync_mode?: string;
+  branch?: string;
+  commit_hash?: string;
+  pr_url?: string;
+  content_sha256?: string;
+  labels_synced?: number;
+  labels_error?: string;
+  error?: string;
+  synced_at?: string;
+}
+
+export interface KanbanWorkspaceSyncState {
+  skill_name?: string;
+  content_sha256?: string;
+  last_synced_at?: string;
+  repos?: KanbanRepoSyncStatus[];
+}
+
+export interface KanbanWorkspaceSyncResponse {
+  workspace: KanbanWorkspace;
+  sync_state: KanbanWorkspaceSyncState;
+}
+
 export interface KanbanWorkspace {
   id: string;
   project_id?: string;
@@ -445,7 +506,11 @@ export interface KanbanWorkspace {
   github_repo?: string;
   filter_cel: string;
   group_by_parent: boolean;
+  default_sort?: KanbanSortMode;
   columns: KanbanColumnConfig[];
+  label_catalog?: KanbanLabelDef[];
+  skill_config?: KanbanSkillConfig;
+  sync_state?: KanbanWorkspaceSyncState;
   position: number;
   created_at: string;
   updated_at: string;

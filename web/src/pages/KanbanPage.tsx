@@ -2,6 +2,7 @@ import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'rea
 import {
   AlertCircle,
   AlertTriangle,
+  ArrowUpDown,
   BookOpen,
   CheckCircle2,
   ChevronDown,
@@ -25,6 +26,7 @@ import {
   Play,
   Plus,
   RefreshCw,
+  RotateCcw,
   Save,
   Search,
   ShieldAlert,
@@ -41,6 +43,9 @@ import {
   GitHubSyncResponse,
   KanbanColumnConfig,
   KanbanHookRun,
+  KanbanLabelDef,
+  KanbanSkillConfig,
+  KanbanSortMode,
   KanbanWorkspace,
   LiveEvent,
   Project,
@@ -75,7 +80,9 @@ import {
   isTerminalTaskStatus,
   isValidTaskStatus,
   resolveWorkspaceProjects,
+  sortTasksForColumn,
 } from '../utils/cel';
+import { labelBadgeClass, toggleLabelWithCatalog } from '../utils/kanbanPresets';
 import { groupTasksByParent } from '../utils/kanbanGrouping';
 
 interface Props {
@@ -170,6 +177,7 @@ export function KanbanPage({
   const [showMoreMenu, setShowMoreMenu] = useState(false);
   const moreMenuRef = useRef<HTMLDivElement | null>(null);
   const [groupByParent, setGroupByParent] = useState(false);
+  const [sortMode, setSortMode] = useState<'priority' | 'position'>('position');
   const [collapsedParentGroups, setCollapsedParentGroups] = useState<Record<string, boolean>>({});
   const [showWorkspaceModal, setShowWorkspaceModal] = useState(false);
   const [editingWorkspace, setEditingWorkspace] = useState<KanbanWorkspace | null>(null);
@@ -234,14 +242,28 @@ export function KanbanPage({
     [kanbanWorkspaces, activeKanbanWorkspaceId]
   );
 
+  const activeLabelCatalog = useMemo<KanbanLabelDef[]>(
+    () => (activeKanbanWorkspace?.label_catalog || []).filter((l) => l.enabled),
+    [activeKanbanWorkspace]
+  );
+
   // If the active workspace was deleted, fall back to default All Workspaces view
   useEffect(() => {
     if (activeKanbanWorkspaceId && !kanbanWorkspaces.some((w) => w.id === activeKanbanWorkspaceId)) {
       setActiveKanbanWorkspaceId('');
       setCelFilter('');
       setGroupByParent(false);
+      setSortMode('position');
     }
   }, [activeKanbanWorkspaceId, kanbanWorkspaces, setActiveKanbanWorkspaceId]);
+
+  useEffect(() => {
+    if (activeKanbanWorkspace) {
+      setSortMode(activeKanbanWorkspace.default_sort === 'priority' ? 'priority' : 'position');
+    } else {
+      setSortMode('position');
+    }
+  }, [activeKanbanWorkspace?.id, activeKanbanWorkspace?.default_sort]);
 
   const selectKanbanWorkspace = useCallback(
     (ws: KanbanWorkspace | null) => {
@@ -249,11 +271,13 @@ export function KanbanPage({
         setActiveKanbanWorkspaceId('');
         setCelFilter('');
         setGroupByParent(false);
+        setSortMode('position');
         return;
       }
       setActiveKanbanWorkspaceId(ws.id);
       setCelFilter(ws.filter_cel || '');
       setGroupByParent(Boolean(ws.group_by_parent));
+      setSortMode(ws.default_sort === 'priority' ? 'priority' : 'position');
     },
     [setActiveKanbanWorkspaceId]
   );
@@ -377,11 +401,11 @@ export function KanbanPage({
       const as = (t.agent_status || '').toLowerCase();
       const attn = computeTaskNeedsAttention(st, as);
       if (attn) needsAttention++;
-      if (!isTerminalTaskStatus(st) && as === 'waiting_permission') waitingPermission++;
-      if (!attn && (as === 'running' || st === 'in_progress' || st === 'applying' || st === 'investigating')) {
+      if (!isTerminalTaskStatus(st) && !attn && as === 'waiting_permission') waitingPermission++;
+      if (!attn && as !== 'waiting_permission' && (as === 'running' || st === 'in_progress' || st === 'applying' || st === 'investigating')) {
         working++;
       }
-      if (st === 'in_review' || st === 'verifying' || st === 'mitigated') {
+      if (!attn && (st === 'in_review' || st === 'verifying' || st === 'mitigated' || st === 'plan_review' || st === 'triage' || (!isTerminalTaskStatus(st) && as === 'waiting_permission'))) {
         inReview++;
       }
     }
@@ -546,36 +570,43 @@ export function KanbanPage({
     github_repo: string;
     filter_cel: string;
     group_by_parent: boolean;
+    default_sort?: KanbanSortMode;
     columns: KanbanColumnConfig[];
+    label_catalog?: KanbanLabelDef[];
+    skill_config?: KanbanSkillConfig;
   }) => {
     setBusy(true);
     setError('');
     try {
+      const saved = payload.id
+        ? await apiFetch<KanbanWorkspace>(`/api/v1/kanban/workspaces/${payload.id}`, {
+            method: 'PUT',
+            body: JSON.stringify(payload),
+          })
+        : await apiFetch<KanbanWorkspace>('/api/v1/kanban/workspaces', {
+            method: 'POST',
+            body: JSON.stringify(payload),
+          });
       if (payload.id) {
-        const updated = await apiFetch<KanbanWorkspace>(`/api/v1/kanban/workspaces/${payload.id}`, {
-          method: 'PUT',
-          body: JSON.stringify(payload),
-        });
-        onKanbanWorkspacesChange?.((prev) => prev.map((w) => (w.id === updated.id ? updated : w)));
-        setShowWorkspaceModal(false);
-        setEditingWorkspace(null);
-        setActiveKanbanWorkspaceId(updated.id);
-        setCelFilter(updated.filter_cel || '');
-        setGroupByParent(Boolean(updated.group_by_parent));
-        onRefresh();
+        onKanbanWorkspacesChange?.((prev) => prev.map((w) => (w.id === saved.id ? saved : w)));
       } else {
-        const created = await apiFetch<KanbanWorkspace>('/api/v1/kanban/workspaces', {
-          method: 'POST',
-          body: JSON.stringify(payload),
-        });
-        onKanbanWorkspacesChange?.((prev) => [...prev.filter((w) => w.id !== created.id), created]);
-        setShowWorkspaceModal(false);
-        setEditingWorkspace(null);
-        setActiveKanbanWorkspaceId(created.id);
-        setCelFilter(created.filter_cel || '');
-        setGroupByParent(Boolean(created.group_by_parent));
-        onRefresh();
+        onKanbanWorkspacesChange?.((prev) => [...prev.filter((w) => w.id !== saved.id), saved]);
       }
+      setShowWorkspaceModal(false);
+      setEditingWorkspace(null);
+      setActiveKanbanWorkspaceId(saved.id);
+      setCelFilter(saved.filter_cel || '');
+      setGroupByParent(Boolean(saved.group_by_parent));
+      setSortMode(saved.default_sort === 'priority' ? 'priority' : 'position');
+      if (saved.sync_state?.repos && saved.sync_state.repos.length > 0) {
+        const okCount = saved.sync_state.repos.filter(
+          (r) => r.status === 'synced' || r.status === 'no_change' || r.status === 'removed'
+        ).length;
+        setNotice(
+          `スキル ${saved.sync_state.skill_name || ''} を ${okCount}/${saved.sync_state.repos.length} リポジトリへ同期しました`
+        );
+      }
+      onRefresh();
     } catch (err: any) {
       setError(err.message);
     } finally {
@@ -614,9 +645,73 @@ export function KanbanPage({
       github_repo: activeKanbanWorkspace.github_repo || '',
       filter_cel: celFilter.trim(),
       group_by_parent: groupByParent,
+      default_sort: sortMode,
       columns: activeKanbanWorkspace.columns || [],
+      label_catalog: activeKanbanWorkspace.label_catalog || [],
+      skill_config: activeKanbanWorkspace.skill_config,
     });
     setNotice(`Workspace「${activeKanbanWorkspace.name}」の設定を保存しました`);
+  };
+
+  const handleRollbackHandoff = async (task: Task) => {
+    setBusy(true);
+    setError('');
+    try {
+      const nextLabels = (task.labels || []).filter((l) => {
+        const lower = l.trim().toLowerCase();
+        return !lower.startsWith('review:') && !lower.startsWith('phase:') && !lower.startsWith('outcome:');
+      });
+      nextLabels.push('outcome:rolled-back');
+      const note = task.automation_note
+        ? `${task.automation_note} (ロールバック済・別系統へ移管)`
+        : 'ロールバック完了・別系統タスクへ移管済';
+      await apiFetch<Task>(`/api/v1/tasks/${task.id}`, {
+        method: 'PUT',
+        body: JSON.stringify({
+          title: task.title,
+          description: task.description,
+          status: 'done',
+          priority: task.priority,
+          target_provider: task.target_provider,
+          target_agent_id: task.target_agent_id || '',
+          labels: nextLabels,
+          automation_note: note,
+          parent_task_id: task.parent_task_id || '',
+          parent_issue_number: task.parent_issue_number || 0,
+          parent_issue_title: task.parent_issue_title || '',
+        }),
+      });
+      onSelectTask(null);
+      onRefresh();
+
+      const inheritedLabels = (task.labels || []).filter((l) => {
+        const lower = l.trim().toLowerCase();
+        return lower.startsWith('kind:') || lower.startsWith('env:') || lower.startsWith('severity:');
+      });
+      if (!inheritedLabels.some((l) => l.toLowerCase() === 'route:rollback')) {
+        inheritedLabels.push('route:rollback');
+      }
+      setTaskProjectId(task.project_id || workspaceScopedProjects[0]?.id || projects[0]?.id || '');
+      setTaskTitle(`[Rollback] ${task.title}`);
+      setTaskDesc(
+        `元タスク「${task.title}」で異常が発生しロールバックしたため、別系統として原因調査・恒久対策を切り出しました。\n\n` +
+          (task.automation_note ? `異常メモ: ${task.automation_note}\n` : '') +
+          (task.description ? `\n元タスク説明:\n${task.description}` : '')
+      );
+      setTaskPriority('urgent');
+      setTaskStatus('needs_attention');
+      setTaskProvider(task.target_provider || 'claude');
+      setTaskLabels(inheritedLabels.join(', '));
+      setTaskParentTaskId(task.id);
+      setTaskParentIssueNum(task.github_issue_number ? String(task.github_issue_number) : '');
+      setTaskParentIssueTitle(task.title);
+      setShowNewTask(true);
+      setNotice(`「${task.title}」をロールバック済 (done) にし、別系統タスクの起票フォームを開きました`);
+    } catch (err: any) {
+      setError(err?.message || 'ロールバック移管に失敗しました');
+    } finally {
+      setBusy(false);
+    }
   };
 
   const handleCreateProject = async (e: React.FormEvent) => {
@@ -871,6 +966,7 @@ export function KanbanPage({
     return (
       <div
         key={t.id}
+        data-testid={`task-card-${t.id}`}
         draggable
         onDragStart={() => setDragTaskId(t.id)}
         onDragEnd={() => {
@@ -963,7 +1059,13 @@ export function KanbanPage({
               {t.target_provider}
             </span>
             {t.labels?.map((l) => (
-              <span key={l} className="text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-400">
+              <span
+                key={l}
+                className={`text-[10px] px-1.5 py-0.5 rounded border ${labelBadgeClass(
+                  l,
+                  activeKanbanWorkspace?.label_catalog
+                )}`}
+              >
                 {l}
               </span>
             ))}
@@ -1435,6 +1537,20 @@ export function KanbanPage({
               <option value="low">Low</option>
             </select>
 
+            <label className="inline-flex items-center gap-1 bg-slate-950/80 border border-slate-800 rounded-lg px-2 py-1 text-xs text-slate-300">
+              <ArrowUpDown className="w-3 h-3 text-indigo-400" />
+              <select
+                aria-label="カラム内並び順"
+                data-testid="kanban-sort-mode-select"
+                value={sortMode}
+                onChange={(e) => setSortMode(e.target.value === 'priority' ? 'priority' : 'position')}
+                className="bg-transparent text-xs text-slate-200 focus:outline-none"
+              >
+                <option value="position">手動順</option>
+                <option value="priority">優先度順</option>
+              </select>
+            </label>
+
             <button
               type="button"
               data-testid="kanban-group-by-parent-toggle"
@@ -1613,7 +1729,10 @@ export function KanbanPage({
           className="flex flex-col lg:flex-row gap-3 flex-1 min-h-0 overflow-x-auto pb-2"
         >
           {activeColumns.map((col) => {
-            const colTasks = filteredTasks.filter((t) => taskMatchesColumn(col, t));
+            const colTasks = sortTasksForColumn(
+              filteredTasks.filter((t) => taskMatchesColumn(col, t)),
+              sortMode
+            );
             const targetStatus = inferStatusFromColumn(col);
             const isCollapsed = Boolean(collapsedColumns[col.id]);
             const isDragTarget = dragOverCol === col.id && dragTaskId !== null && targetStatus !== null;
@@ -1821,7 +1940,10 @@ export function KanbanPage({
                     <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-5 gap-2.5 p-3">
                       {activeColumns.map((col) => {
                         const laneKey = `${group.key}:${col.id}`;
-                        const colTasks = group.children.filter((t) => taskMatchesColumn(col, t));
+                        const colTasks = sortTasksForColumn(
+                          group.children.filter((t) => taskMatchesColumn(col, t)),
+                          sortMode
+                        );
                         const targetStatus = inferStatusFromColumn(col);
                         const isDragTarget = dragOverCol === laneKey && dragTaskId !== null && targetStatus !== null;
                         return (
@@ -2120,7 +2242,13 @@ export function KanbanPage({
                 {!isEditingTask && selectedTask.labels?.length > 0 && (
                   <div className="flex flex-wrap gap-1 pt-1">
                     {selectedTask.labels.map((l) => (
-                      <span key={l} className="text-[10px] px-2 py-0.5 rounded bg-slate-800 text-slate-300">
+                      <span
+                        key={l}
+                        className={`text-[10px] px-2 py-0.5 rounded border ${labelBadgeClass(
+                          l,
+                          activeKanbanWorkspace?.label_catalog
+                        )}`}
+                      >
                         {l}
                       </span>
                     ))}
@@ -2128,6 +2256,18 @@ export function KanbanPage({
                 )}
               </div>
               <div className="flex items-center gap-2 shrink-0">
+                {!isTerminalTaskStatus(selectedTask.status) && (
+                  <button
+                    type="button"
+                    data-testid="task-rollback-handoff-btn"
+                    disabled={busy}
+                    onClick={() => handleRollbackHandoff(selectedTask)}
+                    title="このタスクをロールバック済 (done + outcome:rolled-back) にして別系統タスクを起票"
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs border bg-rose-950/60 hover:bg-rose-900/70 border-rose-500/40 text-rose-200 transition disabled:opacity-50"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" /> ロールバックして別系統起票
+                  </button>
+                )}
                 <button
                   type="button"
                   data-testid="task-edit-toggle-btn"
@@ -2247,13 +2387,44 @@ export function KanbanPage({
                     </select>
                   </div>
                 </div>
-                <div>
-                  <label className="block text-xs text-slate-400 mb-1">タグ / Labels (カンマ区切り)</label>
+                <div className="space-y-1.5">
+                  <label className="block text-xs text-slate-400">タグ / Labels (カンマ区切り・チップ選択)</label>
+                  {activeLabelCatalog.length > 0 && (
+                    <div className="flex flex-wrap gap-1 p-2 rounded-lg bg-slate-950/70 border border-slate-800 max-h-28 overflow-y-auto">
+                      {activeLabelCatalog.map((def) => {
+                        const currentList = editLabels
+                          .split(',')
+                          .map((s) => s.trim())
+                          .filter(Boolean);
+                        const selected = currentList.some((l) => l.toLowerCase() === def.name.toLowerCase());
+                        return (
+                          <button
+                            key={def.name}
+                            type="button"
+                            data-testid={`task-edit-label-chip-${def.name}`}
+                            title={def.description || def.name}
+                            onClick={() => {
+                              const next = toggleLabelWithCatalog(currentList, def.name, activeLabelCatalog);
+                              setEditLabels(next.join(', '));
+                            }}
+                            className={`text-[10px] font-mono px-1.5 py-0.5 rounded border transition ${
+                              selected
+                                ? `${labelBadgeClass(def.name, activeLabelCatalog)} ring-1 ring-indigo-400`
+                                : 'bg-slate-900 border-slate-800 text-slate-400 hover:border-slate-600'
+                            }`}
+                          >
+                            {selected ? '✓ ' : '+ '}
+                            {def.name}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
                   <input
                     data-testid="task-edit-labels"
                     value={editLabels}
                     onChange={(e) => setEditLabels(e.target.value)}
-                    placeholder="bug, area:frontend"
+                    placeholder="kind:vuln, review:pre-update, env:prod"
                     className="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-1.5 text-xs"
                   />
                 </div>
@@ -2577,6 +2748,7 @@ export function KanbanPage({
       {showNewTask && (
         <div className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4" onClick={() => setShowNewTask(false)}>
           <form
+            data-testid="new-task-modal"
             onSubmit={handleCreateTask}
             onClick={(e) => e.stopPropagation()}
             className="w-full max-w-lg max-h-[90dvh] overflow-y-auto bg-slate-900 border border-slate-700 rounded-xl p-5 space-y-3"
@@ -2684,12 +2856,44 @@ export function KanbanPage({
                 </select>
               </div>
             </div>
-            <div>
-              <label className="block text-xs text-slate-400 mb-1">Labels (comma-separated)</label>
+            <div className="space-y-1.5">
+              <label className="block text-xs text-slate-400">Labels (comma-separated / チップ選択)</label>
+              {activeLabelCatalog.length > 0 && (
+                <div className="flex flex-wrap gap-1 p-2 rounded-lg bg-slate-950/70 border border-slate-800 max-h-24 overflow-y-auto">
+                  {activeLabelCatalog.map((def) => {
+                    const currentList = taskLabels
+                      .split(',')
+                      .map((s) => s.trim())
+                      .filter(Boolean);
+                    const selected = currentList.some((l) => l.toLowerCase() === def.name.toLowerCase());
+                    return (
+                      <button
+                        key={def.name}
+                        type="button"
+                        data-testid={`new-task-label-chip-${def.name}`}
+                        title={def.description || def.name}
+                        onClick={() => {
+                          const next = toggleLabelWithCatalog(currentList, def.name, activeLabelCatalog);
+                          setTaskLabels(next.join(', '));
+                        }}
+                        className={`text-[10px] font-mono px-1.5 py-0.5 rounded border transition ${
+                          selected
+                            ? `${labelBadgeClass(def.name, activeLabelCatalog)} ring-1 ring-indigo-400`
+                            : 'bg-slate-900 border-slate-800 text-slate-400 hover:border-slate-600'
+                        }`}
+                      >
+                        {selected ? '✓ ' : '+ '}
+                        {def.name}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
               <input
+                data-testid="new-task-labels-input"
                 value={taskLabels}
                 onChange={(e) => setTaskLabels(e.target.value)}
-                placeholder="backend, security, mtls"
+                placeholder="kind:vuln, review:triage, env:prod"
                 className="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-xs"
               />
             </div>
@@ -2737,6 +2941,7 @@ export function KanbanPage({
               </button>
               <button
                 type="submit"
+                data-testid="new-task-submit-btn"
                 disabled={busy}
                 className="px-4 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium"
               >
@@ -2763,6 +2968,11 @@ export function KanbanPage({
           setEditingWorkspace(null);
         }}
         onSave={handleSaveWorkspace}
+        onWorkspaceSynced={(updated) => {
+          onKanbanWorkspacesChange?.((prev) => prev.map((w) => (w.id === updated.id ? updated : w)));
+          setEditingWorkspace(updated);
+          onRefresh();
+        }}
         onDelete={handleDeleteWorkspace}
       />
 
