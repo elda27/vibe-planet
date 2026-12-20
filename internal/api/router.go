@@ -46,6 +46,7 @@ type tenantResourceStore interface {
 	GetKanbanWorkspace(ctx context.Context, userID, workspaceID string) (store.KanbanWorkspace, error)
 	CreateKanbanWorkspace(ctx context.Context, userID string, kw store.KanbanWorkspace) (store.KanbanWorkspace, error)
 	UpdateKanbanWorkspace(ctx context.Context, userID string, kw store.KanbanWorkspace) (store.KanbanWorkspace, error)
+	UpdateKanbanWorkspaceSyncState(ctx context.Context, userID, workspaceID string, syncState store.KanbanWorkspaceSyncState) (store.KanbanWorkspace, error)
 	DeleteKanbanWorkspace(ctx context.Context, userID, workspaceID string) error
 }
 
@@ -294,6 +295,7 @@ func (s *Server) authedMux() *http.ServeMux {
 	authed.HandleFunc("POST /api/v1/kanban/workspaces", requireScope("tasks:write", s.handleCreateKanbanWorkspace))
 	authed.HandleFunc("PUT /api/v1/kanban/workspaces/{id}", requireScope("tasks:write", s.handleUpdateKanbanWorkspace))
 	authed.HandleFunc("DELETE /api/v1/kanban/workspaces/{id}", requireScope("tasks:write", s.handleDeleteKanbanWorkspace))
+	authed.HandleFunc("POST /api/v1/kanban/workspaces/{id}/sync-skills", requireAllScopes([]string{"tasks:write", "workspace:write"}, s.handleSyncKanbanWorkspaceSkills))
 	authed.HandleFunc("POST /api/v1/kanban/cel/generate", requireAnyScope([]string{"workspace:read", "tasks:write"}, s.handleGenerateKanbanCEL))
 	authed.HandleFunc("POST /api/v1/kanban/github/sync", requireScope("tasks:write", s.handleSyncGitHubIssues))
 

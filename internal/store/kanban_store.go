@@ -88,22 +88,91 @@ type KanbanHookRun struct {
 	FinishedAt    *time.Time `json:"finished_at,omitempty"`
 }
 
+type KanbanLabelDef struct {
+	Name        string `json:"name"`
+	Group       string `json:"group,omitempty"`
+	Color       string `json:"color,omitempty"`
+	Description string `json:"description,omitempty"`
+	Exclusive   bool   `json:"exclusive,omitempty"`
+	Enabled     bool   `json:"enabled"`
+}
+
+type KanbanSkillRule struct {
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	Description string `json:"description,omitempty"`
+	MatchCEL    string `json:"match_cel,omitempty"`
+	Guidance    string `json:"guidance,omitempty"`
+	Enabled     bool   `json:"enabled"`
+}
+
+type KanbanSkillConfig struct {
+	Enabled            bool              `json:"enabled"`
+	SkillSlug          string            `json:"skill_slug,omitempty"`
+	AutoCommit         bool              `json:"auto_commit,omitempty"`
+	SyncMode           string            `json:"sync_mode,omitempty"` // "commit" | "commit_and_push" | "branch_pr"
+	SyncGitHubLabels   bool              `json:"sync_github_labels,omitempty"`
+	CustomInstructions string            `json:"custom_instructions,omitempty"`
+	Rules              []KanbanSkillRule `json:"rules,omitempty"`
+}
+
+type KanbanRepoSyncStatus struct {
+	ProjectID     string `json:"project_id"`
+	ProjectName   string `json:"project_name"`
+	AgentID       string `json:"agent_id,omitempty"`
+	RepoPath      string `json:"repo_path,omitempty"`
+	SkillName     string `json:"skill_name,omitempty"`
+	SkillPath     string `json:"skill_path,omitempty"`
+	Status        string `json:"status"` // "synced" | "no_change" | "removed" | "offline" | "skipped" | "error"
+	SyncMode      string `json:"sync_mode,omitempty"`
+	Branch        string `json:"branch,omitempty"`
+	CommitHash    string `json:"commit_hash,omitempty"`
+	PRURL         string `json:"pr_url,omitempty"`
+	ContentSHA256 string `json:"content_sha256,omitempty"`
+	LabelsSynced  int    `json:"labels_synced,omitempty"`
+	LabelsError   string `json:"labels_error,omitempty"`
+	Error         string `json:"error,omitempty"`
+	SyncedAt      string `json:"synced_at,omitempty"`
+}
+
+type KanbanWorkspaceSyncState struct {
+	SkillName     string                 `json:"skill_name,omitempty"`
+	ContentSHA256 string                 `json:"content_sha256,omitempty"`
+	LastSyncedAt  string                 `json:"last_synced_at,omitempty"`
+	Repos         []KanbanRepoSyncStatus `json:"repos,omitempty"`
+}
+
+func NormalizeKanbanDefaultSort(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "priority":
+		return "priority"
+	case "position":
+		return "position"
+	default:
+		return ""
+	}
+}
+
 type KanbanWorkspace struct {
-	ID                string               `json:"id"`
-	OwnerUserID       string               `json:"owner_user_id"`
-	ProjectID         string               `json:"project_id,omitempty"`
-	ProjectIDs        []string             `json:"project_ids,omitempty"`
-	ProjectCEL        string               `json:"project_cel"`
-	MatchedProjectIDs []string             `json:"matched_project_ids,omitempty"`
-	Name              string               `json:"name"`
-	Description       string               `json:"description"`
-	GitHubRepo        string               `json:"github_repo,omitempty"`
-	FilterCEL         string               `json:"filter_cel"`
-	GroupByParent     bool                 `json:"group_by_parent"`
-	Columns           []KanbanColumnConfig `json:"columns"`
-	Position          int                  `json:"position"`
-	CreatedAt         time.Time            `json:"created_at"`
-	UpdatedAt         time.Time            `json:"updated_at"`
+	ID                string                   `json:"id"`
+	OwnerUserID       string                   `json:"owner_user_id"`
+	ProjectID         string                   `json:"project_id,omitempty"`
+	ProjectIDs        []string                 `json:"project_ids,omitempty"`
+	ProjectCEL        string                   `json:"project_cel"`
+	MatchedProjectIDs []string                 `json:"matched_project_ids,omitempty"`
+	Name              string                   `json:"name"`
+	Description       string                   `json:"description"`
+	GitHubRepo        string                   `json:"github_repo,omitempty"`
+	FilterCEL         string                   `json:"filter_cel"`
+	GroupByParent     bool                     `json:"group_by_parent"`
+	DefaultSort       string                   `json:"default_sort,omitempty"`
+	Columns           []KanbanColumnConfig     `json:"columns"`
+	LabelCatalog      []KanbanLabelDef         `json:"label_catalog,omitempty"`
+	SkillConfig       KanbanSkillConfig        `json:"skill_config"`
+	SyncState         KanbanWorkspaceSyncState `json:"sync_state"`
+	Position          int                      `json:"position"`
+	CreatedAt         time.Time                `json:"created_at"`
+	UpdatedAt         time.Time                `json:"updated_at"`
 }
 
 type TaskAttempt struct {
@@ -369,13 +438,13 @@ func (s *Store) DeleteTask(ctx context.Context, userID, taskID string) error {
 	})
 }
 
-// Kanban Workspaces (Saved board views with CEL filter, column config, and parent-issue aggregation)
+// Kanban Workspaces (Saved board views with CEL filter, column config, label catalog, skill config, and parent-issue aggregation)
 
 func (s *Store) ListKanbanWorkspaces(ctx context.Context, userID string) ([]KanbanWorkspace, error) {
 	out := []KanbanWorkspace{}
 	err := s.WithUserTx(ctx, userID, func(tx pgx.Tx) error {
 		rows, err := tx.Query(ctx, `
-			SELECT id, owner_user_id, project_id, project_ids, project_cel, name, description, github_repo, filter_cel, group_by_parent, columns, position, created_at, updated_at
+			SELECT id, owner_user_id, project_id, project_ids, project_cel, name, description, github_repo, filter_cel, group_by_parent, default_sort, columns, label_catalog, skill_config, sync_state, position, created_at, updated_at
 			FROM kanban_workspaces
 			WHERE owner_user_id = $1
 			ORDER BY position ASC, created_at ASC
@@ -386,11 +455,14 @@ func (s *Store) ListKanbanWorkspaces(ctx context.Context, userID string) ([]Kanb
 		defer rows.Close()
 		for rows.Next() {
 			var kw KanbanWorkspace
-			var rawCols []byte
-			if err := rows.Scan(&kw.ID, &kw.OwnerUserID, &kw.ProjectID, &kw.ProjectIDs, &kw.ProjectCEL, &kw.Name, &kw.Description, &kw.GitHubRepo, &kw.FilterCEL, &kw.GroupByParent, &rawCols, &kw.Position, &kw.CreatedAt, &kw.UpdatedAt); err != nil {
+			var rawCols, rawLabels, rawSkill, rawSync []byte
+			if err := rows.Scan(&kw.ID, &kw.OwnerUserID, &kw.ProjectID, &kw.ProjectIDs, &kw.ProjectCEL, &kw.Name, &kw.Description, &kw.GitHubRepo, &kw.FilterCEL, &kw.GroupByParent, &kw.DefaultSort, &rawCols, &rawLabels, &rawSkill, &rawSync, &kw.Position, &kw.CreatedAt, &kw.UpdatedAt); err != nil {
 				return err
 			}
 			kw.Columns = decodeKanbanColumns(rawCols)
+			kw.LabelCatalog = decodeKanbanLabelCatalog(rawLabels)
+			kw.SkillConfig = decodeKanbanSkillConfig(rawSkill)
+			kw.SyncState = decodeKanbanSyncState(rawSync)
 			out = append(out, kw)
 		}
 		return rows.Err()
@@ -400,13 +472,13 @@ func (s *Store) ListKanbanWorkspaces(ctx context.Context, userID string) ([]Kanb
 
 func (s *Store) GetKanbanWorkspace(ctx context.Context, userID, workspaceID string) (KanbanWorkspace, error) {
 	var kw KanbanWorkspace
-	var rawCols []byte
+	var rawCols, rawLabels, rawSkill, rawSync []byte
 	err := s.WithUserTx(ctx, userID, func(tx pgx.Tx) error {
 		err := tx.QueryRow(ctx, `
-			SELECT id, owner_user_id, project_id, project_ids, project_cel, name, description, github_repo, filter_cel, group_by_parent, columns, position, created_at, updated_at
+			SELECT id, owner_user_id, project_id, project_ids, project_cel, name, description, github_repo, filter_cel, group_by_parent, default_sort, columns, label_catalog, skill_config, sync_state, position, created_at, updated_at
 			FROM kanban_workspaces
 			WHERE id = $1 AND owner_user_id = $2
-		`, workspaceID, userID).Scan(&kw.ID, &kw.OwnerUserID, &kw.ProjectID, &kw.ProjectIDs, &kw.ProjectCEL, &kw.Name, &kw.Description, &kw.GitHubRepo, &kw.FilterCEL, &kw.GroupByParent, &rawCols, &kw.Position, &kw.CreatedAt, &kw.UpdatedAt)
+		`, workspaceID, userID).Scan(&kw.ID, &kw.OwnerUserID, &kw.ProjectID, &kw.ProjectIDs, &kw.ProjectCEL, &kw.Name, &kw.Description, &kw.GitHubRepo, &kw.FilterCEL, &kw.GroupByParent, &kw.DefaultSort, &rawCols, &rawLabels, &rawSkill, &rawSync, &kw.Position, &kw.CreatedAt, &kw.UpdatedAt)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrNotFound
 		}
@@ -414,6 +486,9 @@ func (s *Store) GetKanbanWorkspace(ctx context.Context, userID, workspaceID stri
 	})
 	if err == nil {
 		kw.Columns = decodeKanbanColumns(rawCols)
+		kw.LabelCatalog = decodeKanbanLabelCatalog(rawLabels)
+		kw.SkillConfig = decodeKanbanSkillConfig(rawSkill)
+		kw.SyncState = decodeKanbanSyncState(rawSync)
 	}
 	return kw, err
 }
@@ -422,13 +497,29 @@ func (s *Store) CreateKanbanWorkspace(ctx context.Context, userID string, kw Kan
 	kw.ID = uuid.NewString()
 	kw.OwnerUserID = userID
 	kw.Name = strings.TrimSpace(kw.Name)
+	kw.DefaultSort = NormalizeKanbanDefaultSort(kw.DefaultSort)
 	if kw.ProjectIDs == nil {
 		kw.ProjectIDs = []string{}
 	}
 	if kw.Columns == nil {
 		kw.Columns = []KanbanColumnConfig{}
 	}
+	if kw.LabelCatalog == nil {
+		kw.LabelCatalog = []KanbanLabelDef{}
+	}
 	rawCols, err := json.Marshal(kw.Columns)
+	if err != nil {
+		return KanbanWorkspace{}, err
+	}
+	rawLabels, err := json.Marshal(kw.LabelCatalog)
+	if err != nil {
+		return KanbanWorkspace{}, err
+	}
+	rawSkill, err := json.Marshal(kw.SkillConfig)
+	if err != nil {
+		return KanbanWorkspace{}, err
+	}
+	rawSync, err := json.Marshal(kw.SyncState)
 	if err != nil {
 		return KanbanWorkspace{}, err
 	}
@@ -447,10 +538,10 @@ func (s *Store) CreateKanbanWorkspace(ctx context.Context, userID string, kw Kan
 		_ = tx.QueryRow(ctx, `SELECT COALESCE(MAX(position), -1) FROM kanban_workspaces WHERE owner_user_id = $1`, userID).Scan(&maxPos)
 		kw.Position = maxPos + 1
 		return tx.QueryRow(ctx, `
-			INSERT INTO kanban_workspaces (id, owner_user_id, project_id, project_ids, project_cel, name, description, github_repo, filter_cel, group_by_parent, columns, position)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+			INSERT INTO kanban_workspaces (id, owner_user_id, project_id, project_ids, project_cel, name, description, github_repo, filter_cel, group_by_parent, default_sort, columns, label_catalog, skill_config, sync_state, position)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
 			RETURNING created_at, updated_at
-		`, kw.ID, userID, kw.ProjectID, kw.ProjectIDs, kw.ProjectCEL, kw.Name, kw.Description, kw.GitHubRepo, kw.FilterCEL, kw.GroupByParent, rawCols, kw.Position).
+		`, kw.ID, userID, kw.ProjectID, kw.ProjectIDs, kw.ProjectCEL, kw.Name, kw.Description, kw.GitHubRepo, kw.FilterCEL, kw.GroupByParent, kw.DefaultSort, rawCols, rawLabels, rawSkill, rawSync, kw.Position).
 			Scan(&kw.CreatedAt, &kw.UpdatedAt)
 	})
 	return kw, err
@@ -458,13 +549,29 @@ func (s *Store) CreateKanbanWorkspace(ctx context.Context, userID string, kw Kan
 
 func (s *Store) UpdateKanbanWorkspace(ctx context.Context, userID string, kw KanbanWorkspace) (KanbanWorkspace, error) {
 	kw.Name = strings.TrimSpace(kw.Name)
+	kw.DefaultSort = NormalizeKanbanDefaultSort(kw.DefaultSort)
 	if kw.ProjectIDs == nil {
 		kw.ProjectIDs = []string{}
 	}
 	if kw.Columns == nil {
 		kw.Columns = []KanbanColumnConfig{}
 	}
+	if kw.LabelCatalog == nil {
+		kw.LabelCatalog = []KanbanLabelDef{}
+	}
 	rawCols, err := json.Marshal(kw.Columns)
+	if err != nil {
+		return KanbanWorkspace{}, err
+	}
+	rawLabels, err := json.Marshal(kw.LabelCatalog)
+	if err != nil {
+		return KanbanWorkspace{}, err
+	}
+	rawSkill, err := json.Marshal(kw.SkillConfig)
+	if err != nil {
+		return KanbanWorkspace{}, err
+	}
+	rawSync, err := json.Marshal(kw.SyncState)
 	if err != nil {
 		return KanbanWorkspace{}, err
 	}
@@ -482,10 +589,11 @@ func (s *Store) UpdateKanbanWorkspace(ctx context.Context, userID string, kw Kan
 		err := tx.QueryRow(ctx, `
 			UPDATE kanban_workspaces
 			SET project_id = $3, project_ids = $4, project_cel = $5, name = $6, description = $7, github_repo = $8,
-			    filter_cel = $9, group_by_parent = $10, columns = $11, position = $12, updated_at = NOW()
+			    filter_cel = $9, group_by_parent = $10, default_sort = $11, columns = $12, label_catalog = $13,
+			    skill_config = $14, sync_state = $15, position = $16, updated_at = NOW()
 			WHERE id = $1 AND owner_user_id = $2
 			RETURNING created_at, updated_at
-		`, kw.ID, userID, kw.ProjectID, kw.ProjectIDs, kw.ProjectCEL, kw.Name, kw.Description, kw.GitHubRepo, kw.FilterCEL, kw.GroupByParent, rawCols, kw.Position).
+		`, kw.ID, userID, kw.ProjectID, kw.ProjectIDs, kw.ProjectCEL, kw.Name, kw.Description, kw.GitHubRepo, kw.FilterCEL, kw.GroupByParent, kw.DefaultSort, rawCols, rawLabels, rawSkill, rawSync, kw.Position).
 			Scan(&kw.CreatedAt, &kw.UpdatedAt)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrNotFound
@@ -494,6 +602,31 @@ func (s *Store) UpdateKanbanWorkspace(ctx context.Context, userID string, kw Kan
 	})
 	kw.OwnerUserID = userID
 	return kw, err
+}
+
+func (s *Store) UpdateKanbanWorkspaceSyncState(ctx context.Context, userID, workspaceID string, syncState KanbanWorkspaceSyncState) (KanbanWorkspace, error) {
+	rawSync, err := json.Marshal(syncState)
+	if err != nil {
+		return KanbanWorkspace{}, err
+	}
+	err = s.WithUserTx(ctx, userID, func(tx pgx.Tx) error {
+		tag, execErr := tx.Exec(ctx, `
+			UPDATE kanban_workspaces
+			SET sync_state = $3, updated_at = NOW()
+			WHERE id = $1 AND owner_user_id = $2
+		`, workspaceID, userID, rawSync)
+		if execErr != nil {
+			return execErr
+		}
+		if tag.RowsAffected() == 0 {
+			return ErrNotFound
+		}
+		return nil
+	})
+	if err != nil {
+		return KanbanWorkspace{}, err
+	}
+	return s.GetKanbanWorkspace(ctx, userID, workspaceID)
 }
 
 func (s *Store) DeleteKanbanWorkspace(ctx context.Context, userID, workspaceID string) error {
@@ -518,6 +651,39 @@ func decodeKanbanColumns(raw []byte) []KanbanColumnConfig {
 		return []KanbanColumnConfig{}
 	}
 	return cols
+}
+
+func decodeKanbanLabelCatalog(raw []byte) []KanbanLabelDef {
+	if len(raw) == 0 {
+		return []KanbanLabelDef{}
+	}
+	var out []KanbanLabelDef
+	if err := json.Unmarshal(raw, &out); err != nil || out == nil {
+		return []KanbanLabelDef{}
+	}
+	return out
+}
+
+func decodeKanbanSkillConfig(raw []byte) KanbanSkillConfig {
+	if len(raw) == 0 {
+		return KanbanSkillConfig{}
+	}
+	var out KanbanSkillConfig
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return KanbanSkillConfig{}
+	}
+	return out
+}
+
+func decodeKanbanSyncState(raw []byte) KanbanWorkspaceSyncState {
+	if len(raw) == 0 {
+		return KanbanWorkspaceSyncState{}
+	}
+	var out KanbanWorkspaceSyncState
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return KanbanWorkspaceSyncState{}
+	}
+	return out
 }
 
 // Task Attempts

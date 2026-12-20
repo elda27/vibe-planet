@@ -409,6 +409,10 @@ CREATE TABLE IF NOT EXISTS kanban_workspaces (
 
 ALTER TABLE kanban_workspaces ADD COLUMN IF NOT EXISTS project_cel TEXT NOT NULL DEFAULT '';
 ALTER TABLE kanban_workspaces ADD COLUMN IF NOT EXISTS project_ids TEXT[] NOT NULL DEFAULT ARRAY[]::TEXT[];
+ALTER TABLE kanban_workspaces ADD COLUMN IF NOT EXISTS default_sort TEXT NOT NULL DEFAULT '';
+ALTER TABLE kanban_workspaces ADD COLUMN IF NOT EXISTS label_catalog JSONB NOT NULL DEFAULT '[]'::JSONB;
+ALTER TABLE kanban_workspaces ADD COLUMN IF NOT EXISTS skill_config JSONB NOT NULL DEFAULT '{}'::JSONB;
+ALTER TABLE kanban_workspaces ADD COLUMN IF NOT EXISTS sync_state JSONB NOT NULL DEFAULT '{}'::JSONB;
 
 CREATE INDEX IF NOT EXISTS idx_kanban_workspaces_owner ON kanban_workspaces(owner_user_id, position, created_at);
 

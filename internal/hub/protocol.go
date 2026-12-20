@@ -717,3 +717,29 @@ type GitWorktreePRResult struct {
 	Pushed     bool   `json:"pushed,omitempty"`
 	Output     string `json:"output,omitempty"`
 }
+
+// Kanban Workspace Repository Skill Sync (isolated worktree commit/push/PR)
+
+type GitSyncWorkspaceSkillParams struct {
+	RepoPath      string `json:"repo_path"`
+	WorkspaceID   string `json:"workspace_id"`
+	SkillName     string `json:"skill_name"`
+	Content       string `json:"content,omitempty"`
+	Remove        bool   `json:"remove,omitempty"`
+	BaseBranch    string `json:"base_branch,omitempty"`
+	SyncMode      string `json:"sync_mode,omitempty"` // "commit" | "commit_and_push" | "branch_pr"
+	CommitMessage string `json:"commit_message,omitempty"`
+	PRTitle       string `json:"pr_title,omitempty"`
+	PRBody        string `json:"pr_body,omitempty"`
+}
+
+type GitSyncWorkspaceSkillResult struct {
+	Status     string `json:"status"` // "synced" | "no_change" | "removed"
+	SkillName  string `json:"skill_name"`
+	SkillPath  string `json:"skill_path"`
+	SyncMode   string `json:"sync_mode"`
+	Branch     string `json:"branch,omitempty"`
+	CommitHash string `json:"commit_hash,omitempty"`
+	PRURL      string `json:"pr_url,omitempty"`
+	Output     string `json:"output,omitempty"`
+}

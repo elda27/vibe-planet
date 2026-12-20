@@ -272,13 +272,19 @@ func computeNeedsAttention(status, agentStatus string) bool {
 	if isTerminalTaskStatus(st) {
 		return false
 	}
-	if as == "waiting_permission" {
-		return true
-	}
-	if isActiveWorkingStatus(st) && (as == "failed" || as == "cancelled") {
+	if as == "failed" || as == "cancelled" {
 		return true
 	}
 	return false
+}
+
+func computeWaitingHuman(status, agentStatus string) bool {
+	st := strings.ToLower(strings.TrimSpace(status))
+	as := strings.ToLower(strings.TrimSpace(agentStatus))
+	if isTerminalTaskStatus(st) || computeNeedsAttention(st, as) {
+		return false
+	}
+	return as == "waiting_permission" || st == "in_review" || st == "plan_review" || st == "verifying" || st == "triage"
 }
 
 func buildCELEnv(ctx IssueContext) map[string]any {
@@ -291,6 +297,7 @@ func buildCELEnv(ctx IssueContext) map[string]any {
 	hasSession := strings.TrimSpace(ctx.ActiveSessionID) != "" || strings.TrimSpace(ctx.ActiveWorkspaceID) != ""
 	agentStatus := strings.TrimSpace(ctx.AgentStatus)
 	needsAttention := computeNeedsAttention(ctx.Status, agentStatus)
+	waitingHuman := computeWaitingHuman(ctx.Status, agentStatus)
 	projRepo := extractProjectGitHubRepo("", ctx.ProjectRepoURL)
 	projMap := map[string]any{
 		"id":        ctx.ProjectID,
@@ -328,6 +335,8 @@ func buildCELEnv(ctx IssueContext) map[string]any {
 		"needs_attention":     needsAttention,
 		"is_unhandled":        needsAttention,
 		"is_blocked":          needsAttention,
+		"waiting_human":       waitingHuman,
+		"needs_review":        waitingHuman,
 		"is_github":           isGitHub,
 		"project_id":          ctx.ProjectID,
 		"project_name":        ctx.ProjectName,

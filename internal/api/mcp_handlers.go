@@ -61,8 +61,9 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 				{"name": "list_kanban_workspaces", "description": "List Kanban Workspaces (project-aggregating workspaces scoped by Project CEL)", "inputSchema": map[string]any{"type": "object", "properties": map[string]any{}}},
 				{"name": "list_agents", "description": "List the authenticated user's enrolled mTLS agents and online status", "inputSchema": map[string]any{"type": "object", "properties": map[string]any{}}},
 				{"name": "list_tasks", "description": "List Kanban tasks (optionally aggregated by kanban_workspace_id or filtered by project_id/status)", "inputSchema": map[string]any{"type": "object", "properties": map[string]any{"kanban_workspace_id": map[string]any{"type": "string"}, "project_id": map[string]any{"type": "string"}, "status": map[string]any{"type": "string"}}}},
-				{"name": "create_task", "description": "Create a new Kanban task in a project (supports any workflow state key and automation note)", "inputSchema": map[string]any{"type": "object", "required": []string{"project_id", "title"}, "properties": map[string]any{"project_id": map[string]any{"type": "string"}, "title": map[string]any{"type": "string"}, "description": map[string]any{"type": "string"}, "priority": map[string]any{"type": "string"}, "status": map[string]any{"type": "string"}, "automation_note": map[string]any{"type": "string"}}}},
-				{"name": "move_task", "description": "Move a Kanban task to another workflow state column (e.g. in_progress, needs_attention, in_review, plan_review, done)", "inputSchema": map[string]any{"type": "object", "required": []string{"task_id", "status"}, "properties": map[string]any{"task_id": map[string]any{"type": "string"}, "status": map[string]any{"type": "string"}}}},
+				{"name": "create_task", "description": "Create a new Kanban task in a project (supports workflow state, labels, parent_task_id, and automation note)", "inputSchema": map[string]any{"type": "object", "required": []string{"project_id", "title"}, "properties": map[string]any{"project_id": map[string]any{"type": "string"}, "title": map[string]any{"type": "string"}, "description": map[string]any{"type": "string"}, "priority": map[string]any{"type": "string"}, "status": map[string]any{"type": "string"}, "labels": map[string]any{"type": "array", "items": map[string]any{"type": "string"}}, "parent_task_id": map[string]any{"type": "string"}, "automation_note": map[string]any{"type": "string"}}}},
+				{"name": "update_task", "description": "Update an existing Kanban task's status, priority, labels (replace or add/remove), parent_task_id, or automation note", "inputSchema": map[string]any{"type": "object", "required": []string{"task_id"}, "properties": map[string]any{"task_id": map[string]any{"type": "string"}, "title": map[string]any{"type": "string"}, "description": map[string]any{"type": "string"}, "status": map[string]any{"type": "string"}, "priority": map[string]any{"type": "string"}, "labels": map[string]any{"type": "array", "items": map[string]any{"type": "string"}}, "add_labels": map[string]any{"type": "array", "items": map[string]any{"type": "string"}}, "remove_labels": map[string]any{"type": "array", "items": map[string]any{"type": "string"}}, "parent_task_id": map[string]any{"type": "string"}, "automation_note": map[string]any{"type": "string"}}}},
+				{"name": "move_task", "description": "Move a Kanban task to another workflow state column (e.g. needs_attention, todo, in_progress, in_review, done)", "inputSchema": map[string]any{"type": "object", "required": []string{"task_id", "status"}, "properties": map[string]any{"task_id": map[string]any{"type": "string"}, "status": map[string]any{"type": "string"}}}},
 			},
 		})
 
@@ -78,6 +79,25 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 		strArg := func(k string) string {
 			v, _ := call.Arguments[k].(string)
 			return v
+		}
+		strSliceArg := func(k string) ([]string, bool) {
+			raw, exists := call.Arguments[k]
+			if !exists {
+				return nil, false
+			}
+			arr, ok := raw.([]any)
+			if !ok {
+				return nil, true
+			}
+			out := make([]string, 0, len(arr))
+			for _, item := range arr {
+				if s, ok := item.(string); ok {
+					if trimmed := strings.TrimSpace(s); trimmed != "" {
+						out = append(out, trimmed)
+					}
+				}
+			}
+			return out, true
 		}
 		var data any
 		var err error
@@ -165,17 +185,141 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 				replyErr(-32602, "invalid status")
 				return
 			}
+			parentTaskID := strings.TrimSpace(strArg("parent_task_id"))
+			if parentTaskID != "" {
+				if _, pterr := s.resources.GetTask(r.Context(), p.User.ID, parentTaskID); pterr != nil {
+					if errors.Is(pterr, store.ErrNotFound) {
+						replyErr(-32000, "parent task not found")
+					} else {
+						replyErr(-32000, pterr.Error())
+					}
+					return
+				}
+			}
+			labelsArg, _ := strSliceArg("labels")
 			createdTask, cerr := s.resources.CreateTask(r.Context(), p.User.ID, store.Task{
 				ProjectID:      projectID,
 				Title:          title,
 				Description:    strArg("description"),
 				Priority:       strArg("priority"),
 				Status:         taskStatus,
+				Labels:         cleanStringList(labelsArg, 32),
+				ParentTaskID:   parentTaskID,
 				AutomationNote: store.SanitizeAutomationNote(strArg("automation_note")),
 			})
 			data, err = createdTask, cerr
 			if cerr == nil {
+				if s.hub != nil {
+					s.hub.Events().Publish(p.User.ID, "task.created", createdTask)
+				}
 				s.triggerKanbanColumnHooks(p.User.ID, nil, createdTask, hookDispatchOptions{Source: "mcp"})
+			}
+		case "update_task":
+			if !p.HasScope("tasks:write") {
+				replyErr(-32001, "token lacks tasks:write scope")
+				return
+			}
+			taskID := strings.TrimSpace(strArg("task_id"))
+			if taskID == "" {
+				replyErr(-32602, "task_id is required")
+				return
+			}
+			existing, gerr := s.resources.GetTask(r.Context(), p.User.ID, taskID)
+			if gerr != nil {
+				if errors.Is(gerr, store.ErrNotFound) {
+					replyErr(-32000, "task not found")
+				} else {
+					replyErr(-32000, gerr.Error())
+				}
+				return
+			}
+			next := existing
+			if _, ok := call.Arguments["title"]; ok {
+				if t := strings.TrimSpace(strArg("title")); t != "" {
+					next.Title = t
+				}
+			}
+			if _, ok := call.Arguments["description"]; ok {
+				next.Description = strArg("description")
+			}
+			if _, ok := call.Arguments["status"]; ok {
+				st := strings.TrimSpace(strArg("status"))
+				if !store.IsValidTaskStatus(st) {
+					replyErr(-32602, "invalid status")
+					return
+				}
+				next.Status = st
+			}
+			if _, ok := call.Arguments["priority"]; ok {
+				pr := strings.TrimSpace(strArg("priority"))
+				if !store.ValidTaskPriorities[pr] {
+					replyErr(-32602, "invalid priority")
+					return
+				}
+				next.Priority = pr
+			}
+			if _, ok := call.Arguments["automation_note"]; ok {
+				next.AutomationNote = store.SanitizeAutomationNote(strArg("automation_note"))
+			}
+			if _, ok := call.Arguments["parent_task_id"]; ok {
+				pid := strings.TrimSpace(strArg("parent_task_id"))
+				if pid == existing.ID {
+					replyErr(-32602, "task cannot be its own parent")
+					return
+				}
+				if pid != "" && pid != existing.ParentTaskID {
+					if _, pterr := s.resources.GetTask(r.Context(), p.User.ID, pid); pterr != nil {
+						if errors.Is(pterr, store.ErrNotFound) {
+							replyErr(-32000, "parent task not found")
+						} else {
+							replyErr(-32000, pterr.Error())
+						}
+						return
+					}
+				}
+				next.ParentTaskID = pid
+			}
+			if replaced, ok := strSliceArg("labels"); ok {
+				cleaned := cleanStringList(replaced, 32)
+				if cleaned == nil {
+					cleaned = []string{}
+				}
+				next.Labels = cleaned
+			}
+			addLabels, hasAdd := strSliceArg("add_labels")
+			removeLabels, hasRemove := strSliceArg("remove_labels")
+			if hasAdd || hasRemove {
+				removeSet := make(map[string]bool, len(removeLabels))
+				for _, rl := range removeLabels {
+					removeSet[strings.ToLower(strings.TrimSpace(rl))] = true
+				}
+				seen := make(map[string]bool)
+				merged := make([]string, 0, len(next.Labels)+len(addLabels))
+				for _, l := range next.Labels {
+					key := strings.ToLower(strings.TrimSpace(l))
+					if key == "" || removeSet[key] || seen[key] {
+						continue
+					}
+					seen[key] = true
+					merged = append(merged, strings.TrimSpace(l))
+				}
+				for _, al := range addLabels {
+					key := strings.ToLower(strings.TrimSpace(al))
+					if key == "" || removeSet[key] || seen[key] {
+						continue
+					}
+					seen[key] = true
+					merged = append(merged, strings.TrimSpace(al))
+				}
+				next.Labels = merged
+			}
+			updatedTask, uerr := s.resources.UpdateTask(r.Context(), p.User.ID, next)
+			data, err = updatedTask, uerr
+			if uerr == nil {
+				if s.hub != nil {
+					s.hub.Events().Publish(p.User.ID, "task.updated", updatedTask)
+				}
+				s.triggerKanbanColumnHooks(p.User.ID, &existing, updatedTask, hookDispatchOptions{Source: "mcp"})
 			}
 		case "move_task":
 			if !p.HasScope("tasks:write") {

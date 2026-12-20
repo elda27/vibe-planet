@@ -13,6 +13,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/elda27/vibe-planet/internal/store"
 )
 
 // GitHubLabel models a label returned by GitHub REST API.
@@ -395,20 +397,173 @@ func MapGitHubIssuePriority(labels []string) string {
 }
 
 // MapGitHubIssueStatus infers initial Kanban status from GitHub state & labels.
+// Priority of workflow labels: abnormal/rollback > human review > active phase > backlog > todo.
 func MapGitHubIssueStatus(state string, labels []string) string {
 	if strings.EqualFold(strings.TrimSpace(state), "closed") {
 		return "done"
 	}
+	hasReview := false
+	hasProgress := false
+	hasBacklog := false
 	for _, raw := range labels {
 		l := strings.ToLower(strings.TrimSpace(raw))
 		switch {
-		case l == "in-progress" || l == "in progress" || l == "wip" || l == "status:in_progress":
-			return "in_progress"
-		case l == "in-review" || l == "review" || l == "status:in_review":
-			return "in_review"
+		case l == "needs-attention" || l == "status:needs_attention" || l == "review:rollback" || l == "route:rollback" || l == "phase:rollback":
+			return "needs_attention"
+		case strings.HasPrefix(l, "review:") || l == "in-review" || l == "review" || l == "status:in_review":
+			hasReview = true
+		case strings.HasPrefix(l, "phase:") || l == "in-progress" || l == "in progress" || l == "wip" || l == "status:in_progress":
+			hasProgress = true
 		case l == "backlog" || l == "icebox" || l == "status:backlog":
-			return "backlog"
+			hasBacklog = true
 		}
 	}
+	if hasReview {
+		return "in_review"
+	}
+	if hasProgress {
+		return "in_progress"
+	}
+	if hasBacklog {
+		return "backlog"
+	}
 	return "todo"
+}
+
+// HasExplicitWorkflowLabel reports whether any label explicitly controls Kanban workflow status.
+func HasExplicitWorkflowLabel(labels []string) bool {
+	for _, raw := range labels {
+		l := strings.ToLower(strings.TrimSpace(raw))
+		switch {
+		case l == "needs-attention" || l == "status:needs_attention" || l == "review:rollback" || l == "route:rollback" || l == "phase:rollback":
+			return true
+		case strings.HasPrefix(l, "review:") || l == "in-review" || l == "review" || l == "status:in_review":
+			return true
+		case strings.HasPrefix(l, "phase:") || l == "in-progress" || l == "in progress" || l == "wip" || l == "status:in_progress":
+			return true
+		case l == "backlog" || l == "icebox" || l == "status:backlog":
+			return true
+		}
+	}
+	return false
+}
+
+var githubLabelHexColors = map[string]string{
+	"slate":   "64748b",
+	"sky":     "0284c7",
+	"indigo":  "4f46e5",
+	"rose":    "e11d48",
+	"amber":   "d97706",
+	"emerald": "059669",
+	"violet":  "7c3aed",
+	"cyan":    "0891b2",
+	"teal":    "0d9488",
+	"orange":  "ea580c",
+}
+
+var reHexColor6 = regexp.MustCompile(`^[0-9a-fA-F]{6}$`)
+
+func normalizeGitHubLabelColor(raw string) string {
+	c := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(raw)), "#")
+	if hexColor, ok := githubLabelHexColors[c]; ok {
+		return hexColor
+	}
+	if reHexColor6.MatchString(c) {
+		return c
+	}
+	return "64748b"
+}
+
+// SyncGitHubRepoLabels upserts enabled KanbanLabelDef entries onto a GitHub repository with SSRF protection.
+func SyncGitHubRepoLabels(ctx context.Context, client *http.Client, apiBaseURL, repo, token string, labels []store.KanbanLabelDef) (int, error) {
+	normRepo, err := ParseGitHubRepo(repo)
+	if err != nil {
+		return 0, err
+	}
+	if strings.TrimSpace(token) == "" {
+		return 0, fmt.Errorf("github_token is required to sync GitHub labels")
+	}
+	base := strings.TrimRight(strings.TrimSpace(apiBaseURL), "/")
+	if base == "" {
+		base = "https://api.github.com"
+	}
+	if client == nil {
+		if err := validateExternalHTTPSURL(base); err != nil {
+			return 0, err
+		}
+		client = NewSafeGitHubHTTPClient()
+	}
+
+	synced := 0
+	for _, def := range labels {
+		if !def.Enabled {
+			continue
+		}
+		name := strings.TrimSpace(def.Name)
+		if name == "" || len(name) > 50 {
+			continue
+		}
+		desc := strings.TrimSpace(def.Description)
+		if len(desc) > 100 {
+			desc = desc[:100]
+		}
+		payload := map[string]string{
+			"name":        name,
+			"color":       normalizeGitHubLabelColor(def.Color),
+			"description": desc,
+		}
+		rawBody, err := json.Marshal(payload)
+		if err != nil {
+			return synced, err
+		}
+
+		postURL := fmt.Sprintf("%s/repos/%s/labels", base, normRepo)
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, postURL, bytes.NewReader(rawBody))
+		if err != nil {
+			return synced, err
+		}
+		req.Header.Set("Accept", "application/vnd.github+json")
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("User-Agent", "vibe-planet-kanban")
+		req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+		req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(token))
+
+		resp, err := client.Do(req)
+		if err != nil {
+			return synced, fmt.Errorf("create github label %q: %w", name, err)
+		}
+		respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 512*1024))
+		resp.Body.Close()
+
+		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			synced++
+			continue
+		}
+		if resp.StatusCode == http.StatusUnprocessableEntity {
+			patchURL := fmt.Sprintf("%s/repos/%s/labels/%s", base, normRepo, url.PathEscape(name))
+			preq, perr := http.NewRequestWithContext(ctx, http.MethodPatch, patchURL, bytes.NewReader(rawBody))
+			if perr != nil {
+				return synced, perr
+			}
+			preq.Header.Set("Accept", "application/vnd.github+json")
+			preq.Header.Set("Content-Type", "application/json")
+			preq.Header.Set("User-Agent", "vibe-planet-kanban")
+			preq.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+			preq.Header.Set("Authorization", "Bearer "+strings.TrimSpace(token))
+
+			presp, perr := client.Do(preq)
+			if perr != nil {
+				return synced, fmt.Errorf("update github label %q: %w", name, perr)
+			}
+			pBody, _ := io.ReadAll(io.LimitReader(presp.Body, 512*1024))
+			presp.Body.Close()
+			if presp.StatusCode < 200 || presp.StatusCode >= 300 {
+				return synced, fmt.Errorf("github API returned HTTP %d updating label %q: %s", presp.StatusCode, name, strings.TrimSpace(string(pBody)))
+			}
+			synced++
+			continue
+		}
+		return synced, fmt.Errorf("github API returned HTTP %d creating label %q: %s", resp.StatusCode, name, strings.TrimSpace(string(respBody)))
+	}
+	return synced, nil
 }

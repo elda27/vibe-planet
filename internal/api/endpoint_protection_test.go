@@ -135,6 +135,7 @@ func TestUnauthenticatedRequestsRejectedAcrossProtectedEndpoints(t *testing.T) {
 		{http.MethodPost, "/api/v1/kanban/workspaces"},
 		{http.MethodPut, "/api/v1/kanban/workspaces/kw-1"},
 		{http.MethodDelete, "/api/v1/kanban/workspaces/kw-1"},
+		{http.MethodPost, "/api/v1/kanban/workspaces/kw-1/sync-skills"},
 		{http.MethodPost, "/api/v1/kanban/cel/generate"},
 		{http.MethodPost, "/api/v1/kanban/github/sync"},
 

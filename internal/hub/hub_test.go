@@ -462,10 +462,10 @@ func TestHubTaskAutomationStateTransitions(t *testing.T) {
 		},
 	}
 
-	// 1. waiting_permission -> moves to needs_attention with extracted reason
+	// 1. waiting_permission -> moves to in_review (unified human review queue) with extracted reason
 	h.applyTaskAutomationTransition(context.Background(), fs, "user-alice", "task-1", "sess-1", "waiting_permission", json.RawMessage(`{"tool":"bash","command":"terraform apply"}`))
 	got := fs.tasks["task-1"]
-	if got.Status != "needs_attention" || got.AgentStatus != "waiting_permission" || !strings.Contains(got.AutomationNote, "terraform apply") {
+	if got.Status != "in_review" || got.AgentStatus != "waiting_permission" || !strings.Contains(got.AutomationNote, "terraform apply") {
 		t.Fatalf("after waiting_permission: got %+v", got)
 	}
 	ev1 := <-ch

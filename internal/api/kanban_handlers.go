@@ -772,6 +772,7 @@ func (s *Server) handleCreateKanbanWorkspace(w http.ResponseWriter, r *http.Requ
 	req.ProjectCEL = strings.TrimSpace(req.ProjectCEL)
 	req.GitHubRepo = strings.TrimSpace(req.GitHubRepo)
 	req.FilterCEL = strings.TrimSpace(req.FilterCEL)
+	req.DefaultSort = store.NormalizeKanbanDefaultSort(req.DefaultSort)
 	if req.Name == "" {
 		writeError(w, http.StatusBadRequest, "workspace name is required")
 		return
@@ -810,11 +811,28 @@ func (s *Server) handleCreateKanbanWorkspace(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	req.Columns = sanitizedCols
+	sanitizedLabels, labelErr := sanitizeKanbanLabelCatalog(req.LabelCatalog)
+	if labelErr != nil {
+		writeError(w, http.StatusBadRequest, labelErr.Error())
+		return
+	}
+	req.LabelCatalog = sanitizedLabels
+	sanitizedSkill, skillErr := sanitizeKanbanSkillConfig(req.SkillConfig)
+	if skillErr != nil {
+		writeError(w, http.StatusBadRequest, skillErr.Error())
+		return
+	}
+	req.SkillConfig = sanitizedSkill
 
 	created, err := s.resources.CreateKanbanWorkspace(r.Context(), p.User.ID, req)
 	if err != nil {
 		handleStoreErr(w, err)
 		return
+	}
+	if created.SkillConfig.Enabled && created.SkillConfig.AutoCommit {
+		if syncState, serr := s.syncKanbanWorkspaceSkills(r.Context(), p, created, nil, "", nil, s.clientIP(r)); serr == nil {
+			created.SyncState = syncState
+		}
 	}
 	one := []store.KanbanWorkspace{created}
 	s.populateKanbanWorkspaceMatches(r.Context(), p.User.ID, one)
@@ -830,6 +848,12 @@ func (s *Server) handleUpdateKanbanWorkspace(w http.ResponseWriter, r *http.Requ
 		handleStoreErr(w, err)
 		return
 	}
+	prevSyncedIDs := make([]string, 0, len(existing.SyncState.Repos))
+	for _, rs := range existing.SyncState.Repos {
+		if rs.ProjectID != "" && (rs.Status == "synced" || rs.Status == "no_change") {
+			prevSyncedIDs = append(prevSyncedIDs, rs.ProjectID)
+		}
+	}
 	var patch struct {
 		ProjectID     *string                     `json:"project_id"`
 		ProjectIDs    *[]string                   `json:"project_ids"`
@@ -839,7 +863,10 @@ func (s *Server) handleUpdateKanbanWorkspace(w http.ResponseWriter, r *http.Requ
 		GitHubRepo    *string                     `json:"github_repo"`
 		FilterCEL     *string                     `json:"filter_cel"`
 		GroupByParent *bool                       `json:"group_by_parent"`
+		DefaultSort   *string                     `json:"default_sort"`
 		Columns       *[]store.KanbanColumnConfig `json:"columns"`
+		LabelCatalog  *[]store.KanbanLabelDef     `json:"label_catalog"`
+		SkillConfig   *store.KanbanSkillConfig    `json:"skill_config"`
 		Position      *int                        `json:"position"`
 	}
 	if !readJSON(w, r, &patch) {
@@ -872,6 +899,9 @@ func (s *Server) handleUpdateKanbanWorkspace(w http.ResponseWriter, r *http.Requ
 	if patch.GroupByParent != nil {
 		next.GroupByParent = *patch.GroupByParent
 	}
+	if patch.DefaultSort != nil {
+		next.DefaultSort = store.NormalizeKanbanDefaultSort(*patch.DefaultSort)
+	}
 	if patch.Columns != nil {
 		sanitizedCols, colErr := s.sanitizeKanbanColumnsForUser(r.Context(), p.User.ID, *patch.Columns)
 		if colErr != nil {
@@ -879,6 +909,22 @@ func (s *Server) handleUpdateKanbanWorkspace(w http.ResponseWriter, r *http.Requ
 			return
 		}
 		next.Columns = sanitizedCols
+	}
+	if patch.LabelCatalog != nil {
+		sanitizedLabels, labelErr := sanitizeKanbanLabelCatalog(*patch.LabelCatalog)
+		if labelErr != nil {
+			writeError(w, http.StatusBadRequest, labelErr.Error())
+			return
+		}
+		next.LabelCatalog = sanitizedLabels
+	}
+	if patch.SkillConfig != nil {
+		sanitizedSkill, skillErr := sanitizeKanbanSkillConfig(*patch.SkillConfig)
+		if skillErr != nil {
+			writeError(w, http.StatusBadRequest, skillErr.Error())
+			return
+		}
+		next.SkillConfig = sanitizedSkill
 	}
 	if patch.Position != nil {
 		next.Position = *patch.Position
@@ -917,6 +963,12 @@ func (s *Server) handleUpdateKanbanWorkspace(w http.ResponseWriter, r *http.Requ
 	if err != nil {
 		handleStoreErr(w, err)
 		return
+	}
+	shouldAutoSync := updated.SkillConfig.AutoCommit && (updated.SkillConfig.Enabled || len(prevSyncedIDs) > 0)
+	if shouldAutoSync {
+		if syncState, serr := s.syncKanbanWorkspaceSkills(r.Context(), p, updated, prevSyncedIDs, "", nil, s.clientIP(r)); serr == nil {
+			updated.SyncState = syncState
+		}
 	}
 	one := []store.KanbanWorkspace{updated}
 	s.populateKanbanWorkspaceMatches(r.Context(), p.User.ID, one)
@@ -1074,6 +1126,8 @@ func (s *Server) handleSyncGitHubIssues(w http.ResponseWriter, r *http.Request) 
 			cur.GitHubIssueState = iss.State
 			if strings.EqualFold(iss.State, "closed") {
 				cur.Status = "done"
+			} else if kanban.HasExplicitWorkflowLabel(labels) {
+				cur.Status = mappedStatus
 			}
 			if parentRef.Number > 0 {
 				cur.ParentIssueNumber = parentRef.Number

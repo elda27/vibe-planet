@@ -578,7 +578,7 @@ func (h *Hub) applyTaskAutomationTransition(ctx context.Context, ts taskAutomati
 	switch sessionStatus {
 	case "running":
 		t.AgentStatus = "running"
-		if t.Status == "needs_attention" {
+		if t.Status == "needs_attention" || t.Status == "in_review" {
 			t.Status = "in_progress"
 		}
 		t.AutomationNote = ""
@@ -590,8 +590,8 @@ func (h *Hub) applyTaskAutomationTransition(ctx context.Context, ts taskAutomati
 		note := extractSessionPayloadNote(payload, "エージェントが承認・回答待ちです")
 		t.AgentStatus = "waiting_permission"
 		t.AutomationNote = note
-		if !isTerminalAutomationTaskStatus(t.Status) {
-			t.Status = "needs_attention"
+		if !isTerminalAutomationTaskStatus(t.Status) && t.Status != "needs_attention" {
+			t.Status = "in_review"
 		}
 		if updated, err := ts.UpdateTask(ctx, userID, t); err == nil {
 			h.events.Publish(userID, "task.updated", updated)

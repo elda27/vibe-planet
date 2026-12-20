@@ -299,6 +299,18 @@ func (f *fakeTenantResourceStore) UpdateKanbanWorkspace(_ context.Context, userI
 	return kw, nil
 }
 
+func (f *fakeTenantResourceStore) UpdateKanbanWorkspaceSyncState(_ context.Context, userID, workspaceID string, syncState store.KanbanWorkspaceSyncState) (store.KanbanWorkspace, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	cur, ok := f.kanbanWorkspaces[workspaceID]
+	if !ok || cur.OwnerUserID != userID {
+		return store.KanbanWorkspace{}, store.ErrNotFound
+	}
+	cur.SyncState = syncState
+	f.kanbanWorkspaces[workspaceID] = cur
+	return cur, nil
+}
+
 func (f *fakeTenantResourceStore) DeleteKanbanWorkspace(_ context.Context, userID, workspaceID string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()

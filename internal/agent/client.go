@@ -697,6 +697,15 @@ func (d *Daemon) handleRPC(ctx context.Context, env hub.Envelope) {
 		res, err := d.CreateWorktreePRViaGH(ctx, p)
 		d.sendRPCResult(env.ID, res, err)
 
+	case "git.sync_workspace_skill":
+		var p hub.GitSyncWorkspaceSkillParams
+		if err := json.Unmarshal(env.Payload, &p); err != nil {
+			d.sendRPCResult(env.ID, nil, err)
+			return
+		}
+		res, err := d.SyncWorkspaceSkill(ctx, p)
+		d.sendRPCResult(env.ID, res, err)
+
 	case "session.start":
 		var p hub.StartSessionParams
 		if err := json.Unmarshal(env.Payload, &p); err != nil {

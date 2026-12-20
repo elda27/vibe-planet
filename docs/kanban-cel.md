@@ -4,16 +4,16 @@ Vibe Planet の Kanban Workspace では、**各カラムの条件 (Column CEL)**
 
 ---
 
-## 1. エージェント自動化デフォルトカラムの CEL 式
+## 1. エージェント自動化・インフラ運用 5 列デフォルトカラムの CEL 式
 
-新規 Kanban Workspace は、エージェント自動化の状態管理（待機中・作業中・未処理/要対応・レビュー待ち・完了）を初期構成として作成でき、インフラ運用・機能開発・障害トリアージ等のテンプレートや任意のドメイン状態ID（`plan_review`, `applying`, `verifying` 等）を標準と同等に扱えます。
+新規 Kanban Workspace は、**異常・ロールバックを別枠（`needs_attention`）** に分離し、**人の確認・承認・レビュー待ちを 1 列（`in_review`）に集約**する 5 列構成を標準テンプレートとして利用できます。
 
-| カラム | 状態ID | デフォルト CEL |
+| カラム | 状態ID | デフォルト CEL（エージェント自動化） |
 | --- | --- | --- |
-| 待機中 | `todo` | `status in ["backlog", "todo"]` |
-| 作業中 | `in_progress` | `status == "in_progress" && !needs_attention` |
-| 未処理・要対応 | `needs_attention` | `status == "needs_attention" || needs_attention` |
-| レビュー待ち | `in_review` | `status == "in_review"` |
+| 異常・未処理 | `needs_attention` | `status == "needs_attention" || needs_attention` |
+| 待機中 | `todo` | `status in ["backlog", "todo"] && !needs_attention && agent_status != "waiting_permission"` |
+| 作業中 | `in_progress` | `status == "in_progress" && !needs_attention && agent_status != "waiting_permission"` |
+| 確認・レビュー待ち | `in_review` | `(status == "in_review" || agent_status == "waiting_permission") && !needs_attention` |
 | 完了 | `done` | `status == "done"` |
 
 ---
@@ -24,7 +24,8 @@ Vibe Planet の Kanban Workspace では、**各カラムの条件 (Column CEL)**
 | --- | --- | --- |
 | `status` | `string` | 状態ID（標準: `"backlog"`, `"todo"`, `"in_progress"`, `"needs_attention"`, `"in_review"`, `"done"`, `"cancelled"` および任意のワークフロー状態ID 例: `"plan_review"`, `"applying"`, `"verifying"`） |
 | `agent_status` / `session_status` | `string` | エージェント実行状態（`""` / `"idle"`, `"running"`, `"waiting_permission"`, `"completed"`, `"failed"`, `"cancelled"`） |
-| `needs_attention` / `is_unhandled` / `is_blocked` | `bool` | エージェントが処理できなかった（失敗・中断）・承認待ち・`needs_attention` 状態なら `true`（完了状態では `false`） |
+| `needs_attention` / `is_unhandled` / `is_blocked` | `bool` | エージェントが失敗・中断した異常状態または `needs_attention` 状態なら `true`（完了状態および通常の承認待ち `waiting_permission` では `false`） |
+| `waiting_human` / `needs_review` | `bool` | 異常・終端以外で `agent_status == "waiting_permission"` またはレビュー待ち状態（`in_review` / `plan_review` / `verifying` / `triage`）なら `true` |
 | `automation_note` / `agent_note` | `string` | エージェントの実行メモ・失敗理由・承認待ち詳細 |
 | `has_session` / `has_active_session` | `bool` | エージェントセッションまたはワークスペースが紐づいているか |
 | `agent_id` | `string` | 実行対象エージェント ID |

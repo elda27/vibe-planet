@@ -2,11 +2,14 @@ package kanban
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/elda27/vibe-planet/internal/store"
 )
 
 // @owasp ASVS-V02-04
@@ -160,5 +163,96 @@ func TestCreateGitHubPullRequest(t *testing.T) {
 	}
 	if pr.Number != 42 || pr.HTMLURL != "https://github.com/octocat/hello-world/pull/42" || !pr.Draft {
 		t.Fatalf("unexpected PR response: %+v", pr)
+	}
+}
+
+func TestMapGitHubIssueStatusOpsLabels(t *testing.T) {
+	cases := []struct {
+		name   string
+		state  string
+		labels []string
+		want   string
+	}{
+		{"closed wins", "closed", []string{"review:pre-update"}, "done"},
+		{"review:triage -> in_review", "open", []string{"kind:vuln", "review:triage"}, "in_review"},
+		{"review:pre-update -> in_review", "open", []string{"kind:vuln", "review:pre-update"}, "in_review"},
+		{"review:verify -> in_review", "open", []string{"review:verify"}, "in_review"},
+		{"review:rollback -> needs_attention", "open", []string{"kind:vuln", "review:rollback"}, "needs_attention"},
+		{"route:rollback -> needs_attention", "open", []string{"route:rollback"}, "needs_attention"},
+		{"phase:rollback -> needs_attention", "open", []string{"phase:rollback"}, "needs_attention"},
+		{"needs-attention -> needs_attention", "open", []string{"needs-attention"}, "needs_attention"},
+		{"phase:investigating -> in_progress", "open", []string{"kind:vuln", "phase:investigating"}, "in_progress"},
+		{"phase:applying -> in_progress", "open", []string{"phase:applying"}, "in_progress"},
+		{"abnormal overrides review label", "open", []string{"review:verify", "route:rollback"}, "needs_attention"},
+		{"default todo", "open", []string{"kind:vuln", "env:prod"}, "todo"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := MapGitHubIssueStatus(tc.state, tc.labels); got != tc.want {
+				t.Fatalf("MapGitHubIssueStatus(%q, %v) = %q, want %q", tc.state, tc.labels, got, tc.want)
+			}
+		})
+	}
+}
+
+// @owasp OWASP-A01-16, ASVS-V13-02
+func TestSyncGitHubRepoLabelsUpsertAndSSRFProtection(t *testing.T) {
+	var created []string
+	var patched []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer ghp_sync_token" {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		var body struct {
+			Name        string `json:"name"`
+			Color       string `json:"color"`
+			Description string `json:"description"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		switch r.Method {
+		case http.MethodPost:
+			if body.Name == "kind:vuln" {
+				w.WriteHeader(http.StatusUnprocessableEntity)
+				_, _ = w.Write([]byte(`{"message":"Validation Failed","errors":[{"code":"already_exists"}]}`))
+				return
+			}
+			created = append(created, body.Name+"#"+body.Color)
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{}`))
+		case http.MethodPatch:
+			patched = append(patched, r.URL.EscapedPath()+"#"+body.Color)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{}`))
+		default:
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		}
+	}))
+	defer srv.Close()
+
+	defs := []store.KanbanLabelDef{
+		{Name: "kind:vuln", Color: "rose", Description: "Vulnerability", Enabled: true},
+		{Name: "review:pre-update", Color: "amber", Description: "Pre-update review", Enabled: true},
+		{Name: "kind:disabled", Color: "slate", Description: "Disabled", Enabled: false},
+	}
+
+	// 1. Default safe client blocks loopback/internal API base URL (SSRF prevention)
+	if _, err := SyncGitHubRepoLabels(context.Background(), nil, srv.URL, "octocat/infra", "ghp_sync_token", defs); err == nil {
+		t.Fatal("expected nil client to block loopback endpoint")
+	}
+
+	// 2. Explicit test client creates new labels and PATCH-updates existing labels on 422
+	n, err := SyncGitHubRepoLabels(context.Background(), srv.Client(), srv.URL, "octocat/infra", "ghp_sync_token", defs)
+	if err != nil {
+		t.Fatalf("SyncGitHubRepoLabels: %v", err)
+	}
+	if n != 2 {
+		t.Fatalf("synced count = %d, want 2", n)
+	}
+	if len(created) != 1 || !strings.HasPrefix(created[0], "review:pre-update#") {
+		t.Fatalf("unexpected created labels: %v", created)
+	}
+	if len(patched) != 1 || patched[0] != "/repos/octocat/infra/labels/kind:vuln#e11d48" {
+		t.Fatalf("unexpected patched labels: %v", patched)
 	}
 }
