@@ -40,7 +40,7 @@ func hasGitDir(dir string) bool {
 // When the requested path is a partial/non-existent path whose parent exists inside allowed_roots,
 // it lists matching entries from the parent directory so users get live path completion & folder preview.
 func (d *Daemon) BrowseDir(p hub.BrowseDirParams) (hub.BrowseDirResult, error) {
-	roots := append([]string(nil), d.allowedRoots...)
+	roots := d.getAllowedRoots()
 	defaultRoot := ""
 	for _, r := range roots {
 		r = strings.TrimSpace(r)

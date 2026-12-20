@@ -150,8 +150,10 @@ func (d *Daemon) resolveGitRepoRootForCandidate(ctx context.Context, baseWorkDir
 	}
 	if !filepath.IsAbs(c) {
 		base := strings.TrimSpace(baseWorkDir)
-		if base == "" && len(d.allowedRoots) > 0 {
-			base = strings.TrimSpace(d.allowedRoots[0])
+		if base == "" {
+			if roots := d.getAllowedRoots(); len(roots) > 0 {
+				base = strings.TrimSpace(roots[0])
+			}
 		}
 		if base == "" {
 			return "", false

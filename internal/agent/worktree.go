@@ -78,7 +78,7 @@ func (d *Daemon) CreateWorktree(ctx context.Context, p hub.CreateWorktreeParams)
 
 	repoDir := strings.TrimSpace(p.RepoPath)
 	if repoDir != "" {
-		validated, err := ValidateAllowedRoot(repoDir, d.allowedRoots, worktreesDir)
+		validated, err := ValidateAllowedRoot(repoDir, d.getAllowedRoots(), worktreesDir)
 		if err != nil {
 			return hub.CreateWorktreeResult{}, err
 		}
@@ -200,7 +200,7 @@ func (d *Daemon) RemoveWorktree(ctx context.Context, p hub.RemoveWorktreeParams)
 		return err
 	}
 	if p.RepoPath != "" {
-		if validatedRepo, rerr := ValidateAllowedRoot(p.RepoPath, d.allowedRoots, worktreesDir); rerr == nil {
+		if validatedRepo, rerr := ValidateAllowedRoot(p.RepoPath, d.getAllowedRoots(), worktreesDir); rerr == nil {
 			_, _ = runGit(ctx, validatedRepo, "worktree", "remove", "--force", validated)
 			_, _ = runGit(ctx, validatedRepo, "worktree", "prune")
 		}
@@ -343,7 +343,7 @@ func (d *Daemon) GitCommit(ctx context.Context, p hub.GitCommitParams) (hub.GitC
 
 func (d *Daemon) validateWorktreePath(path string) (string, error) {
 	worktreesDir := filepath.Join(d.stateDir, "worktrees")
-	validated, err := ValidateAllowedRoot(path, d.allowedRoots, worktreesDir)
+	validated, err := ValidateAllowedRoot(path, d.getAllowedRoots(), worktreesDir)
 	if err != nil {
 		return "", err
 	}

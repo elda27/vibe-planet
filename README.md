@@ -100,6 +100,13 @@ vibe-planet-agent run
 vibe-planet-agent service install
 # 状態確認・停止・アンインストール:
 # vibe-planet-agent service status | restart | stop | uninstall
+
+# 設定したカレントディレクトリ (allowed_roots) の変更（稼働中エージェントへ自動反映）
+vibe-planet-agent cd /path/to/workspace
+# 現在のシェルディレクトリへ変更:
+# vibe-planet-agent cd
+# 既存ルートを保持しつつ先頭（デフォルト）ディレクトリを追加・切り替え:
+# vibe-planet-agent cd --add /path/to/another-repo
 ```
 
 ### エージェントのワンクリック更新 (サーバー配信 & 耐量子署名検証)

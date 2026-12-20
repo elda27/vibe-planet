@@ -320,6 +320,7 @@ func (h *Hub) ServeAgent(ctx context.Context, ws *websocket.Conn, ident vpcrypto
 					"version":       hello.Version,
 					"binary_sha256": hello.BinarySHA256,
 					"providers":     hello.Providers,
+					"allowed_roots": hello.AllowedRoots,
 					"status":        "online",
 				})
 				if len(hello.DiscoveredProjects) > 0 {

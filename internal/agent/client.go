@@ -29,8 +29,10 @@ import (
 // Daemon is the remote execution daemon that connects to vibe-planet-server via mTLS HTTPS
 // (with automatic Proof-of-Possession WSS fallback) and executes Paseo workspace/agent/PTY RPCs.
 type Daemon struct {
-	stateDir     string
-	allowedRoots []string
+	stateDir      string
+	rootsMu       sync.RWMutex
+	explicitRoots []string
+	allowedRoots  []string
 
 	worktreeMu      sync.RWMutex
 	worktreeMode    string
@@ -51,10 +53,12 @@ type Daemon struct {
 }
 
 func NewDaemon(stateDir string, extraAllowedRoots []string) *Daemon {
+	explicit := append([]string(nil), extraAllowedRoots...)
 	d := &Daemon{
-		stateDir:     stateDir,
-		allowedRoots: extraAllowedRoots,
-		reconnectCh:  make(chan struct{}, 1),
+		stateDir:      stateDir,
+		explicitRoots: explicit,
+		allowedRoots:  append([]string(nil), explicit...),
+		reconnectCh:   make(chan struct{}, 1),
 		modelsCache:   newProviderModelCache(),
 		commandsCache: newProviderCommandCache(),
 		quotaCache:    newProviderQuotaCache(),
@@ -90,6 +94,8 @@ func (d *Daemon) Run(ctx context.Context) error {
 
 	// Background automatic certificate renewal loop (zero user intervention!)
 	go d.renewalLoop(ctx)
+	// Background agent.json watcher for live `vibe-planet-agent cd` directory updates
+	go d.watchStateLoop(ctx)
 
 	backoff := time.Second
 	for {
@@ -157,13 +163,132 @@ func (d *Daemon) cleanupOnControlPlaneDisconnect() {
 	}
 }
 
+func (d *Daemon) getAllowedRoots() []string {
+	d.rootsMu.RLock()
+	defer d.rootsMu.RUnlock()
+	if len(d.allowedRoots) == 0 {
+		return nil
+	}
+	out := make([]string, len(d.allowedRoots))
+	copy(out, d.allowedRoots)
+	return out
+}
+
+func (d *Daemon) setAllowedRoots(roots []string) {
+	d.rootsMu.Lock()
+	defer d.rootsMu.Unlock()
+	if len(roots) == 0 {
+		d.allowedRoots = nil
+		return
+	}
+	d.allowedRoots = make([]string, len(roots))
+	copy(d.allowedRoots, roots)
+}
+
+func equalStringSlice(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// reloadAllowedRootsFromDisk reloads AllowedRoots from stateDir/agent.json when no explicit
+// CLI --roots override was passed to the daemon. Returns changed=true when roots actually changed.
+func (d *Daemon) reloadAllowedRootsFromDisk() (bool, []string, error) {
+	if len(d.explicitRoots) > 0 || strings.TrimSpace(d.stateDir) == "" {
+		return false, d.getAllowedRoots(), nil
+	}
+	st, err := LoadState(d.stateDir)
+	if err != nil {
+		return false, nil, err
+	}
+	if len(st.AllowedRoots) == 0 {
+		return false, d.getAllowedRoots(), nil
+	}
+	cur := d.getAllowedRoots()
+	if equalStringSlice(cur, st.AllowedRoots) {
+		return false, cur, nil
+	}
+	d.setAllowedRoots(st.AllowedRoots)
+	return true, d.getAllowedRoots(), nil
+}
+
+func (d *Daemon) watchStateLoop(ctx context.Context) {
+	if len(d.explicitRoots) > 0 || strings.TrimSpace(d.stateDir) == "" {
+		return
+	}
+	statePath := filepath.Join(d.stateDir, "agent.json")
+	var lastMod time.Time
+	var lastSize int64 = -1
+	if fi, err := os.Stat(statePath); err == nil {
+		lastMod = fi.ModTime()
+		lastSize = fi.Size()
+	}
+
+	ticker := time.NewTicker(1 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			fi, err := os.Stat(statePath)
+			if err != nil {
+				continue
+			}
+			if fi.ModTime().Equal(lastMod) && fi.Size() == lastSize {
+				continue
+			}
+			lastMod = fi.ModTime()
+			lastSize = fi.Size()
+
+			changed, roots, err := d.reloadAllowedRootsFromDisk()
+			if err != nil || !changed {
+				continue
+			}
+			slog.Info("reloaded allowed_roots from agent.json", "allowed_roots", roots)
+			if err := d.sendAgentHello(); err != nil {
+				slog.Debug("skipped hello sync after allowed_roots reload (not connected)", "err", err)
+			}
+		}
+	}
+}
+
+func (d *Daemon) sendAgentHello() error {
+	hostname, _ := os.Hostname()
+	selfSHA, _ := version.SelfSHA256()
+	var helloProjects []hub.DiscoveredProject
+	if discovered, err := d.DiscoverLocalProjects(hub.DiscoverLocalProjectsParams{}); err == nil {
+		for _, proj := range discovered {
+			if proj.InAllowedRoots {
+				helloProjects = append(helloProjects, proj)
+			}
+		}
+	}
+	return d.sendFrame(hub.FrameAgentHello, hub.AgentHello{
+		Hostname:           hostname,
+		OS:                 runtime.GOOS,
+		Arch:               runtime.GOARCH,
+		Version:            AgentVersion(),
+		BinarySHA256:       selfSHA,
+		Providers:          DetectProviders(),
+		AllowedRoots:       d.getAllowedRoots(),
+		DiscoveredProjects: helloProjects,
+	})
+}
+
 func (d *Daemon) connectAndServe(ctx context.Context) error {
 	st, caPEM, certPEM, keyPEM, err := LoadCredentials(d.stateDir)
 	if err != nil {
 		return fmt.Errorf("load credentials: %w", err)
 	}
-	if len(d.allowedRoots) == 0 {
-		d.allowedRoots = st.AllowedRoots
+	if len(d.explicitRoots) == 0 {
+		d.setAllowedRoots(st.AllowedRoots)
 	}
 	d.worktreeMu.RLock()
 	hasExplicitMode := d.worktreeMode != ""
@@ -201,26 +326,7 @@ func (d *Daemon) connectAndServe(ctx context.Context) error {
 
 	slog.Info("connected to control plane", "agent_id", st.AgentID, "spiffe", st.SPIFFEID, "mode", mode)
 
-	hostname, _ := os.Hostname()
-	selfSHA, _ := version.SelfSHA256()
-	var helloProjects []hub.DiscoveredProject
-	if discovered, err := d.DiscoverLocalProjects(hub.DiscoverLocalProjectsParams{}); err == nil {
-		for _, proj := range discovered {
-			if proj.InAllowedRoots {
-				helloProjects = append(helloProjects, proj)
-			}
-		}
-	}
-	if err := d.sendFrame(hub.FrameAgentHello, hub.AgentHello{
-		Hostname:           hostname,
-		OS:                 runtime.GOOS,
-		Arch:               runtime.GOARCH,
-		Version:            AgentVersion(),
-		BinarySHA256:       selfSHA,
-		Providers:          DetectProviders(),
-		AllowedRoots:       d.allowedRoots,
-		DiscoveredProjects: helloProjects,
-	}); err != nil {
+	if err := d.sendAgentHello(); err != nil {
 		return err
 	}
 
@@ -883,7 +989,7 @@ func (d *Daemon) resolveSessionWorkDir(requested string) (string, error) {
 	if req != "" {
 		return d.validateWorktreePath(req)
 	}
-	for _, root := range d.allowedRoots {
+	for _, root := range d.getAllowedRoots() {
 		root = strings.TrimSpace(root)
 		if root == "" {
 			continue

@@ -47,6 +47,25 @@ type ServiceStatus struct {
 	State       string
 }
 
+// ServiceSyncOptions configures how an installed OS service is synced after `vibe-planet-agent cd`.
+type ServiceSyncOptions struct {
+	StateDir     string
+	ServiceName  string
+	ForceRestart bool
+	NoRestart    bool
+}
+
+// ServiceSyncResult describes what action was taken on the installed OS service.
+type ServiceSyncResult struct {
+	Manager     string
+	ServiceName string
+	ServicePath string
+	Installed   bool
+	Running     bool
+	UnitUpdated bool
+	Restarted   bool
+}
+
 // ServiceManager manages OS-level user background services
 // (Linux systemd --user, macOS launchd, Windows Task Scheduler).
 type ServiceManager struct {
@@ -531,6 +550,120 @@ func (m *ServiceManager) Status(ctx context.Context, rawName string) (ServiceSta
 	}
 
 	return st, nil
+}
+
+// SyncServiceAfterDirChange checks if an OS user service is installed for stateDir.
+// If the service definition has hardcoded `--roots`, it re-renders the service definition
+// without `--roots` so the daemon follows agent.json dynamically, and restarts it unless
+// opts.NoRestart is set. If opts.ForceRestart is true (and not opts.NoRestart), it restarts
+// the installed service even when no unit file change was required.
+func (m *ServiceManager) SyncServiceAfterDirChange(ctx context.Context, opts ServiceSyncOptions) (ServiceSyncResult, error) {
+	st, err := m.Status(ctx, opts.ServiceName)
+	if err != nil {
+		return ServiceSyncResult{}, err
+	}
+	res := ServiceSyncResult{
+		Manager:     st.Manager,
+		ServiceName: st.ServiceName,
+		ServicePath: st.ServicePath,
+		Installed:   st.Installed,
+		Running:     st.Running,
+	}
+	if !st.Installed {
+		return res, nil
+	}
+
+	stateDir := strings.TrimSpace(opts.StateDir)
+	if stateDir == "" {
+		stateDir = DefaultStateDir()
+	}
+	if abs, err := filepath.Abs(stateDir); err == nil {
+		stateDir = abs
+	}
+
+	raw, err := os.ReadFile(st.ServicePath)
+	if err != nil {
+		return res, fmt.Errorf("read service file: %w", err)
+	}
+	content := decodeTextFileAutoUTF16(raw)
+
+	// Only touch the service if it manages this stateDir (or has no explicit --state-dir and uses default).
+	if !serviceMatchesStateDir(content, stateDir) {
+		return res, nil
+	}
+
+	hasHardcodedRoots := strings.Contains(content, "--roots")
+	if hasHardcodedRoots {
+		execPath, err := m.execPath()
+		if err != nil {
+			return res, err
+		}
+		if err := validateNoControlChars("state-dir", stateDir); err != nil {
+			return res, err
+		}
+		envPath := sanitizeEnvValue(strings.TrimSpace(m.EnvPath))
+		var updatedBytes []byte
+		switch st.Manager {
+		case "systemd":
+			updatedBytes = []byte(renderSystemdUnit(execPath, stateDir, nil, envPath))
+		case "launchd":
+			updatedBytes = []byte(renderLaunchdPlist(st.ServiceName, execPath, stateDir, nil, envPath))
+		case "task-scheduler":
+			username := sanitizeEnvValue(strings.TrimSpace(m.Username))
+			updatedBytes = encodeUTF16LEWithBOM(renderWindowsTaskXML(st.ServiceName, username, execPath, stateDir, nil))
+		}
+		if len(updatedBytes) > 0 {
+			if err := os.WriteFile(st.ServicePath, updatedBytes, 0o600); err != nil {
+				return res, fmt.Errorf("update service file: %w", err)
+			}
+			_ = restrictOwnerOnly(st.ServicePath, false)
+			res.UnitUpdated = true
+			switch st.Manager {
+			case "systemd":
+				if out, err := m.run(ctx, "systemctl", "--user", "daemon-reload"); err != nil {
+					return res, fmt.Errorf("systemctl --user daemon-reload failed: %w (%s)", err, strings.TrimSpace(string(out)))
+				}
+			case "task-scheduler":
+				if out, err := m.run(ctx, "schtasks.exe", "/Create", "/TN", st.ServiceName, "/XML", st.ServicePath, "/F"); err != nil {
+					return res, fmt.Errorf("schtasks /Create failed: %w (%s)", err, strings.TrimSpace(string(out)))
+				}
+			}
+		}
+	}
+
+	if !opts.NoRestart && (opts.ForceRestart || (res.UnitUpdated && st.Running)) {
+		if res.UnitUpdated && st.Manager == "launchd" {
+			domain := fmt.Sprintf("gui/%d", m.UID)
+			_, _ = m.run(ctx, "launchctl", "bootout", domain, st.ServicePath)
+			if out, err := m.run(ctx, "launchctl", "bootstrap", domain, st.ServicePath); err != nil {
+				return res, fmt.Errorf("launchctl bootstrap failed: %w (%s)", err, strings.TrimSpace(string(out)))
+			}
+			res.Restarted = true
+		} else {
+			if err := m.Restart(ctx, opts.ServiceName); err != nil {
+				return res, err
+			}
+			res.Restarted = true
+		}
+	}
+	return res, nil
+}
+
+func serviceMatchesStateDir(content, stateDir string) bool {
+	if strings.Contains(content, quoteSystemdArg(stateDir)) ||
+		strings.Contains(content, "<string>"+xmlEscape(stateDir)+"</string>") ||
+		strings.Contains(content, xmlEscape(quoteWindowsArg(stateDir))) ||
+		strings.Contains(content, xmlEscape(stateDir)) ||
+		strings.Contains(content, stateDir) {
+		return true
+	}
+	if !strings.Contains(content, "--state-dir") {
+		defAbs, err := filepath.Abs(DefaultStateDir())
+		if err == nil && pathEqualForOS(defAbs, stateDir) {
+			return true
+		}
+	}
+	return false
 }
 
 func renderSystemdUnit(execPath, stateDir string, allowedRoots []string, envPath string) string {

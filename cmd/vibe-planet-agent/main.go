@@ -4,6 +4,7 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"os/signal"
@@ -94,6 +95,15 @@ func main() {
 	case "service":
 		runServiceCommand(ctx, os.Args[2:])
 
+	case "cd":
+		if err := executeCdCommand(ctx, os.Args[2:], os.Stdout); err != nil {
+			if err == flag.ErrHelp {
+				return
+			}
+			slog.Error("cd failed", "err", err)
+			os.Exit(1)
+		}
+
 	case "renew":
 		fs := flag.NewFlagSet("renew", flag.ExitOnError)
 		stateDir := fs.String("state-dir", agent.DefaultStateDir(), "Directory containing enrolled agent credentials")
@@ -117,8 +127,12 @@ func main() {
 			os.Exit(1)
 		}
 		selfSHA, _ := version.SelfSHA256()
-		fmt.Printf("Agent ID:      %s\nName:          %s\nVersion:       %s\nBinary SHA256: %s\nSPIFFE ID:     %s\nServer URL:    %s\nmTLS Endpoint: %s\nCert Serial:   %s\nExpires At:    %s\nNeeds Renewal: %v\nProviders:     %s\n",
-			st.AgentID, st.Name, version.DisplayVersion(), selfSHA, st.SPIFFEID, st.ServerURL, st.MTLSEndpoint, st.CertSerial, st.CertExpiresAt, agent.NeedsRenewal(certPEM), strings.Join(agent.DetectProviders(), ", "))
+		currentDir := ""
+		if len(st.AllowedRoots) > 0 {
+			currentDir = st.AllowedRoots[0]
+		}
+		fmt.Printf("Agent ID:      %s\nName:          %s\nVersion:       %s\nBinary SHA256: %s\nSPIFFE ID:     %s\nServer URL:    %s\nmTLS Endpoint: %s\nCurrent Dir:   %s\nAllowed Roots: %s\nCert Serial:   %s\nExpires At:    %s\nNeeds Renewal: %v\nProviders:     %s\n",
+			st.AgentID, st.Name, version.DisplayVersion(), selfSHA, st.SPIFFEID, st.ServerURL, st.MTLSEndpoint, currentDir, strings.Join(st.AllowedRoots, ", "), st.CertSerial, st.CertExpiresAt, agent.NeedsRenewal(certPEM), strings.Join(agent.DetectProviders(), ", "))
 
 	case "update":
 		fs := flag.NewFlagSet("update", flag.ExitOnError)
@@ -160,11 +174,101 @@ func usage() {
 Usage:
   vibe-planet-agent enroll --server <url> --token <vpe_...> [--name <name>] [--roots /dir1,/dir2]
   vibe-planet-agent run [--state-dir <dir>]
+  vibe-planet-agent cd [dir] [--add] [--state-dir <dir>] [--name <service-name>] [--restart] [--no-restart]
   vibe-planet-agent service <install|uninstall|start|stop|restart|status> [--state-dir <dir>] [--roots /dir1,/dir2] [--name <service-name>]
   vibe-planet-agent renew [--state-dir <dir>]
   vibe-planet-agent update [--state-dir <dir>] [--force]
   vibe-planet-agent status [--state-dir <dir>]
   vibe-planet-agent version`)
+}
+
+func executeCdCommand(ctx context.Context, args []string, out io.Writer) error {
+	return executeCdCommandWithServiceManager(ctx, args, out, agent.DefaultServiceManager())
+}
+
+func executeCdCommandWithServiceManager(ctx context.Context, args []string, out io.Writer, svcMgr *agent.ServiceManager) error {
+	fs := flag.NewFlagSet("cd", flag.ContinueOnError)
+	fs.SetOutput(out)
+	stateDir := fs.String("state-dir", agent.DefaultStateDir(), "Directory containing enrolled agent credentials")
+	add := fs.Bool("add", false, "Keep existing allowed roots and set target dir as the primary current directory")
+	svcName := fs.String("name", "", "Custom OS service unit/label name (optional)")
+	forceRestart := fs.Bool("restart", false, "Restart installed OS service after changing directory")
+	noRestart := fs.Bool("no-restart", false, "Do not restart installed OS service even if unit file was updated")
+
+	if err := fs.Parse(reorderCdArgs(args)); err != nil {
+		return err
+	}
+	positional := fs.Args()
+	if len(positional) > 1 {
+		return fmt.Errorf("expected at most one directory argument, got %d", len(positional))
+	}
+	targetDir := ""
+	if len(positional) == 1 {
+		targetDir = positional[0]
+	}
+
+	res, err := agent.ChangeDir(agent.ChangeDirOptions{
+		StateDir: *stateDir,
+		Dir:      targetDir,
+		Add:      *add,
+	})
+	if err != nil {
+		return err
+	}
+
+	fmt.Fprintf(out, "Updated agent directory!\n  Previous Dir:  %s\n  Current Dir:   %s\n  Allowed Roots: %s\n  State File:    %s\n",
+		res.PreviousDir, res.CurrentDir, strings.Join(res.AllowedRoots, ", "), res.StatePath)
+
+	if svcMgr != nil {
+		syncRes, syncErr := svcMgr.SyncServiceAfterDirChange(ctx, agent.ServiceSyncOptions{
+			StateDir:     res.StateDir,
+			ServiceName:  *svcName,
+			ForceRestart: *forceRestart,
+			NoRestart:    *noRestart,
+		})
+		if syncErr != nil {
+			fmt.Fprintf(out, "  Service Sync:  warning: %v\n", syncErr)
+		} else if syncRes.UnitUpdated && syncRes.Restarted {
+			fmt.Fprintf(out, "  Service Sync:  updated %s (%s) and restarted\n", syncRes.ServiceName, syncRes.Manager)
+		} else if syncRes.UnitUpdated {
+			fmt.Fprintf(out, "  Service Sync:  updated %s (%s) (restart skipped; run `vibe-planet-agent service restart` to apply)\n", syncRes.ServiceName, syncRes.Manager)
+		} else if syncRes.Restarted {
+			fmt.Fprintf(out, "  Service Sync:  restarted %s (%s)\n", syncRes.ServiceName, syncRes.Manager)
+		} else if syncRes.Installed && syncRes.Running {
+			fmt.Fprintf(out, "  Service Sync:  %s is running and will hot-reload automatically\n", syncRes.ServiceName)
+		}
+	}
+	return nil
+}
+
+// reorderCdArgs moves known flags before positional arguments so users can invoke both
+// `vibe-planet-agent cd /path --add` and `vibe-planet-agent cd --add /path`.
+func reorderCdArgs(args []string) []string {
+	valueFlags := map[string]bool{
+		"-state-dir":  true,
+		"--state-dir": true,
+		"-name":       true,
+		"--name":      true,
+	}
+	var flags []string
+	var positional []string
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			positional = append(positional, args[i+1:]...)
+			break
+		}
+		if strings.HasPrefix(arg, "-") && arg != "-" {
+			flags = append(flags, arg)
+			if valueFlags[arg] && i+1 < len(args) {
+				i++
+				flags = append(flags, args[i])
+			}
+			continue
+		}
+		positional = append(positional, arg)
+	}
+	return append(flags, positional...)
 }
 
 func runServiceCommand(ctx context.Context, args []string) {
