@@ -14,8 +14,9 @@ import {
   Terminal,
   Zap,
 } from 'lucide-react';
-import { AgentSession, LocalHistorySession, Task } from '../api/client';
+import { AgentSession, LocalHistorySession, Project, Task } from '../api/client';
 import { ChatSelection } from '../pages/ChatPage';
+import { formatRepoURLDisplay, matchesProjectQuery } from '../utils/projects';
 import {
   UnreadConversationMap,
   isLocalSessionUnread,
@@ -26,6 +27,8 @@ interface Props {
   open: boolean;
   onClose: () => void;
   onNavigate: (view: string) => void;
+  projects?: Project[];
+  onSelectProject?: (project: Project) => void;
   tasks: Task[];
   onSelectTask: (task: Task) => void;
   sessions?: AgentSession[];
@@ -38,6 +41,8 @@ export function CommandPalette({
   open,
   onClose,
   onNavigate,
+  projects = [],
+  onSelectProject,
   tasks,
   onSelectTask,
   sessions = [],
@@ -84,6 +89,10 @@ export function CommandPalette({
 
   const matchedTasks = tasks
     .filter((t) => !q || t.title.toLowerCase().includes(q) || t.description.toLowerCase().includes(q))
+    .slice(0, 5);
+
+  const matchedProjects = projects
+    .filter((p) => matchesProjectQuery(p, query))
     .slice(0, 5);
 
   return (
@@ -193,6 +202,38 @@ export function CommandPalette({
                   </button>
                 );
               })}
+            </div>
+          )}
+          {matchedProjects.length > 0 && onSelectProject && (
+            <div>
+              <div className="px-2 py-1 text-[10px] uppercase tracking-wider text-slate-500">Projects</div>
+              {matchedProjects.map((p) => (
+                <button
+                  key={p.id}
+                  type="button"
+                  data-testid={`command-palette-project-${p.id}`}
+                  onClick={() => {
+                    onSelectProject(p);
+                    onClose();
+                  }}
+                  className="w-full flex items-center justify-between gap-2 px-3 py-2 rounded-lg text-sm text-slate-200 hover:bg-indigo-600/25"
+                >
+                  <span className="truncate inline-flex items-center gap-2 min-w-0">
+                    <FolderGit2 className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
+                    <span className="truncate font-medium">{p.name}</span>
+                    {(p.repo_url || p.repo_path) && (
+                      <span className="text-[11px] font-mono text-slate-400 truncate">
+                        {formatRepoURLDisplay(p.repo_url) || p.repo_path}
+                      </span>
+                    )}
+                  </span>
+                  {p.default_provider && (
+                    <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-400 shrink-0">
+                      {p.default_provider}
+                    </span>
+                  )}
+                </button>
+              ))}
             </div>
           )}
           {matchedTasks.length > 0 && (

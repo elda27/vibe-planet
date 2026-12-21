@@ -9,6 +9,7 @@ import {
   Loader2,
   Lock,
   RefreshCw,
+  Search,
   X,
 } from 'lucide-react';
 import {
@@ -18,6 +19,7 @@ import {
   Project,
   apiFetch,
 } from '../api/client';
+import { DiscoveredProjectStatusFilter, filterDiscoveredProjects } from '../utils/projects';
 
 interface Props {
   open: boolean;
@@ -38,7 +40,10 @@ function itemKey(p: DiscoveredProject): string {
 export function ImportProjectsModal({ open, onClose, onImported }: Props) {
   const [items, setItems] = useState<DiscoveredProject[]>([]);
   const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [searchQuery, setSearchQuery] = useState('');
   const [providerFilter, setProviderFilter] = useState<string>('');
+  const [agentFilter, setAgentFilter] = useState<string>('');
+  const [statusFilter, setStatusFilter] = useState<DiscoveredProjectStatusFilter>('all');
   const [agentsQueried, setAgentsQueried] = useState(0);
   const [loading, setLoading] = useState(false);
   const [importing, setImporting] = useState(false);
@@ -74,14 +79,43 @@ export function ImportProjectsModal({ open, onClose, onImported }: Props) {
 
   useEffect(() => {
     if (open) {
+      setSearchQuery('');
+      setProviderFilter('');
+      setAgentFilter('');
+      setStatusFilter('all');
       scan();
     }
   }, [open, scan]);
 
+  const discoveredAgents = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const item of items) {
+      if (item.agent_id && !map.has(item.agent_id)) {
+        map.set(item.agent_id, item.agent_name || item.agent_id);
+      }
+    }
+    return [...map.entries()].map(([id, name]) => ({ id, name }));
+  }, [items]);
+
   const filteredItems = useMemo(() => {
-    if (!providerFilter) return items;
-    return items.filter((p) => (p.sources || []).includes(providerFilter));
-  }, [items, providerFilter]);
+    return filterDiscoveredProjects(items, {
+      query: searchQuery,
+      providerFilter,
+      agentFilter,
+      statusFilter,
+    });
+  }, [items, searchQuery, providerFilter, agentFilter, statusFilter]);
+
+  const hasActiveFilters = Boolean(
+    searchQuery.trim() || providerFilter || agentFilter || statusFilter !== 'all'
+  );
+
+  const resetFilters = () => {
+    setSearchQuery('');
+    setProviderFilter('');
+    setAgentFilter('');
+    setStatusFilter('all');
+  };
 
   const selectableKeys = useMemo(() => {
     return filteredItems
@@ -184,48 +218,108 @@ export function ImportProjectsModal({ open, onClose, onImported }: Props) {
         </div>
 
         {/* Filter & Rescan bar */}
-        <div className="px-5 py-2.5 border-b border-slate-800/80 bg-slate-950/50 flex flex-wrap items-center justify-between gap-2">
-          <div className="flex flex-wrap items-center gap-1.5">
-            {[
-              ['', 'すべて'],
-              ['agy', 'Antigravity'],
-              ['codex', 'Codex'],
-              ['claude', 'Claude Code'],
-            ].map(([id, label]) => (
-              <button
-                key={id}
-                type="button"
-                onClick={() => setProviderFilter(id)}
-                className={`px-2.5 py-1 rounded-md text-xs border transition ${
-                  providerFilter === id
-                    ? 'bg-indigo-600/25 border-indigo-500 text-indigo-100 font-medium'
-                    : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-slate-200'
-                }`}
-              >
-                {label}
-              </button>
-            ))}
+        <div className="px-5 py-2.5 border-b border-slate-800/80 bg-slate-950/50 space-y-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="relative flex-1 min-w-[180px]">
+              <Search className="w-3.5 h-3.5 text-slate-500 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                data-testid="import-projects-search"
+                aria-label="インポート候補プロジェクトを検索"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="名前・パス・リポジトリURL・エージェントで絞り込み..."
+                className="w-full bg-slate-900 border border-slate-700 rounded-lg pl-8 pr-7 py-1.5 text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-indigo-500"
+              />
+              {searchQuery && (
+                <button
+                  type="button"
+                  data-testid="import-projects-search-clear"
+                  onClick={() => setSearchQuery('')}
+                  aria-label="検索をクリア"
+                  className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </div>
+
+            <select
+              data-testid="import-projects-agent-filter"
+              aria-label="エージェントで絞り込み"
+              value={agentFilter}
+              onChange={(e) => setAgentFilter(e.target.value)}
+              className="bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-slate-200"
+            >
+              <option value="">All Agents</option>
+              {discoveredAgents.map((a) => (
+                <option key={a.id} value={a.id}>
+                  {a.name}
+                </option>
+              ))}
+            </select>
+
+            <select
+              data-testid="import-projects-status-filter"
+              aria-label="状態で絞り込み"
+              value={statusFilter}
+              onChange={(e) => setStatusFilter(e.target.value as DiscoveredProjectStatusFilter)}
+              className="bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-slate-200"
+            >
+              <option value="all">すべての状態</option>
+              <option value="importable">未インポート (取込可)</option>
+              <option value="imported">インポート済み</option>
+              <option value="outside_roots">allowed_roots 外</option>
+            </select>
           </div>
 
-          <div className="flex items-center gap-2">
-            {selectableKeys.length > 0 && (
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-1.5">
+              {[
+                ['', 'すべて'],
+                ['agy', 'Antigravity'],
+                ['codex', 'Codex'],
+                ['claude', 'Claude Code'],
+              ].map(([id, label]) => (
+                <button
+                  key={id}
+                  type="button"
+                  onClick={() => setProviderFilter(id)}
+                  className={`px-2.5 py-1 rounded-md text-xs border transition ${
+                    providerFilter === id
+                      ? 'bg-indigo-600/25 border-indigo-500 text-indigo-100 font-medium'
+                      : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+
+            <div className="flex items-center gap-2">
+              {hasActiveFilters && items.length > 0 && (
+                <span className="text-[11px] font-mono text-slate-400">
+                  {filteredItems.length} / {items.length} 件
+                </span>
+              )}
+              {selectableKeys.length > 0 && (
+                <button
+                  type="button"
+                  onClick={toggleSelectAll}
+                  className="text-xs text-indigo-400 hover:text-indigo-300 px-2 py-1"
+                >
+                  {allFilteredSelected ? '選択解除' : 'すべて選択'}
+                </button>
+              )}
               <button
                 type="button"
-                onClick={toggleSelectAll}
-                className="text-xs text-indigo-400 hover:text-indigo-300 px-2 py-1"
+                onClick={scan}
+                disabled={loading}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs text-slate-200 disabled:opacity-50"
               >
-                {allFilteredSelected ? '選択解除' : 'すべて選択'}
+                <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+                再スキャン
               </button>
-            )}
-            <button
-              type="button"
-              onClick={scan}
-              disabled={loading}
-              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs text-slate-200 disabled:opacity-50"
-            >
-              <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
-              再スキャン
-            </button>
+            </div>
           </div>
         </div>
 
@@ -269,10 +363,26 @@ export function ImportProjectsModal({ open, onClose, onImported }: Props) {
           ) : filteredItems.length === 0 ? (
             <div className="py-10 text-center space-y-2 text-xs text-slate-400">
               <FolderGit2 className="w-7 h-7 mx-auto text-slate-600" />
-              <div>検出されたプロジェクトがありません。</div>
-              <div className="text-[11px] text-slate-500">
-                Antigravity (`~/.gemini/config/projects`), Codex (`~/.codex/config.toml`), Claude Code (`~/.claude.json`) をスキャンしました。
-              </div>
+              {items.length > 0 && hasActiveFilters ? (
+                <>
+                  <div>条件に一致するプロジェクトが見つかりません。</div>
+                  <button
+                    type="button"
+                    data-testid="import-projects-filter-reset"
+                    onClick={resetFilters}
+                    className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs text-slate-200 transition"
+                  >
+                    フィルタをリセット
+                  </button>
+                </>
+              ) : (
+                <>
+                  <div>検出されたプロジェクトがありません。</div>
+                  <div className="text-[11px] text-slate-500">
+                    Antigravity (`~/.gemini/config/projects`), Codex (`~/.codex/config.toml`), Claude Code (`~/.claude.json`) をスキャンしました。
+                  </div>
+                </>
+              )}
             </div>
           ) : (
             filteredItems.map((p) => {

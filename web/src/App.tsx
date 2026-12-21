@@ -173,6 +173,8 @@ export function App() {
   const [shellFullscreen, setShellFullscreen] = useState(false);
   const [shellLaunchRequest, setShellLaunchRequest] = useState<ShellLaunchRequest | null>(null);
   const [chatProjectLaunchRequest, setChatProjectLaunchRequest] = useState<ChatProjectLaunchRequest | null>(null);
+  const [kanbanProjectFilterRequest, setKanbanProjectFilterRequest] = useState<{ projectId: string; nonce: number } | null>(null);
+  const [projectsSearchRequest, setProjectsSearchRequest] = useState<{ query: string; nonce: number } | null>(null);
 
   const [projects, setProjects] = useState<Project[]>([]);
   const [agents, setAgents] = useState<Agent[]>([]);
@@ -1624,6 +1626,24 @@ export function App() {
     [navigateTo]
   );
 
+  const openKanbanForProject = useCallback(
+    (project?: Project) => {
+      if (project) {
+        setKanbanProjectFilterRequest({ projectId: project.id, nonce: Date.now() });
+      }
+      navigateTo('kanban', null);
+    },
+    [navigateTo]
+  );
+
+  const openProjectInProjectsView = useCallback(
+    (project: Project) => {
+      setProjectsSearchRequest({ query: project.name, nonce: Date.now() });
+      navigateTo('projects', null);
+    },
+    [navigateTo]
+  );
+
   const handleLogout = async () => {
     await apiFetch('/api/v1/auth/logout', { method: 'POST' }).catch(() => {});
     closePalette();
@@ -1937,6 +1957,8 @@ export function App() {
               onKanbanWorkspacesChange={setKanbanWorkspaces}
               selectedKanbanWorkspaceId={selectedKanbanWorkspaceId}
               onSelectKanbanWorkspace={setSelectedKanbanWorkspaceId}
+              initialProjectFilterRequest={kanbanProjectFilterRequest}
+              onConsumeInitialProjectFilter={() => setKanbanProjectFilterRequest(null)}
               selectedTask={selectedTask}
               onSelectTask={setSelectedTask}
               onViewingSessionChange={setActiveKanbanSessionId}
@@ -1951,11 +1973,14 @@ export function App() {
               agents={agents}
               tasks={tasks}
               workspaces={workspaces}
+              kanbanWorkspaces={kanbanWorkspaces}
               sessions={sessions}
+              initialSearchRequest={projectsSearchRequest}
+              onConsumeInitialSearch={() => setProjectsSearchRequest(null)}
               onRefresh={loadData}
               onOpenChat={openChatForProject}
               onOpenShell={openShellForProject}
-              onOpenKanban={() => navigateTo('kanban', null)}
+              onOpenKanban={openKanbanForProject}
             />
           )}
           {view === 'agents' && (
@@ -2007,6 +2032,8 @@ export function App() {
             navigateTo(v as View, null);
           }
         }}
+        projects={projects}
+        onSelectProject={openProjectInProjectsView}
         tasks={tasks}
         onSelectTask={(t) => setSelectedTask(t)}
         sessions={sessions}

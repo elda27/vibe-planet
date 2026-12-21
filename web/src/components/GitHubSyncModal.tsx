@@ -1,10 +1,12 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { RefreshCw, X } from 'lucide-react';
-import { GitHubSyncResponse, Project, apiFetch } from '../api/client';
+import { Agent, GitHubSyncResponse, Project, apiFetch } from '../api/client';
+import { SearchableProjectSelect, buildProjectSelectOptions } from './SearchableProjectSelect';
 
 interface Props {
   open: boolean;
   projects: Project[];
+  agents?: Agent[];
   defaultProjectId: string;
   defaultRepo?: string;
   defaultCEL?: string;
@@ -26,6 +28,7 @@ function extractOwnerRepo(url?: string): string {
 export function GitHubSyncModal({
   open,
   projects,
+  agents = [],
   defaultProjectId,
   defaultRepo,
   defaultCEL,
@@ -40,6 +43,11 @@ export function GitHubSyncModal({
   const [filterCEL, setFilterCEL] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+
+  const projectOptions = useMemo(
+    () => buildProjectSelectOptions(projects, { agents }),
+    [projects, agents]
+  );
 
   useEffect(() => {
     if (!open) return;
@@ -112,24 +120,22 @@ export function GitHubSyncModal({
 
         <div>
           <label className="block text-xs text-slate-400 mb-1">同期先プロジェクト *</label>
-          <select
+          <SearchableProjectSelect
+            variant="inline"
             required
+            ariaLabel="同期先プロジェクト"
+            selectTestId="github-sync-project-select"
+            searchInputTestId="github-sync-project-search"
+            optionTestIdPrefix="github-sync-project-option"
+            options={projectOptions}
             value={projectId}
-            onChange={(e) => {
-              const nextId = e.target.value;
+            onChange={(nextId) => {
               setProjectId(nextId);
               const proj = projects.find((p) => p.id === nextId);
               const inferred = extractOwnerRepo(proj?.repo_url);
               if (inferred) setRepo(inferred);
             }}
-            className="w-full bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-2 text-xs text-slate-200"
-          >
-            {projects.map((p) => (
-              <option key={p.id} value={p.id}>
-                {p.name}
-              </option>
-            ))}
-          </select>
+          />
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">

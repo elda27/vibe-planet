@@ -16,6 +16,7 @@ import {
   Plus,
   RefreshCw,
   RotateCcw,
+  Search,
   Server,
   Sparkles,
   Tag,
@@ -59,6 +60,7 @@ import {
   defaultTemplateSkillConfig,
   labelBadgeClass,
 } from '../utils/kanbanPresets';
+import { PROJECT_IMPORT_SOURCES, PROJECT_PROVIDERS, filterProjects } from '../utils/projects';
 import { KanbanCelBuilder } from './KanbanCelBuilder';
 
 export const CEL_DOCS_URL = '/docs/cel.html';
@@ -532,6 +534,11 @@ export function KanbanWorkspaceModal({
   const [name, setName] = useState('');
   const [description, setDescription] = useState('');
   const [selectedProjectIds, setSelectedProjectIds] = useState<string[]>([]);
+  const [projectSearch, setProjectSearch] = useState('');
+  const [projectAgentFilter, setProjectAgentFilter] = useState('');
+  const [projectProviderFilter, setProjectProviderFilter] = useState('');
+  const [projectSourceFilter, setProjectSourceFilter] = useState('');
+  const [showSelectedProjectsOnly, setShowSelectedProjectsOnly] = useState(false);
   const [projectCEL, setProjectCEL] = useState('');
   const [showProjectCelAdvanced, setShowProjectCelAdvanced] = useState(false);
   const [filterCEL, setFilterCEL] = useState('');
@@ -650,6 +657,11 @@ export function KanbanWorkspaceModal({
     setActiveColHelperKey(null);
     setExpandedHooksKey(null);
     setShowBoardCelHelper(false);
+    setProjectSearch('');
+    setProjectAgentFilter('');
+    setProjectProviderFilter('');
+    setProjectSourceFilter('');
+    setShowSelectedProjectsOnly(false);
     setProjectPrompt('');
     setProjectCelNotice('');
     setNewLabelName('');
@@ -704,6 +716,85 @@ export function KanbanWorkspaceModal({
     for (const p of projects) map.set(p.id, p);
     return map;
   }, [projects]);
+
+  const selectedProjectIdSet = useMemo(() => new Set(selectedProjectIds), [selectedProjectIds]);
+
+  const extraProjectSearchTextById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const p of projects) {
+      const fetched = remoteMap[p.id];
+      const parts = [
+        fetched?.github_repo || '',
+        fetched?.repo_url || '',
+        extractGitHubRepoFromURL(fetched?.repo_url || p.repo_url),
+        extractRemoteDisplay(fetched?.repo_url || p.repo_url),
+      ].filter(Boolean);
+      if (parts.length > 0) {
+        map.set(p.id, parts.join(' '));
+      }
+    }
+    return map;
+  }, [projects, remoteMap]);
+
+  const hasProjectListFilter = Boolean(
+    projectSearch.trim() ||
+      projectAgentFilter ||
+      projectProviderFilter ||
+      projectSourceFilter ||
+      showSelectedProjectsOnly
+  );
+
+  const visibleSelectableProjects = useMemo(
+    () =>
+      filterProjects(projects, {
+        query: projectSearch,
+        agentFilter: projectAgentFilter,
+        providerFilter: projectProviderFilter,
+        sourceFilter: projectSourceFilter,
+        selectedOnly: showSelectedProjectsOnly,
+        selectedProjectIds: selectedProjectIdSet,
+        agentNameById,
+        extraSearchTextById: extraProjectSearchTextById,
+      }),
+    [
+      projects,
+      projectSearch,
+      projectAgentFilter,
+      projectProviderFilter,
+      projectSourceFilter,
+      showSelectedProjectsOnly,
+      selectedProjectIdSet,
+      agentNameById,
+      extraProjectSearchTextById,
+    ]
+  );
+
+  const resetProjectListFilters = () => {
+    setProjectSearch('');
+    setProjectAgentFilter('');
+    setProjectProviderFilter('');
+    setProjectSourceFilter('');
+    setShowSelectedProjectsOnly(false);
+  };
+
+  const selectVisibleProjects = () => {
+    if (!hasProjectListFilter) {
+      setSelectedProjectIds(projects.map((p) => p.id));
+      return;
+    }
+    setSelectedProjectIds((prev) => {
+      const next = [...prev];
+      for (const p of visibleSelectableProjects) {
+        if (!next.includes(p.id)) next.push(p.id);
+      }
+      return next;
+    });
+  };
+
+  const deselectVisibleProjects = () => {
+    const visibleIds = new Set(visibleSelectableProjects.map((p) => p.id));
+    setSelectedProjectIds((prev) => prev.filter((id) => !visibleIds.has(id)));
+  };
 
   const targetProjects = useMemo(() => {
     const selectedSet = selectedProjectIds.length > 0 ? new Set(selectedProjectIds) : null;
@@ -1133,7 +1224,7 @@ export function KanbanWorkspaceModal({
               <FolderKanban className="w-3.5 h-3.5 text-indigo-400" />
               対象プロジェクト（複数選択可）
             </label>
-            <div className="flex items-center gap-2 text-[11px]">
+            <div className="flex flex-wrap items-center gap-2 text-[11px]">
               <span className="font-mono text-slate-400">
                 {selectedProjectIds.length > 0
                   ? `${selectedProjectIds.length} / ${projects.length} 選択中`
@@ -1144,11 +1235,25 @@ export function KanbanWorkspaceModal({
                   <button
                     type="button"
                     data-testid="workspace-select-all-projects"
-                    onClick={() => setSelectedProjectIds(projects.map((p) => p.id))}
-                    className="text-indigo-300 hover:text-indigo-200"
+                    disabled={visibleSelectableProjects.length === 0}
+                    onClick={selectVisibleProjects}
+                    className="text-indigo-300 hover:text-indigo-200 disabled:opacity-40"
                   >
-                    すべて選択
+                    {hasProjectListFilter
+                      ? `表示中を選択 (${visibleSelectableProjects.length})`
+                      : 'すべて選択'}
                   </button>
+                  {hasProjectListFilter &&
+                    visibleSelectableProjects.some((p) => selectedProjectIdSet.has(p.id)) && (
+                      <button
+                        type="button"
+                        data-testid="workspace-deselect-visible-projects"
+                        onClick={deselectVisibleProjects}
+                        className="text-slate-400 hover:text-slate-200"
+                      >
+                        表示中を解除
+                      </button>
+                    )}
                   {selectedProjectIds.length > 0 && (
                     <button
                       type="button"
@@ -1164,20 +1269,142 @@ export function KanbanWorkspaceModal({
             </div>
           </div>
 
+          {/* Project Filter Bar */}
+          {projects.length > 0 && (
+            <div className="space-y-1.5">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <div className="relative flex-1 min-w-[180px]">
+                  <Search className="w-3.5 h-3.5 text-slate-500 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    type="text"
+                    data-testid="workspace-project-search"
+                    aria-label="対象プロジェクトを検索"
+                    value={projectSearch}
+                    onChange={(e) => setProjectSearch(e.target.value)}
+                    placeholder="名前・パス・リポジトリ・エージェントで絞り込み..."
+                    className="w-full bg-slate-900 border border-slate-700 rounded-lg pl-8 pr-7 py-1.5 text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-indigo-500"
+                  />
+                  {projectSearch && (
+                    <button
+                      type="button"
+                      data-testid="workspace-project-search-clear"
+                      onClick={() => setProjectSearch('')}
+                      aria-label="プロジェクト検索をクリア"
+                      className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                </div>
+
+                <select
+                  data-testid="workspace-project-agent-filter"
+                  aria-label="対象プロジェクトをエージェントで絞り込み"
+                  value={projectAgentFilter}
+                  onChange={(e) => setProjectAgentFilter(e.target.value)}
+                  className="bg-slate-900 border border-slate-700 rounded-lg px-2 py-1.5 text-[11px] text-slate-200"
+                >
+                  <option value="">All Agents</option>
+                  <option value="__unassigned__">Auto online (未割当)</option>
+                  {agents
+                    .filter((a) => a.status !== 'revoked')
+                    .map((a) => (
+                      <option key={a.id} value={a.id}>
+                        {a.name}
+                      </option>
+                    ))}
+                </select>
+
+                <select
+                  data-testid="workspace-project-provider-filter"
+                  aria-label="対象プロジェクトをプロバイダで絞り込み"
+                  value={projectProviderFilter}
+                  onChange={(e) => setProjectProviderFilter(e.target.value)}
+                  className="bg-slate-900 border border-slate-700 rounded-lg px-2 py-1.5 text-[11px] text-slate-200"
+                >
+                  <option value="">All Providers</option>
+                  {PROJECT_PROVIDERS.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.label}
+                    </option>
+                  ))}
+                </select>
+
+                <select
+                  data-testid="workspace-project-source-filter"
+                  aria-label="対象プロジェクトをインポート元で絞り込み"
+                  value={projectSourceFilter}
+                  onChange={(e) => setProjectSourceFilter(e.target.value)}
+                  className="bg-slate-900 border border-slate-700 rounded-lg px-2 py-1.5 text-[11px] text-slate-200"
+                >
+                  <option value="">All Sources</option>
+                  {PROJECT_IMPORT_SOURCES.map((src) => (
+                    <option key={src.id} value={src.id}>
+                      {src.label}
+                    </option>
+                  ))}
+                </select>
+
+                <button
+                  type="button"
+                  data-testid="workspace-project-selected-only"
+                  aria-pressed={showSelectedProjectsOnly}
+                  onClick={() => setShowSelectedProjectsOnly((v) => !v)}
+                  className={`px-2.5 py-1.5 rounded-lg text-[11px] border transition ${
+                    showSelectedProjectsOnly
+                      ? 'bg-indigo-600/25 border-indigo-500/70 text-indigo-200 font-medium'
+                      : 'bg-slate-900 border-slate-700 text-slate-300 hover:text-white'
+                  }`}
+                >
+                  選択中のみ ({selectedProjectIds.length})
+                </button>
+              </div>
+
+              {hasProjectListFilter && (
+                <div className="flex items-center justify-between gap-2 text-[11px] text-slate-400 px-0.5">
+                  <span className="font-mono">
+                    表示中: {visibleSelectableProjects.length} / {projects.length} 件
+                  </span>
+                  <button
+                    type="button"
+                    data-testid="workspace-project-filter-reset"
+                    onClick={resetProjectListFilters}
+                    className="text-indigo-300 hover:text-indigo-200"
+                  >
+                    フィルタをリセット
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+
           <div
             data-testid="workspace-project-list"
-            className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 max-h-40 overflow-y-auto pr-0.5"
+            className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 max-h-48 overflow-y-auto pr-0.5"
           >
             {projects.length === 0 ? (
               <span className="text-xs text-slate-500">プロジェクトがありません</span>
+            ) : visibleSelectableProjects.length === 0 ? (
+              <div className="sm:col-span-2 py-5 text-center space-y-1.5 text-xs text-slate-400">
+                <div>条件に一致するプロジェクトがありません</div>
+                <button
+                  type="button"
+                  onClick={resetProjectListFilters}
+                  className="text-[11px] text-indigo-300 hover:text-indigo-200 underline"
+                >
+                  絞り込みをクリア
+                </button>
+              </div>
             ) : (
-              projects.map((p) => {
-                const checked = selectedProjectIds.includes(p.id);
+              visibleSelectableProjects.map((p) => {
+                const checked = selectedProjectIdSet.has(p.id);
                 const fetched = remoteMap[p.id];
                 const remoteLabel =
                   fetched?.github_repo ||
                   extractGitHubRepoFromURL(fetched?.repo_url || p.repo_url) ||
                   extractRemoteDisplay(fetched?.repo_url || p.repo_url);
+                const subLabel = remoteLabel || p.repo_path;
+                const assignedAgentName = p.agent_id ? agentNameById.get(p.agent_id) || '' : '';
                 return (
                   <label
                     key={p.id}
@@ -1196,9 +1423,18 @@ export function KanbanWorkspaceModal({
                       className="rounded border-slate-600 text-indigo-500 focus:ring-indigo-500 shrink-0"
                     />
                     <div className="min-w-0 flex-1">
-                      <div className="text-xs font-medium truncate">{p.name}</div>
-                      {remoteLabel && (
-                        <div className="text-[10px] font-mono text-slate-400 truncate">{remoteLabel}</div>
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <span className="text-xs font-medium truncate">{p.name}</span>
+                        {p.default_provider && (
+                          <span className="text-[9px] font-mono px-1 py-0.2 rounded bg-slate-950 border border-slate-800 text-slate-400 shrink-0">
+                            {p.default_provider}
+                          </span>
+                        )}
+                      </div>
+                      {(subLabel || assignedAgentName) && (
+                        <div className="text-[10px] font-mono text-slate-400 truncate">
+                          {[assignedAgentName, subLabel].filter(Boolean).join(' · ')}
+                        </div>
                       )}
                     </div>
                     {checked && <Check className="w-3.5 h-3.5 text-indigo-400 shrink-0" />}

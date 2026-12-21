@@ -1,6 +1,7 @@
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import { GitBranch, Plus, Trash2 } from 'lucide-react';
 import { Agent, LiveEvent, Project, Workspace, apiFetch } from '../api/client';
+import { SearchableProjectSelect, buildProjectSelectOptions } from '../components/SearchableProjectSelect';
 import { WorkspaceStudio } from '../components/WorkspaceStudio';
 
 interface Props {
@@ -13,6 +14,7 @@ interface Props {
 
 export function WorkspacesPage({ projects, agents, workspaces, onRefresh, liveEvents }: Props) {
   const [selectedId, setSelectedId] = useState<string>(workspaces[0]?.id || '');
+  const [filterProjectId, setFilterProjectId] = useState<string>('');
   const [showCreate, setShowCreate] = useState(false);
   const [projectId, setProjectId] = useState(projects[0]?.id || '');
   const [agentId, setAgentId] = useState('');
@@ -21,7 +23,17 @@ export function WorkspacesPage({ projects, agents, workspaces, onRefresh, liveEv
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState('');
 
-  const selected = workspaces.find((w) => w.id === selectedId) || workspaces[0];
+  const projectOptions = useMemo(
+    () => buildProjectSelectOptions(projects, { agents }),
+    [projects, agents]
+  );
+
+  const filteredWorkspaces = useMemo(() => {
+    if (!filterProjectId) return workspaces;
+    return workspaces.filter((w) => w.project_id === filterProjectId);
+  }, [workspaces, filterProjectId]);
+
+  const selected = filteredWorkspaces.find((w) => w.id === selectedId) || filteredWorkspaces[0];
 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -68,10 +80,28 @@ export function WorkspacesPage({ projects, agents, workspaces, onRefresh, liveEv
           </button>
         </div>
 
+        {projects.length > 0 && (
+          <SearchableProjectSelect
+            variant="compact"
+            allowEmpty
+            emptyLabel="All Projects"
+            ariaLabel="Worktree プロジェクト絞り込み"
+            selectTestId="workspaces-project-filter"
+            searchToggleTestId="workspaces-project-filter-search-toggle"
+            searchInputTestId="workspaces-project-filter-search-input"
+            optionTestIdPrefix="workspaces-project-filter-option"
+            options={projectOptions}
+            value={filterProjectId}
+            onChange={setFilterProjectId}
+            agents={agents}
+            className="w-full"
+          />
+        )}
+
         {err && <div className="p-2 rounded bg-rose-500/10 text-rose-300 text-xs">{err}</div>}
 
         <div className="space-y-1.5 overflow-y-auto flex-1">
-          {workspaces.map((w) => (
+          {filteredWorkspaces.map((w) => (
             <div
               key={w.id}
               onClick={() => setSelectedId(w.id)}
@@ -100,9 +130,11 @@ export function WorkspacesPage({ projects, agents, workspaces, onRefresh, liveEv
               </button>
             </div>
           ))}
-          {workspaces.length === 0 && (
+          {filteredWorkspaces.length === 0 && (
             <div className="text-xs text-slate-500 text-center py-8">
-              No active Git worktrees. Create one to run parallel Paseo agents!
+              {filterProjectId
+                ? '選択したプロジェクトの Git worktree はありません。'
+                : 'No active Git worktrees. Create one to run parallel Paseo agents!'}
             </div>
           )}
         </div>
@@ -128,18 +160,17 @@ export function WorkspacesPage({ projects, agents, workspaces, onRefresh, liveEv
             <h3 className="text-base font-semibold text-white">Create Isolated Git Worktree</h3>
             <div>
               <label className="block text-xs text-slate-400 mb-1">Project</label>
-              <select
+              <SearchableProjectSelect
+                variant="inline"
                 required
+                ariaLabel="Project"
+                selectTestId="workspaces-create-project-select"
+                searchInputTestId="workspaces-create-project-search"
+                optionTestIdPrefix="workspaces-create-project-option"
+                options={projectOptions}
                 value={projectId || projects[0]?.id || ''}
-                onChange={(e) => setProjectId(e.target.value)}
-                className="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-xs"
-              >
-                {projects.map((p) => (
-                  <option key={p.id} value={p.id}>
-                    {p.name}
-                  </option>
-                ))}
-              </select>
+                onChange={setProjectId}
+              />
             </div>
             <div>
               <label className="block text-xs text-slate-400 mb-1">Target Agent</label>

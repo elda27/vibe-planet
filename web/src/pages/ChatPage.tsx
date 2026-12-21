@@ -69,6 +69,11 @@ import { ModelSelect, formatEffortLabel } from '../components/ModelSelect';
 import { ProviderQuotaBadge, ProviderQuotaDetails, invalidateAgentQuota, useProviderQuota } from '../components/ProviderQuota';
 import { PromptQueuePanel } from '../components/PromptQueuePanel';
 import { ProviderLoginModal } from '../components/ProviderLoginModal';
+import {
+  ProjectSelectOption,
+  SearchableProjectSelect,
+  buildProjectSelectOptions,
+} from '../components/SearchableProjectSelect';
 import { WorkDirAutocomplete, WorkDirSuggestion } from '../components/WorkDirAutocomplete';
 import { WorkspaceStudio } from '../components/WorkspaceStudio';
 import { WorktreeActionModal, WorktreeModalTab } from '../components/WorktreeActionModal';
@@ -443,6 +448,7 @@ export function ChatPage({
   const [collapsedProjects, setCollapsedProjects] = useState<Record<string, boolean>>({});
   const [expandedProjects, setExpandedProjects] = useState<Record<string, boolean>>({});
   const [search, setSearch] = useState('');
+  const [historyProjectFilter, setHistoryProjectFilter] = useState('');
 
   const handleHistoryViewModeChange = useCallback((mode: HistoryViewMode) => {
     setHistoryViewMode(mode);
@@ -895,20 +901,84 @@ export function ChatPage({
     return items;
   }, [sessions, localSessions, projects, workspaceMap, projectMap, taskMap, agentMap, unreadConversations]);
 
+  const historyProjectOptions = useMemo<ProjectSelectOption[]>(() => {
+    const groups = groupConversationsByProject(allUnifiedItems);
+    const seen = new Set<string>();
+    const opts: ProjectSelectOption[] = [];
+
+    for (const g of groups) {
+      seen.add(g.key);
+      const regProj = g.projectId ? projectMap.get(g.projectId) : undefined;
+      const agentId = regProj?.agent_id || '';
+      const agentName =
+        (agentId ? agentMap.get(agentId)?.name : undefined) ||
+        (g.agentNames.length === 1 ? g.agentNames[0] : undefined);
+      opts.push({
+        value: g.key,
+        label: g.name,
+        selectLabel: `${g.name} (${g.items.length})`,
+        subtitle: g.path ? shortDirPath(g.path) : undefined,
+        badge: `${g.items.length}`,
+        agentId,
+        agentName,
+        searchText: [
+          g.name,
+          g.path || '',
+          regProj?.repo_url || '',
+          regProj?.description || '',
+          ...g.agentNames,
+        ]
+          .filter(Boolean)
+          .join(' '),
+      });
+    }
+
+    for (const p of projects) {
+      const key = `project:${p.id}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const agentName = p.agent_id ? agentMap.get(p.agent_id)?.name : undefined;
+      opts.push({
+        value: key,
+        label: p.name,
+        selectLabel: `${p.name} (0)`,
+        subtitle: p.repo_path ? shortDirPath(p.repo_path) : undefined,
+        badge: '0',
+        agentId: p.agent_id || '',
+        agentName,
+        searchText: [p.name, p.repo_path || '', p.repo_url || '', p.description || '', agentName || '']
+          .filter(Boolean)
+          .join(' '),
+      });
+    }
+
+    return opts;
+  }, [allUnifiedItems, projects, projectMap, agentMap]);
+
+  const newChatProjectOptions = useMemo(
+    () => buildProjectSelectOptions(projects, { agents, labelPrefix: 'Project: ' }),
+    [projects, agents]
+  );
+
+  const projectFilteredItems = useMemo<UnifiedItem[]>(() => {
+    if (!historyProjectFilter) return allUnifiedItems;
+    return allUnifiedItems.filter((item) => item.projectKey === historyProjectFilter);
+  }, [allUnifiedItems, historyProjectFilter]);
+
   const activeConversationCount = useMemo(
     () =>
-      allUnifiedItems.filter((it) => it.status === 'running' || it.status === 'waiting_permission').length,
-    [allUnifiedItems]
+      projectFilteredItems.filter((it) => it.status === 'running' || it.status === 'waiting_permission').length,
+    [projectFilteredItems]
   );
 
   const unreadConversationCount = useMemo(
-    () => allUnifiedItems.filter((it) => it.unread).length,
-    [allUnifiedItems]
+    () => projectFilteredItems.filter((it) => it.unread).length,
+    [projectFilteredItems]
   );
 
   const unifiedList = useMemo<UnifiedItem[]>(() => {
     const q = search.trim().toLowerCase();
-    return allUnifiedItems.filter((item) => {
+    return projectFilteredItems.filter((item) => {
       if (statusFilter === 'active' && item.status !== 'running' && item.status !== 'waiting_permission') {
         return false;
       }
@@ -929,7 +999,7 @@ export function ChatPage({
         .toLowerCase();
       return hay.includes(q);
     });
-  }, [allUnifiedItems, statusFilter, search]);
+  }, [projectFilteredItems, statusFilter, search]);
 
   const projectGroups = useMemo<ProjectConversationGroup<UnifiedItem>[]>(
     () => groupConversationsByProject(unifiedList),
@@ -2689,7 +2759,7 @@ export function ChatPage({
     }
   };
 
-  const totalConversations = allUnifiedItems.length;
+  const totalConversations = projectFilteredItems.length;
 
   const activeModelAgentId =
     selection?.source === 'managed'
@@ -3282,14 +3352,44 @@ export function ChatPage({
 
           {/* Search */}
           <div className="relative">
-            <Search className="w-3.5 h-3.5 text-slate-500 absolute left-2.5 top-1/2 -translate-y-1/2" />
+            <Search className="w-3.5 h-3.5 text-slate-500 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
             <input
               value={search}
               onChange={(e) => setSearch(e.target.value)}
               placeholder="会話履歴を検索..."
-              className="w-full bg-slate-900/90 border border-slate-800 rounded-lg pl-8 pr-2.5 py-1.5 text-xs text-slate-200 placeholder:text-slate-500 focus:outline-none focus:border-indigo-500/60"
+              className="w-full bg-slate-900/90 border border-slate-800 rounded-lg pl-8 pr-7 py-1.5 text-xs text-slate-200 placeholder:text-slate-500 focus:outline-none focus:border-indigo-500/60"
             />
+            {search && (
+              <button
+                type="button"
+                onClick={() => setSearch('')}
+                aria-label="会話履歴の検索をクリア"
+                className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            )}
           </div>
+
+          {/* Project Filter for Conversation History */}
+          {historyProjectOptions.length > 0 && (
+            <SearchableProjectSelect
+              variant="compact"
+              allowEmpty
+              emptyLabel="すべてのプロジェクト"
+              ariaLabel="会話履歴のプロジェクト絞り込み"
+              selectTestId="chat-history-project-filter"
+              searchToggleTestId="chat-history-project-filter-search-toggle"
+              searchInputTestId="chat-history-project-filter-search-input"
+              popoverTestId="chat-history-project-filter-popover"
+              optionTestIdPrefix="chat-history-project-filter-option"
+              options={historyProjectOptions}
+              value={historyProjectFilter}
+              onChange={setHistoryProjectFilter}
+              agents={agents}
+              className="w-full"
+            />
+          )}
 
           {/* History View Mode Toggle: Chronological Latest vs Project-Grouped Latest */}
           <div
@@ -3598,11 +3698,18 @@ export function ChatPage({
                   </select>
 
                   {projects.length > 0 && (
-                    <select
-                      aria-label="Project"
+                    <SearchableProjectSelect
+                      variant="compact"
+                      allowEmpty
+                      emptyLabel="Project: (none)"
+                      ariaLabel="Project"
+                      searchToggleTestId="chat-project-search-toggle"
+                      searchInputTestId="chat-project-search-input"
+                      popoverTestId="chat-project-search-popover"
+                      optionTestIdPrefix="chat-project-option"
+                      options={newChatProjectOptions}
                       value={selectedProjectId}
-                      onChange={(e) => {
-                        const pid = e.target.value;
+                      onChange={(pid) => {
                         setSelectedProjectId(pid);
                         const proj = projects.find((p) => p.id === pid);
                         if (proj) {
@@ -3616,15 +3723,9 @@ export function ChatPage({
                           }
                         }
                       }}
-                      className="w-full sm:w-auto bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-slate-200"
-                    >
-                      <option value="">Project: (none)</option>
-                      {projects.map((p) => (
-                        <option key={p.id} value={p.id}>
-                          Project: {p.name}
-                        </option>
-                      ))}
-                    </select>
+                      agents={agents}
+                      className="w-full sm:w-auto"
+                    />
                   )}
 
                   <WorkDirAutocomplete

@@ -1,4 +1,4 @@
-import { Project } from '../api/client';
+import { DiscoveredProject, Project } from '../api/client';
 
 export interface ProjectProviderOption {
   id: string;
@@ -30,6 +30,13 @@ export const PROJECT_IMPORT_SOURCE_BADGE: Record<string, { label: string; cls: s
   codex: { label: 'Codex', cls: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30' },
   claude: { label: 'Claude Code', cls: 'bg-amber-500/15 text-amber-300 border-amber-500/30' },
 };
+
+export const PROJECT_IMPORT_SOURCES: { id: string; label: string }[] = [
+  { id: 'agy', label: 'Antigravity' },
+  { id: 'codex', label: 'Codex' },
+  { id: 'claude', label: 'Claude Code' },
+  { id: '__manual__', label: '手動登録' },
+];
 
 const CONTROL_OR_SPACE_RE = /[\u0000-\u0020\u007f]/;
 const UNSAFE_SCHEME_RE = /^(javascript|data|vbscript|file):/i;
@@ -129,20 +136,81 @@ export function parseImportSources(raw?: string): string[] {
     .filter(Boolean);
 }
 
-export type ProjectSortMode = 'updated' | 'name' | 'tasks';
+export function splitSearchTokens(raw?: string): string[] {
+  if (!raw) return [];
+  return raw
+    .trim()
+    .toLowerCase()
+    .split(/\s+/)
+    .filter(Boolean);
+}
 
-export function filterAndSortProjects(
-  projects: Project[],
-  opts: {
-    query: string;
-    agentFilter: string;
-    providerFilter: string;
-    sort: ProjectSortMode;
-    taskCounts: Map<string, number>;
-  }
-): Project[] {
-  const q = opts.query.trim().toLowerCase();
-  const filtered = projects.filter((p) => {
+export function matchesSearchTokens(haystack: string, tokens: string[]): boolean {
+  if (tokens.length === 0) return true;
+  const lower = haystack.toLowerCase();
+  return tokens.every((tok) => lower.includes(tok));
+}
+
+export function buildProjectSearchText(
+  project: Project,
+  extra?: { agentName?: string; extraText?: string }
+): string {
+  const sources = parseImportSources(project.import_source);
+  const sourceLabels = sources.map((src) => PROJECT_IMPORT_SOURCE_BADGE[src]?.label || src);
+  return [
+    project.name,
+    project.description || '',
+    project.repo_path || '',
+    project.repo_url || '',
+    formatRepoURLDisplay(project.repo_url),
+    project.default_branch || '',
+    project.default_provider || '',
+    project.import_source || '',
+    ...sourceLabels,
+    extra?.agentName || '',
+    extra?.extraText || '',
+  ]
+    .filter(Boolean)
+    .join(' ');
+}
+
+export function matchesProjectQuery(
+  project: Project,
+  query: string,
+  extra?: { agentName?: string; extraText?: string }
+): boolean {
+  const tokens = splitSearchTokens(query);
+  if (tokens.length === 0) return true;
+  return matchesSearchTokens(buildProjectSearchText(project, extra), tokens);
+}
+
+export interface ProjectFilterOptions {
+  query?: string;
+  agentFilter?: string;
+  providerFilter?: string;
+  sourceFilter?: string;
+  hasRemoteOnly?: boolean;
+  hasTasksOnly?: boolean;
+  hasWorktreesOnly?: boolean;
+  hasSetupScriptOnly?: boolean;
+  allowedProjectIds?: Set<string> | null;
+  selectedOnly?: boolean;
+  selectedProjectIds?: Set<string> | null;
+  agentNameById?: Map<string, string>;
+  extraSearchTextById?: Map<string, string>;
+  taskCounts?: Map<string, number>;
+  workspaceCounts?: Map<string, number>;
+}
+
+export function filterProjects(projects: Project[], opts: ProjectFilterOptions): Project[] {
+  const tokens = splitSearchTokens(opts.query);
+  return projects.filter((p) => {
+    if (opts.allowedProjectIds && !opts.allowedProjectIds.has(p.id)) {
+      return false;
+    }
+    if (opts.selectedOnly && opts.selectedProjectIds && !opts.selectedProjectIds.has(p.id)) {
+      return false;
+    }
     if (opts.agentFilter === '__unassigned__') {
       if (p.agent_id) return false;
     } else if (opts.agentFilter) {
@@ -151,15 +219,48 @@ export function filterAndSortProjects(
     if (opts.providerFilter) {
       if ((p.default_provider || '').toLowerCase() !== opts.providerFilter.toLowerCase()) return false;
     }
-    if (!q) return true;
-    return (
-      p.name.toLowerCase().includes(q) ||
-      (p.description || '').toLowerCase().includes(q) ||
-      (p.repo_path || '').toLowerCase().includes(q) ||
-      (p.repo_url || '').toLowerCase().includes(q) ||
-      (p.default_branch || '').toLowerCase().includes(q)
-    );
+    if (opts.sourceFilter) {
+      const sources = parseImportSources(p.import_source);
+      if (opts.sourceFilter === '__manual__') {
+        if (sources.length > 0) return false;
+      } else if (!sources.includes(opts.sourceFilter.toLowerCase())) {
+        return false;
+      }
+    }
+    if (opts.hasRemoteOnly && !(p.repo_url || '').trim()) {
+      return false;
+    }
+    if (opts.hasSetupScriptOnly && !(p.setup_script || '').trim()) {
+      return false;
+    }
+    if (opts.hasTasksOnly && (opts.taskCounts?.get(p.id) || 0) === 0) {
+      return false;
+    }
+    if (opts.hasWorktreesOnly && (opts.workspaceCounts?.get(p.id) || 0) === 0) {
+      return false;
+    }
+    if (tokens.length === 0) return true;
+    const hay = buildProjectSearchText(p, {
+      agentName: p.agent_id ? opts.agentNameById?.get(p.agent_id) : undefined,
+      extraText: opts.extraSearchTextById?.get(p.id),
+    });
+    return matchesSearchTokens(hay, tokens);
   });
+}
+
+export type ProjectSortMode = 'updated' | 'name' | 'tasks';
+
+export function filterAndSortProjects(
+  projects: Project[],
+  opts: ProjectFilterOptions & {
+    query: string;
+    agentFilter: string;
+    providerFilter: string;
+    sort: ProjectSortMode;
+    taskCounts: Map<string, number>;
+  }
+): Project[] {
+  const filtered = filterProjects(projects, opts);
 
   return [...filtered].sort((a, b) => {
     if (opts.sort === 'name') {
@@ -170,5 +271,53 @@ export function filterAndSortProjects(
       if (diff !== 0) return diff;
     }
     return new Date(b.updated_at).getTime() - new Date(a.updated_at).getTime();
+  });
+}
+
+export type DiscoveredProjectStatusFilter = 'all' | 'importable' | 'imported' | 'outside_roots';
+
+export function filterDiscoveredProjects(
+  items: DiscoveredProject[],
+  opts: {
+    query?: string;
+    providerFilter?: string;
+    agentFilter?: string;
+    statusFilter?: DiscoveredProjectStatusFilter;
+  }
+): DiscoveredProject[] {
+  const tokens = splitSearchTokens(opts.query);
+  const status = opts.statusFilter || 'all';
+  return items.filter((p) => {
+    if (opts.providerFilter && !(p.sources || []).includes(opts.providerFilter)) {
+      return false;
+    }
+    if (opts.agentFilter && p.agent_id !== opts.agentFilter) {
+      return false;
+    }
+    if (status === 'importable' && (p.already_imported || !p.in_allowed_roots)) {
+      return false;
+    }
+    if (status === 'imported' && !p.already_imported) {
+      return false;
+    }
+    if (status === 'outside_roots' && (p.already_imported || p.in_allowed_roots)) {
+      return false;
+    }
+    if (tokens.length === 0) return true;
+    const sourceLabels = (p.sources || []).map((s) => PROJECT_IMPORT_SOURCE_BADGE[s]?.label || s);
+    const hay = [
+      p.name,
+      p.repo_path || '',
+      p.repo_url || '',
+      formatRepoURLDisplay(p.repo_url),
+      p.default_branch || '',
+      p.default_provider || '',
+      p.agent_name || '',
+      ...(p.sources || []),
+      ...sourceLabels,
+    ]
+      .filter(Boolean)
+      .join(' ');
+    return matchesSearchTokens(hay, tokens);
   });
 }

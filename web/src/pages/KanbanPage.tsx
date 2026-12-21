@@ -69,6 +69,7 @@ import {
 } from '../components/KanbanWorkspaceModal';
 import { LocalPathPicker } from '../components/LocalPathPicker';
 import { ModelSelect } from '../components/ModelSelect';
+import { SearchableProjectSelect, buildProjectSelectOptions } from '../components/SearchableProjectSelect';
 import { WorkspaceStudio } from '../components/WorkspaceStudio';
 import {
   CompiledCEL,
@@ -95,6 +96,8 @@ interface Props {
   onKanbanWorkspacesChange?: (updater: KanbanWorkspace[] | ((prev: KanbanWorkspace[]) => KanbanWorkspace[])) => void;
   selectedKanbanWorkspaceId?: string;
   onSelectKanbanWorkspace?: (id: string) => void;
+  initialProjectFilterRequest?: { projectId: string; nonce: number } | null;
+  onConsumeInitialProjectFilter?: () => void;
   selectedTask: Task | null;
   onSelectTask: (t: Task | null) => void;
   onViewingSessionChange?: (sessionId: string) => void;
@@ -141,6 +144,8 @@ export function KanbanPage({
   onKanbanWorkspacesChange,
   selectedKanbanWorkspaceId,
   onSelectKanbanWorkspace,
+  initialProjectFilterRequest,
+  onConsumeInitialProjectFilter,
   selectedTask,
   onSelectTask,
   onViewingSessionChange,
@@ -156,6 +161,8 @@ export function KanbanPage({
   const [viewMode, setViewMode] = useState<'kanban' | 'list'>('kanban');
   const [search, setSearch] = useState('');
   const [priorityFilter, setPriorityFilter] = useState('');
+  const [projectFilterId, setProjectFilterId] = useState('');
+  const [scopeProjectSearch, setScopeProjectSearch] = useState('');
 
   // Kanban Workspace (aggregation unit) + CEL + Parent Issue Grouping state
   const [localKanbanWorkspaceId, setLocalKanbanWorkspaceId] = useState<string>('');
@@ -267,6 +274,7 @@ export function KanbanPage({
 
   const selectKanbanWorkspace = useCallback(
     (ws: KanbanWorkspace | null) => {
+      setScopeProjectSearch('');
       if (!ws) {
         setActiveKanbanWorkspaceId('');
         setCelFilter('');
@@ -281,6 +289,17 @@ export function KanbanPage({
     },
     [setActiveKanbanWorkspaceId]
   );
+
+  // Consume deep-link request from ProjectsPage -> open Kanban pre-filtered to a specific project
+  useEffect(() => {
+    if (!initialProjectFilterRequest) return;
+    setActiveKanbanWorkspaceId('');
+    setCelFilter('');
+    setGroupByParent(false);
+    setPriorityFilter('');
+    setProjectFilterId(initialProjectFilterRequest.projectId);
+    onConsumeInitialProjectFilter?.();
+  }, [initialProjectFilterRequest, setActiveKanbanWorkspaceId, onConsumeInitialProjectFilter]);
 
   const sessionById = useMemo(() => {
     const map = new Map<string, AgentSession>();
@@ -386,6 +405,40 @@ export function KanbanPage({
     [workspaceScopedProjects]
   );
 
+  // Clear stale project filter when switching to a Workspace that does not contain that project
+  useEffect(() => {
+    if (projectFilterId && projects.length > 0 && !workspaceScopedProjectIds.has(projectFilterId)) {
+      setProjectFilterId('');
+    }
+  }, [projectFilterId, projects.length, workspaceScopedProjectIds]);
+
+  const kanbanFilterProjectOptions = useMemo(
+    () => buildProjectSelectOptions(workspaceScopedProjects, { agents }),
+    [workspaceScopedProjects, agents]
+  );
+
+  const newTaskProjectOptions = useMemo(
+    () =>
+      buildProjectSelectOptions(projects, {
+        agents,
+        scopedIds: workspaceScopedProjectIds,
+        scopedGroupLabel: 'このWorkspaceに包含されるプロジェクト',
+        otherGroupLabel: 'その他のプロジェクト',
+      }),
+    [projects, agents, workspaceScopedProjectIds]
+  );
+
+  const filteredScopeProjects = useMemo(() => {
+    const q = scopeProjectSearch.trim().toLowerCase();
+    if (!q) return workspaceScopedProjects;
+    return workspaceScopedProjects.filter(
+      (p) =>
+        p.name.toLowerCase().includes(q) ||
+        (p.repo_path || '').toLowerCase().includes(q) ||
+        (p.repo_url || '').toLowerCase().includes(q)
+    );
+  }, [workspaceScopedProjects, scopeProjectSearch]);
+
   const workspaceScopedTasks = useMemo(
     () => enrichedTasks.filter((t) => workspaceScopedProjectIds.has(t.project_id)),
     [enrichedTasks, workspaceScopedProjectIds]
@@ -414,6 +467,7 @@ export function KanbanPage({
 
   const filteredTasks = useMemo(() => {
     return workspaceScopedTasks.filter((t) => {
+      if (projectFilterId && t.project_id !== projectFilterId) return false;
       if (priorityFilter && t.priority !== priorityFilter) return false;
       if (search.trim()) {
         const q = search.toLowerCase();
@@ -437,7 +491,7 @@ export function KanbanPage({
       }
       return true;
     });
-  }, [workspaceScopedTasks, priorityFilter, search, celFilter, compiledCEL, projectById]);
+  }, [workspaceScopedTasks, projectFilterId, priorityFilter, search, celFilter, compiledCEL, projectById]);
 
   const parentGroups = useMemo(
     () => (groupByParent ? groupTasksByParent(filteredTasks, workspaceScopedTasks) : []),
@@ -742,7 +796,9 @@ export function KanbanPage({
   };
 
   const openNewTaskModal = (prefillParent?: { taskId?: string; issueNum?: number; issueTitle?: string; projectId?: string }) => {
-    setTaskProjectId(prefillParent?.projectId || workspaceScopedProjects[0]?.id || projects[0]?.id || '');
+    setTaskProjectId(
+      prefillParent?.projectId || projectFilterId || workspaceScopedProjects[0]?.id || projects[0]?.id || ''
+    );
     setTaskTitle('');
     setTaskDesc('');
     setTaskLabels('');
@@ -885,7 +941,10 @@ export function KanbanPage({
       Boolean(activeKanbanWorkspace?.group_by_parent) !== groupByParent);
 
   const activeFilterCount =
-    (celFilter.trim() ? 1 : 0) + (priorityFilter ? 1 : 0) + (groupByParent ? 1 : 0);
+    (celFilter.trim() ? 1 : 0) +
+    (priorityFilter ? 1 : 0) +
+    (projectFilterId ? 1 : 0) +
+    (groupByParent ? 1 : 0);
   const hasAutomationActivity =
     automationStats.working > 0 ||
     automationStats.needsAttention > 0 ||
@@ -1470,6 +1529,20 @@ export function KanbanPage({
           data-testid="kanban-active-filters"
           className="flex flex-wrap items-center gap-1.5 text-[11px]"
         >
+          {projectFilterId && (
+            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-sky-500/15 border border-sky-500/40 text-sky-200">
+              <span>Project: {projectById.get(projectFilterId)?.name || projectFilterId}</span>
+              <button
+                type="button"
+                data-testid="kanban-active-filter-project-clear"
+                onClick={() => setProjectFilterId('')}
+                aria-label="プロジェクトフィルタを解除"
+                className="text-sky-300/80 hover:text-white"
+              >
+                <X className="w-3 h-3" />
+              </button>
+            </span>
+          )}
           {priorityFilter && (
             <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-slate-800/90 border border-slate-700 text-slate-200">
               <span>Priority: {priorityFilter}</span>
@@ -1524,6 +1597,24 @@ export function KanbanPage({
           className="p-2.5 rounded-xl bg-slate-900/75 border border-slate-800/90 space-y-2.5 text-xs"
         >
           <div className="flex flex-wrap items-center gap-1.5">
+            {workspaceScopedProjects.length > 0 && (
+              <SearchableProjectSelect
+                variant="compact"
+                allowEmpty
+                emptyLabel="All Projects"
+                ariaLabel="プロジェクトフィルタ"
+                selectTestId="kanban-project-filter"
+                searchToggleTestId="kanban-project-filter-search-toggle"
+                searchInputTestId="kanban-project-filter-search-input"
+                popoverTestId="kanban-project-filter-popover"
+                optionTestIdPrefix="kanban-project-filter-option"
+                options={kanbanFilterProjectOptions}
+                value={projectFilterId}
+                onChange={setProjectFilterId}
+                agents={agents}
+              />
+            )}
+
             <select
               aria-label="優先度フィルタ"
               value={priorityFilter}
@@ -1638,48 +1729,96 @@ export function KanbanPage({
           {projects.length > 0 && (
             <div
               data-testid="kanban-workspace-scope"
-              className="flex flex-wrap items-center justify-between gap-1.5 pt-2 border-t border-slate-800/80"
+              className="space-y-1.5 pt-2 border-t border-slate-800/80"
             >
-              <div className="flex flex-wrap items-center gap-1.5 min-w-0">
-                <span className="text-[11px] font-medium text-slate-400 shrink-0">
-                  包含プロジェクト ({workspaceScopedProjects.length}/{projects.length}):
-                </span>
-                {workspaceScopedProjects.length === 0 ? (
-                  <span className="text-[11px] text-amber-300">
-                    一致するプロジェクトがありません
+              <div className="flex flex-wrap items-center justify-between gap-1.5">
+                <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                  <span className="text-[11px] font-medium text-slate-400 shrink-0">
+                    包含プロジェクト ({workspaceScopedProjects.length}/{projects.length}):
                   </span>
-                ) : (
-                  workspaceScopedProjects.map((p) => {
-                    const remoteDisplay = extractRemoteDisplay(p.repo_url);
-                    return (
-                      <span
-                        key={p.id}
-                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-sky-500/10 border border-sky-500/30 text-sky-200 text-[11px]"
-                        title={[p.repo_path, p.repo_url].filter(Boolean).join(' · ') || p.name}
-                      >
-                        <span>{p.name}</span>
-                        {remoteDisplay && (
-                          <span className="font-mono text-[10px] text-emerald-300/90">({remoteDisplay})</span>
-                        )}
-                      </span>
-                    );
-                  })
+                  {workspaceScopedProjects.length > 6 && (
+                    <div className="relative">
+                      <Search className="w-3 h-3 text-slate-500 absolute left-2 top-1/2 -translate-y-1/2 pointer-events-none" />
+                      <input
+                        type="text"
+                        data-testid="kanban-scope-project-search"
+                        aria-label="包含プロジェクトを絞り込み"
+                        value={scopeProjectSearch}
+                        onChange={(e) => setScopeProjectSearch(e.target.value)}
+                        placeholder="プロジェクト絞り込み..."
+                        className="bg-slate-950 border border-slate-800 rounded-md pl-6 pr-6 py-0.5 text-[11px] text-slate-200 placeholder:text-slate-500 focus:outline-none focus:border-indigo-500 w-36"
+                      />
+                      {scopeProjectSearch && (
+                        <button
+                          type="button"
+                          onClick={() => setScopeProjectSearch('')}
+                          aria-label="包含プロジェクト検索をクリア"
+                          className="absolute right-1.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white"
+                        >
+                          <X className="w-3 h-3" />
+                        </button>
+                      )}
+                    </div>
+                  )}
+                  {workspaceScopedProjects.length === 0 ? (
+                    <span className="text-[11px] text-amber-300">
+                      一致するプロジェクトがありません
+                    </span>
+                  ) : filteredScopeProjects.length === 0 ? (
+                    <span className="text-[11px] text-slate-500">
+                      絞り込み条件に一致するプロジェクトがありません
+                    </span>
+                  ) : (
+                    filteredScopeProjects.map((p) => {
+                      const remoteDisplay = extractRemoteDisplay(p.repo_url);
+                      const isSelected = projectFilterId === p.id;
+                      return (
+                        <button
+                          key={p.id}
+                          type="button"
+                          data-testid={`kanban-scope-project-${p.id}`}
+                          aria-pressed={isSelected}
+                          onClick={() => setProjectFilterId((prev) => (prev === p.id ? '' : p.id))}
+                          className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full border text-[11px] transition ${
+                            isSelected
+                              ? 'bg-indigo-600/30 border-indigo-400 text-white font-medium'
+                              : 'bg-sky-500/10 hover:bg-sky-500/20 border-sky-500/30 text-sky-200'
+                          }`}
+                          title={`${[p.repo_path, p.repo_url].filter(Boolean).join(' · ') || p.name} (クリックで絞り込み)`}
+                        >
+                          <span>{p.name}</span>
+                          {remoteDisplay && (
+                            <span className="font-mono text-[10px] text-emerald-300/90">({remoteDisplay})</span>
+                          )}
+                        </button>
+                      );
+                    })
+                  )}
+                  {projectFilterId && (
+                    <button
+                      type="button"
+                      onClick={() => setProjectFilterId('')}
+                      className="text-[11px] text-slate-400 hover:text-white px-1"
+                    >
+                      すべて表示
+                    </button>
+                  )}
+                </div>
+                {activeKanbanWorkspace?.project_cel && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setEditingWorkspace(activeKanbanWorkspace);
+                      setShowWorkspaceModal(true);
+                    }}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-indigo-500/15 hover:bg-indigo-500/25 border border-indigo-500/30 text-[11px] font-mono text-indigo-300 max-w-full truncate"
+                    title="Project CEL を編集"
+                  >
+                    <span>Project CEL:</span>
+                    <span className="truncate">{activeKanbanWorkspace.project_cel}</span>
+                  </button>
                 )}
               </div>
-              {activeKanbanWorkspace?.project_cel && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setEditingWorkspace(activeKanbanWorkspace);
-                    setShowWorkspaceModal(true);
-                  }}
-                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-indigo-500/15 hover:bg-indigo-500/25 border border-indigo-500/30 text-[11px] font-mono text-indigo-300 max-w-full truncate"
-                  title="Project CEL を編集"
-                >
-                  <span>Project CEL:</span>
-                  <span className="truncate">{activeKanbanWorkspace.project_cel}</span>
-                </button>
-              )}
             </div>
           )}
         </div>
@@ -2756,40 +2895,17 @@ export function KanbanPage({
             <h3 className="text-base font-semibold text-white">Create Kanban Task</h3>
             <div>
               <label className="block text-xs text-slate-400 mb-1">対象プロジェクト *</label>
-              <select
+              <SearchableProjectSelect
+                variant="inline"
                 required
-                data-testid="new-task-project-select"
-                value={taskProjectId || workspaceScopedProjects[0]?.id || projects[0]?.id || ''}
-                onChange={(e) => setTaskProjectId(e.target.value)}
-                className="w-full bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-2 text-xs text-slate-200"
-              >
-                {workspaceScopedProjects.length > 0 && workspaceScopedProjects.length < projects.length ? (
-                  <>
-                    <optgroup label="このWorkspaceに包含されるプロジェクト">
-                      {workspaceScopedProjects.map((p) => (
-                        <option key={p.id} value={p.id}>
-                          {p.name}
-                        </option>
-                      ))}
-                    </optgroup>
-                    <optgroup label="その他のプロジェクト">
-                      {projects
-                        .filter((p) => !workspaceScopedProjectIds.has(p.id))
-                        .map((p) => (
-                          <option key={p.id} value={p.id}>
-                            {p.name}
-                          </option>
-                        ))}
-                    </optgroup>
-                  </>
-                ) : (
-                  projects.map((p) => (
-                    <option key={p.id} value={p.id}>
-                      {p.name}
-                    </option>
-                  ))
-                )}
-              </select>
+                ariaLabel="対象プロジェクト"
+                selectTestId="new-task-project-select"
+                searchInputTestId="new-task-project-search"
+                optionTestIdPrefix="new-task-project-option"
+                options={newTaskProjectOptions}
+                value={taskProjectId || projectFilterId || workspaceScopedProjects[0]?.id || projects[0]?.id || ''}
+                onChange={setTaskProjectId}
+              />
             </div>
             <div>
               <label className="block text-xs text-slate-400 mb-1">Title</label>
@@ -2987,7 +3103,8 @@ export function KanbanPage({
               ]
             : projects
         }
-        defaultProjectId={workspaceScopedProjects[0]?.id || projects[0]?.id || ''}
+        agents={agents}
+        defaultProjectId={projectFilterId || workspaceScopedProjects[0]?.id || projects[0]?.id || ''}
         defaultRepo={activeKanbanWorkspace?.github_repo}
         defaultCEL={celFilter}
         onClose={() => setShowGitHubSync(false)}

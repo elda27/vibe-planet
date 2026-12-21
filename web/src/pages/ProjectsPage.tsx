@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   AlertCircle,
   AlertTriangle,
@@ -10,6 +10,7 @@ import {
   Cpu,
   Download,
   ExternalLink,
+  Filter,
   FolderGit2,
   FolderKanban,
   FolderPlus,
@@ -28,6 +29,7 @@ import {
 import {
   Agent,
   AgentSession,
+  KanbanWorkspace,
   Project,
   ResolveProjectRemotesResponse,
   Task,
@@ -37,6 +39,13 @@ import {
 import { ImportProjectsModal } from '../components/ImportProjectsModal';
 import { ProjectFormModal } from '../components/ProjectFormModal';
 import {
+  compileProjectCEL,
+  evalCompiledProjectCEL,
+  resolveWorkspaceProjects,
+  suggestProjectCELPresets,
+} from '../utils/cel';
+import {
+  PROJECT_IMPORT_SOURCES,
   PROJECT_IMPORT_SOURCE_BADGE,
   PROJECT_PROVIDERS,
   PROJECT_PROVIDER_BADGE,
@@ -52,11 +61,14 @@ interface Props {
   agents: Agent[];
   tasks: Task[];
   workspaces: Workspace[];
+  kanbanWorkspaces?: KanbanWorkspace[];
   sessions: AgentSession[];
+  initialSearchRequest?: { query: string; nonce: number } | null;
+  onConsumeInitialSearch?: () => void;
   onRefresh: () => void;
   onOpenChat: (project: Project) => void;
   onOpenShell: (project: Project, agent: Agent) => void;
-  onOpenKanban: () => void;
+  onOpenKanban: (project?: Project) => void;
 }
 
 export function ProjectsPage({
@@ -64,7 +76,10 @@ export function ProjectsPage({
   agents,
   tasks,
   workspaces,
+  kanbanWorkspaces = [],
   sessions,
+  initialSearchRequest,
+  onConsumeInitialSearch,
   onRefresh,
   onOpenChat,
   onOpenShell,
@@ -73,6 +88,14 @@ export function ProjectsPage({
   const [searchQuery, setSearchQuery] = useState('');
   const [agentFilter, setAgentFilter] = useState('');
   const [providerFilter, setProviderFilter] = useState('');
+  const [sourceFilter, setSourceFilter] = useState('');
+  const [workspaceFilter, setWorkspaceFilter] = useState('');
+  const [hasRemoteOnly, setHasRemoteOnly] = useState(false);
+  const [hasTasksOnly, setHasTasksOnly] = useState(false);
+  const [hasWorktreesOnly, setHasWorktreesOnly] = useState(false);
+  const [hasSetupScriptOnly, setHasSetupScriptOnly] = useState(false);
+  const [showProjectCel, setShowProjectCel] = useState(false);
+  const [projectCEL, setProjectCEL] = useState('');
   const [sortMode, setSortMode] = useState<ProjectSortMode>('updated');
 
   const [formOpen, setFormOpen] = useState(false);
@@ -87,7 +110,23 @@ export function ProjectsPage({
   const [notice, setNotice] = useState<{ kind: 'success' | 'error' | 'info'; text: string } | null>(null);
 
   const agentMap = useMemo(() => new Map(agents.map((a) => [a.id, a])), [agents]);
+  const agentNameById = useMemo(() => new Map(agents.map((a) => [a.id, a.name])), [agents]);
   const firstOnlineAgent = useMemo(() => agents.find((a) => a.status === 'online') || null, [agents]);
+
+  useEffect(() => {
+    if (!initialSearchRequest) return;
+    setSearchQuery(initialSearchRequest.query);
+    setAgentFilter('');
+    setProviderFilter('');
+    setSourceFilter('');
+    setWorkspaceFilter('');
+    setHasRemoteOnly(false);
+    setHasTasksOnly(false);
+    setHasWorktreesOnly(false);
+    setHasSetupScriptOnly(false);
+    setProjectCEL('');
+    onConsumeInitialSearch?.();
+  }, [initialSearchRequest, onConsumeInitialSearch]);
 
   const taskCounts = useMemo(() => {
     const map = new Map<string, number>();
@@ -129,19 +168,81 @@ export function ProjectsPage({
     return map;
   }, [sessions, workspaces, tasks, projects]);
 
-  const filteredProjects = useMemo(
-    () =>
-      filterAndSortProjects(projects, {
-        query: searchQuery,
-        agentFilter,
-        providerFilter,
-        sort: sortMode,
-        taskCounts,
-      }),
-    [projects, searchQuery, agentFilter, providerFilter, sortMode, taskCounts]
+  const workspaceAllowedProjectIds = useMemo(() => {
+    if (!workspaceFilter) return null;
+    const kw = kanbanWorkspaces.find((w) => w.id === workspaceFilter);
+    if (!kw) return null;
+    return new Set(resolveWorkspaceProjects(kw, projects, agents).map((p) => p.id));
+  }, [workspaceFilter, kanbanWorkspaces, projects, agents]);
+
+  const compiledProjectCEL = useMemo(() => compileProjectCEL(projectCEL), [projectCEL]);
+  const projectCelPresets = useMemo(() => suggestProjectCELPresets(projects), [projects]);
+
+  const filteredProjects = useMemo(() => {
+    const base = filterAndSortProjects(projects, {
+      query: searchQuery,
+      agentFilter,
+      providerFilter,
+      sourceFilter,
+      hasRemoteOnly,
+      hasTasksOnly,
+      hasWorktreesOnly,
+      hasSetupScriptOnly,
+      allowedProjectIds: workspaceAllowedProjectIds,
+      agentNameById,
+      taskCounts,
+      workspaceCounts,
+      sort: sortMode,
+    });
+    if (!projectCEL.trim()) return base;
+    if (compiledProjectCEL.error) return [];
+    return base.filter((p) =>
+      evalCompiledProjectCEL(compiledProjectCEL, p, p.agent_id ? agentNameById.get(p.agent_id) || '' : '')
+    );
+  }, [
+    projects,
+    searchQuery,
+    agentFilter,
+    providerFilter,
+    sourceFilter,
+    hasRemoteOnly,
+    hasTasksOnly,
+    hasWorktreesOnly,
+    hasSetupScriptOnly,
+    workspaceAllowedProjectIds,
+    agentNameById,
+    taskCounts,
+    workspaceCounts,
+    sortMode,
+    projectCEL,
+    compiledProjectCEL,
+  ]);
+
+  const hasActiveFilters = Boolean(
+    searchQuery.trim() ||
+      agentFilter ||
+      providerFilter ||
+      sourceFilter ||
+      workspaceFilter ||
+      hasRemoteOnly ||
+      hasTasksOnly ||
+      hasWorktreesOnly ||
+      hasSetupScriptOnly ||
+      projectCEL.trim()
   );
 
-  const hasActiveFilters = Boolean(searchQuery.trim() || agentFilter || providerFilter);
+  const resetAllFilters = () => {
+    setSearchQuery('');
+    setAgentFilter('');
+    setProviderFilter('');
+    setSourceFilter('');
+    setWorkspaceFilter('');
+    setHasRemoteOnly(false);
+    setHasTasksOnly(false);
+    setHasWorktreesOnly(false);
+    setHasSetupScriptOnly(false);
+    setProjectCEL('');
+  };
 
   const resolveShellAgent = (p: Project): Agent | null => {
     if (p.agent_id) {
@@ -227,8 +328,11 @@ export function ProjectsPage({
               <FolderGit2 className="w-5 h-5 text-indigo-400" />
               Projects
             </h1>
-            <span className="px-2 py-0.5 rounded-full bg-slate-900 border border-slate-800 text-xs font-mono text-slate-300">
-              {projects.length}
+            <span
+              data-testid="projects-count-badge"
+              className="px-2 py-0.5 rounded-full bg-slate-900 border border-slate-800 text-xs font-mono text-slate-300"
+            >
+              {hasActiveFilters ? `${filteredProjects.length} / ${projects.length}` : projects.length}
             </span>
           </div>
           <p className="text-xs text-slate-400 mt-1">
@@ -301,75 +405,254 @@ export function ProjectsPage({
 
       {/* Search & Filter Bar */}
       {projects.length > 0 && (
-        <div className="flex flex-wrap items-center gap-2 p-3 rounded-xl bg-slate-900/60 border border-slate-800/90">
-          <div className="relative flex-1 min-w-[200px]">
-            <Search className="w-3.5 h-3.5 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-            <input
-              data-testid="projects-search-input"
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="名前・パス・リポジトリURL・説明で検索..."
-              className="w-full bg-slate-950 border border-slate-700 rounded-lg pl-8 pr-3 py-1.5 text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-indigo-500"
-            />
-          </div>
+        <div className="space-y-2.5 p-3 rounded-xl bg-slate-900/60 border border-slate-800/90">
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="relative flex-1 min-w-[220px]">
+              <Search className="w-3.5 h-3.5 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                data-testid="projects-search-input"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="名前・パス・リポジトリURL・エージェント・説明で絞り込み..."
+                className="w-full bg-slate-950 border border-slate-700 rounded-lg pl-8 pr-8 py-1.5 text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-indigo-500"
+              />
+              {searchQuery && (
+                <button
+                  type="button"
+                  data-testid="projects-search-clear"
+                  onClick={() => setSearchQuery('')}
+                  aria-label="検索をクリア"
+                  className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white p-0.5"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </div>
 
-          <select
-            data-testid="projects-agent-filter"
-            aria-label="Filter by Agent"
-            value={agentFilter}
-            onChange={(e) => setAgentFilter(e.target.value)}
-            className="bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-slate-200"
-          >
-            <option value="">All Agents</option>
-            <option value="__unassigned__">Auto online (未割当)</option>
-            {agents
-              .filter((a) => a.status !== 'revoked')
-              .map((a) => (
-                <option key={a.id} value={a.id}>
-                  {a.name} ({a.status})
+            <select
+              data-testid="projects-agent-filter"
+              aria-label="Filter by Agent"
+              value={agentFilter}
+              onChange={(e) => setAgentFilter(e.target.value)}
+              className="bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-slate-200"
+            >
+              <option value="">All Agents</option>
+              <option value="__unassigned__">Auto online (未割当)</option>
+              {agents
+                .filter((a) => a.status !== 'revoked')
+                .map((a) => (
+                  <option key={a.id} value={a.id}>
+                    {a.name} ({a.status})
+                  </option>
+                ))}
+            </select>
+
+            <select
+              data-testid="projects-provider-filter"
+              aria-label="Filter by Provider"
+              value={providerFilter}
+              onChange={(e) => setProviderFilter(e.target.value)}
+              className="bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-slate-200"
+            >
+              <option value="">All Providers</option>
+              {PROJECT_PROVIDERS.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.label}
                 </option>
               ))}
-          </select>
+            </select>
 
-          <select
-            data-testid="projects-provider-filter"
-            aria-label="Filter by Provider"
-            value={providerFilter}
-            onChange={(e) => setProviderFilter(e.target.value)}
-            className="bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-slate-200"
-          >
-            <option value="">All Providers</option>
-            {PROJECT_PROVIDERS.map((p) => (
-              <option key={p.id} value={p.id}>
-                {p.label}
-              </option>
-            ))}
-          </select>
+            <select
+              data-testid="projects-source-filter"
+              aria-label="Filter by Import Source"
+              value={sourceFilter}
+              onChange={(e) => setSourceFilter(e.target.value)}
+              className="bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-slate-200"
+            >
+              <option value="">All Sources</option>
+              {PROJECT_IMPORT_SOURCES.map((src) => (
+                <option key={src.id} value={src.id}>
+                  {src.label}
+                </option>
+              ))}
+            </select>
 
-          <select
-            data-testid="projects-sort-select"
-            aria-label="Sort Projects"
-            value={sortMode}
-            onChange={(e) => setSortMode(e.target.value as ProjectSortMode)}
-            className="bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-slate-200"
-          >
-            <option value="updated">Sort: Updated</option>
-            <option value="name">Sort: Name (A-Z)</option>
-            <option value="tasks">Sort: Tasks</option>
-          </select>
+            {kanbanWorkspaces.length > 0 && (
+              <select
+                data-testid="projects-workspace-filter"
+                aria-label="Filter by Workspace"
+                value={workspaceFilter}
+                onChange={(e) => setWorkspaceFilter(e.target.value)}
+                className="bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-slate-200"
+              >
+                <option value="">All Workspaces</option>
+                {kanbanWorkspaces.map((kw) => (
+                  <option key={kw.id} value={kw.id}>
+                    Workspace: {kw.name}
+                  </option>
+                ))}
+              </select>
+            )}
 
-          {hasActiveFilters && (
+            <select
+              data-testid="projects-sort-select"
+              aria-label="Sort Projects"
+              value={sortMode}
+              onChange={(e) => setSortMode(e.target.value as ProjectSortMode)}
+              className="bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-slate-200"
+            >
+              <option value="updated">Sort: Updated</option>
+              <option value="name">Sort: Name (A-Z)</option>
+              <option value="tasks">Sort: Tasks</option>
+            </select>
+
+            {hasActiveFilters && (
+              <button
+                type="button"
+                data-testid="projects-clear-filters"
+                onClick={resetAllFilters}
+                className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs text-slate-300 transition"
+              >
+                クリア
+              </button>
+            )}
+          </div>
+
+          {/* Quick Toggle Chips & Optional Project CEL */}
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-800/80">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                data-testid="projects-filter-has-remote"
+                aria-pressed={hasRemoteOnly}
+                onClick={() => setHasRemoteOnly((v) => !v)}
+                className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] border transition ${
+                  hasRemoteOnly
+                    ? 'bg-sky-500/20 border-sky-500/60 text-sky-200 font-medium'
+                    : 'bg-slate-950/70 border-slate-800 text-slate-400 hover:text-slate-200 hover:border-slate-700'
+                }`}
+              >
+                <Globe className="w-3 h-3" />
+                <span>Git Remote あり</span>
+              </button>
+              <button
+                type="button"
+                data-testid="projects-filter-has-tasks"
+                aria-pressed={hasTasksOnly}
+                onClick={() => setHasTasksOnly((v) => !v)}
+                className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] border transition ${
+                  hasTasksOnly
+                    ? 'bg-indigo-500/20 border-indigo-500/60 text-indigo-200 font-medium'
+                    : 'bg-slate-950/70 border-slate-800 text-slate-400 hover:text-slate-200 hover:border-slate-700'
+                }`}
+              >
+                <FolderKanban className="w-3 h-3" />
+                <span>タスクあり</span>
+              </button>
+              <button
+                type="button"
+                data-testid="projects-filter-has-worktrees"
+                aria-pressed={hasWorktreesOnly}
+                onClick={() => setHasWorktreesOnly((v) => !v)}
+                className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] border transition ${
+                  hasWorktreesOnly
+                    ? 'bg-emerald-500/20 border-emerald-500/60 text-emerald-200 font-medium'
+                    : 'bg-slate-950/70 border-slate-800 text-slate-400 hover:text-slate-200 hover:border-slate-700'
+                }`}
+              >
+                <GitBranch className="w-3 h-3" />
+                <span>Worktree あり</span>
+              </button>
+              <button
+                type="button"
+                data-testid="projects-filter-has-setup"
+                aria-pressed={hasSetupScriptOnly}
+                onClick={() => setHasSetupScriptOnly((v) => !v)}
+                className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] border transition ${
+                  hasSetupScriptOnly
+                    ? 'bg-amber-500/20 border-amber-500/60 text-amber-200 font-medium'
+                    : 'bg-slate-950/70 border-slate-800 text-slate-400 hover:text-slate-200 hover:border-slate-700'
+                }`}
+              >
+                <Wrench className="w-3 h-3" />
+                <span>Setup Script あり</span>
+              </button>
+            </div>
+
             <button
               type="button"
-              onClick={() => {
-                setSearchQuery('');
-                setAgentFilter('');
-                setProviderFilter('');
-              }}
-              className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs text-slate-300 transition"
+              data-testid="projects-toggle-cel"
+              aria-expanded={showProjectCel || Boolean(projectCEL.trim())}
+              onClick={() => setShowProjectCel((v) => !v)}
+              className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] border transition ${
+                showProjectCel || projectCEL.trim()
+                  ? 'bg-indigo-600/20 border-indigo-500/60 text-indigo-200'
+                  : 'bg-slate-950/70 border-slate-800 text-slate-400 hover:text-indigo-300 hover:border-slate-700'
+              }`}
             >
-              クリア
+              <Filter className="w-3 h-3" />
+              <span>Project CEL</span>
             </button>
+          </div>
+
+          {(showProjectCel || projectCEL.trim()) && (
+            <div className="space-y-2 pt-2 border-t border-slate-800/80">
+              <div className="relative">
+                <Filter className="w-3.5 h-3.5 text-indigo-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  data-testid="projects-cel-input"
+                  value={projectCEL}
+                  onChange={(e) => setProjectCEL(e.target.value)}
+                  placeholder='Project CEL で絞り込み (例: name.startsWith("acme-") || default_provider == "claude")'
+                  className={`w-full bg-slate-950 border rounded-lg pl-8 pr-8 py-1.5 text-xs font-mono text-slate-100 placeholder:text-slate-500 focus:outline-none ${
+                    compiledProjectCEL.error
+                      ? 'border-rose-500 focus:border-rose-400'
+                      : projectCEL.trim()
+                        ? 'border-indigo-500/70'
+                        : 'border-slate-700 focus:border-indigo-500'
+                  }`}
+                />
+                {projectCEL && (
+                  <button
+                    type="button"
+                    onClick={() => setProjectCEL('')}
+                    aria-label="Project CEL をクリア"
+                    className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white p-0.5"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                )}
+              </div>
+              {compiledProjectCEL.error && (
+                <div
+                  data-testid="projects-cel-error"
+                  className="text-[11px] text-rose-400 font-mono"
+                >
+                  {compiledProjectCEL.error}
+                </div>
+              )}
+              {projectCelPresets.length > 0 && (
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="text-[10px] text-slate-500">プリセット:</span>
+                  {projectCelPresets.map((preset) => (
+                    <button
+                      key={preset.id}
+                      type="button"
+                      onClick={() =>
+                        setProjectCEL((prev) => (prev.trim() === preset.cel ? '' : preset.cel))
+                      }
+                      className={`px-2 py-0.5 rounded text-[11px] border transition ${
+                        projectCEL.trim() === preset.cel
+                          ? 'bg-indigo-600/30 border-indigo-400 text-indigo-200'
+                          : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      {preset.label}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
           )}
         </div>
       )}
@@ -406,11 +689,7 @@ export function ProjectsPage({
           <div className="text-sm text-slate-300">条件に一致するプロジェクトが見つかりません</div>
           <button
             type="button"
-            onClick={() => {
-              setSearchQuery('');
-              setAgentFilter('');
-              setProviderFilter('');
-            }}
+            onClick={resetAllFilters}
             className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs text-slate-200 transition"
           >
             フィルタをリセット
@@ -650,7 +929,7 @@ export function ProjectsPage({
                     <button
                       type="button"
                       data-testid={`project-open-kanban-${p.id}`}
-                      onClick={onOpenKanban}
+                      onClick={() => onOpenKanban(p)}
                       className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-950 hover:bg-slate-800 border border-slate-700 text-slate-300 hover:text-white text-xs transition"
                     >
                       <FolderKanban className="w-3 h-3" />
