@@ -18,7 +18,7 @@ import {
 } from 'lucide-react';
 import { Agent, AgentRelease, AgentUpdateResponse, AuthConfig, apiFetch } from '../api/client';
 import { ProviderLoginModal } from '../components/ProviderLoginModal';
-import { AgentQuotaPanel } from '../components/ProviderQuota';
+import { AgentQuotaPanel, invalidateAgentQuota } from '../components/ProviderQuota';
 import { providerDisplayName, supportsProviderLogin } from '../utils/providerAuth';
 
 interface Props {
@@ -651,7 +651,8 @@ export function AgentsPage({ agents, releases, serverVersion, authConfig, onRefr
                           className="inline-flex items-center gap-1 text-[10px] px-2 py-0.5 rounded bg-slate-800 hover:bg-indigo-600/30 border border-slate-700 hover:border-indigo-500/50 text-slate-200 font-mono transition"
                         >
                           <KeyRound className="w-2.5 h-2.5 text-indigo-400" />
-                          {p}
+                          <span>{p}</span>
+                          <span className="text-[9px] text-indigo-300 font-sans">ログイン</span>
                         </button>
                       );
                     }
@@ -668,6 +669,9 @@ export function AgentsPage({ agents, releases, serverVersion, authConfig, onRefr
                     agentId={a.id}
                     online={a.status === 'online'}
                     providers={a.providers}
+                    onRequestLogin={(provider) =>
+                      setLoginTarget({ agentId: a.id, agentName: a.name, provider })
+                    }
                   />
                 )}
               </div>
@@ -1022,9 +1026,10 @@ export function AgentsPage({ agents, releases, serverVersion, authConfig, onRefr
           agentName={loginTarget.agentName}
           provider={loginTarget.provider}
           onClose={() => setLoginTarget(null)}
-          onSuccess={() =>
-            showNotice(`${loginTarget.agentName} の ${providerDisplayName(loginTarget.provider)} にログインしました`, 'success')
-          }
+          onSuccess={() => {
+            invalidateAgentQuota(loginTarget.agentId, loginTarget.provider);
+            showNotice(`${loginTarget.agentName} の ${providerDisplayName(loginTarget.provider)} にログインしました`, 'success');
+          }}
         />
       )}
     </div>

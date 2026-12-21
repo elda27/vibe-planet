@@ -1,9 +1,12 @@
 package agent
 
 import (
+	"context"
 	"fmt"
+	"os/exec"
 	"regexp"
 	"strings"
+	"time"
 )
 
 // NormalizeLoginProvider canonicalizes a provider name for interactive CLI login.
@@ -31,6 +34,10 @@ func NormalizeLoginProvider(provider string) string {
 // buildProviderLoginCommand maps an allowlisted coding agent provider to its headless-friendly
 // interactive CLI login command. Arbitrary commands are never accepted.
 func buildProviderLoginCommand(provider string) (bin string, args []string, desc string, err error) {
+	return buildProviderLoginCommandWithResolver(provider, resolveProviderBin)
+}
+
+func buildProviderLoginCommandWithResolver(provider string, resolve func(string) (string, error)) (bin string, args []string, desc string, err error) {
 	switch NormalizeLoginProvider(provider) {
 	case "agy":
 		return "agy", []string{"login", "--no-browser"}, "agy login --no-browser", nil
@@ -41,8 +48,10 @@ func buildProviderLoginCommand(provider string) (bin string, args []string, desc
 	case "codex":
 		return "codex", []string{"login", "--device-auth"}, "codex login --device-auth", nil
 	case "copilot":
-		if _, rerr := resolveProviderBin("copilot"); rerr == nil {
-			return "copilot", []string{"login"}, "copilot login", nil
+		if resolve != nil {
+			if _, rerr := resolve("copilot"); rerr == nil {
+				return "copilot", []string{"login", "--device-code"}, "copilot login --device-code", nil
+			}
 		}
 		return "gh", []string{"auth", "login", "--web"}, "gh auth login --web", nil
 	case "opencode":
@@ -52,6 +61,48 @@ func buildProviderLoginCommand(provider string) (bin string, args []string, desc
 	default:
 		return "", nil, "", fmt.Errorf("provider %q does not support interactive CLI login", provider)
 	}
+}
+
+type providerLoginHelpRunner func(ctx context.Context, resolvedBin string, args ...string) (string, error)
+
+func runProviderLoginHelp(ctx context.Context, resolvedBin string, args ...string) (string, error) {
+	probeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(probeCtx, resolvedBin, args...)
+	cmd.Env = HeadlessLoginEnv("")
+	hideSubprocessWindow(cmd)
+	out, err := cmd.CombinedOutput()
+	return string(out), err
+}
+
+// resolveProviderLoginArgs adjusts allowlisted login arguments for CLI version differences.
+// Specifically, newer GitHub Copilot CLI versions default `copilot login` to a localhost loopback
+// web flow and support `--device-code`, whereas legacy versions only supported device code login
+// and did not accept `--device-code`.
+func resolveProviderLoginArgs(ctx context.Context, provider, resolvedBin string, args []string) []string {
+	return resolveProviderLoginArgsWithRunner(ctx, provider, resolvedBin, args, runProviderLoginHelp)
+}
+
+func resolveProviderLoginArgsWithRunner(ctx context.Context, provider, resolvedBin string, args []string, runner providerLoginHelpRunner) []string {
+	outArgs := append([]string(nil), args...)
+	if NormalizeLoginProvider(provider) != "copilot" || len(outArgs) < 2 || outArgs[0] != "login" || outArgs[1] != "--device-code" {
+		return outArgs
+	}
+	if runner == nil || strings.TrimSpace(resolvedBin) == "" {
+		return outArgs
+	}
+	helpOut, err := runner(ctx, resolvedBin, "login", "--help")
+	if err != nil {
+		return outArgs
+	}
+	lower := strings.ToLower(helpOut)
+	if strings.Contains(lower, "--device-code") || strings.Contains(lower, "--web-flow") {
+		return outArgs
+	}
+	if strings.Contains(lower, "login") && (strings.Contains(lower, "usage") || strings.Contains(lower, "options") || strings.Contains(lower, "flags")) {
+		return []string{"login"}
+	}
+	return outArgs
 }
 
 // HeadlessLoginEnv constructs a sanitized process environment for remote CLI OAuth / device-code login.
@@ -65,6 +116,7 @@ func HeadlessLoginEnv(workDir string) []string {
 		if strings.HasPrefix(upper, "DISPLAY=") ||
 			strings.HasPrefix(upper, "WAYLAND_DISPLAY=") ||
 			strings.HasPrefix(upper, "BROWSER=") ||
+			strings.HasPrefix(upper, "GH_BROWSER=") ||
 			strings.HasPrefix(upper, "NO_BROWSER=") {
 			continue
 		}
@@ -80,15 +132,16 @@ var providerAuthErrorPatterns = []*regexp.Regexp{
 	regexp.MustCompile(`(?i)\bunauthenticated\b`),
 	regexp.MustCompile(`(?i)\bauthentication\s+(required|failed|error|expired)\b`),
 	regexp.MustCompile(`(?i)\bauthentication_error\b`),
+	regexp.MustCompile(`(?i)\btoken_expired\b`),
 	regexp.MustCompile(`(?i)\blogin\s+required\b`),
-	regexp.MustCompile(`(?i)\bplease\s+(log\s*in|sign\s*in|authenticate|re-?authenticate)\b`),
+	regexp.MustCompile(`(?i)\bplease\s+(try\s+)?(log\s*in|logging\s+in|sign\s*in|signing\s+in|authenticate|re-?authenticate)\b`),
 	regexp.MustCompile(`(?i)\bplease\s+run\s+[^\n]*\b(login|/login|auth\s+login)\b`),
 	regexp.MustCompile(`(?i)\brun\s+['"` + "`" + `]?(agy|claude|codex|copilot|gh|opencode|gemini)\s+(auth\s+)?login`),
 	regexp.MustCompile(`(?i)\bfailed\s+to\s+load\s+(saved\s+)?credentials\b`),
 	regexp.MustCompile(`(?i)\bfailed\s+to\s+load\s+stored\s+token\b`),
 	regexp.MustCompile(`(?i)\bfailed\s+to\s+unmarshal\s+token\b`),
-	regexp.MustCompile(`(?i)\b(no|missing|invalid|expired)\s+(saved\s+)?(credentials|auth\s*token|oauth\s*token|access\s*token|refresh\s*token|api\s*key)\b`),
-	regexp.MustCompile(`(?i)\b(oauth\s*token|access\s*token|refresh\s*token|credentials|session)\s+(has\s+)?expired\b`),
+	regexp.MustCompile(`(?i)\b(no|missing|invalid|expired)\s+(saved\s+)?(credentials|authentication\s+token|auth\s*token|oauth\s*token|access\s*token|refresh\s*token|id\s*token|api\s*key)\b`),
+	regexp.MustCompile(`(?i)\b(authentication\s+token|auth\s*token|oauth\s*token|access\s*token|refresh\s*token|id\s*token|credentials|session|token)\s+(is\s+|has\s+)?expired\b`),
 	regexp.MustCompile(`(?i)\binvalid\s+api\s+key\b`),
 	regexp.MustCompile(`(?i)\bapi\s+key\s+not\s+valid\b`),
 	regexp.MustCompile(`(?i)\binvalid_grant\b`),

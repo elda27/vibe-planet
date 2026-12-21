@@ -763,6 +763,7 @@ func (d *Daemon) handleRPC(ctx context.Context, env hub.Envelope) {
 				d.sendRPCResult(env.ID, nil, fmt.Errorf("provider CLI %q is not installed on this agent host", bin))
 				return
 			}
+			args = resolveProviderLoginArgs(ctx, p.Provider, resolvedBin, args)
 			wt, err := d.resolveSessionWorkDir(p.WorktreePath)
 			if err != nil {
 				d.sendRPCResult(env.ID, nil, err)

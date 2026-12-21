@@ -288,35 +288,72 @@ func sortQuotaBuckets(buckets []hub.QuotaBucket) {
 	})
 }
 
+type agyQuotaCommandRunner func(ctx context.Context, args ...string) (stdout string, stderr string, err error)
+
+func isAgyUsageSubcommandUnsupported(errText string) bool {
+	lower := strings.ToLower(strings.TrimSpace(errText))
+	if lower == "" {
+		return false
+	}
+	return strings.Contains(lower, `unexpected argument "usage"`) ||
+		strings.Contains(lower, "unexpected argument 'usage'") ||
+		strings.Contains(lower, "unknown command") ||
+		strings.Contains(lower, "unknown subcommand") ||
+		strings.Contains(lower, "unrecognized subcommand")
+}
+
+func runAgyQuotaArgs(ctx context.Context, runner agyQuotaCommandRunner, label string, args ...string) (hub.ProviderQuotaResult, string, error) {
+	rawOut, rawErr, runErr := runner(ctx, args...)
+	rawOut = strings.TrimSpace(rawOut)
+	rawErr = strings.TrimSpace(rawErr)
+	if rawOut == "" && runErr != nil {
+		if rawErr != "" {
+			return hub.ProviderQuotaResult{}, rawErr, fmt.Errorf("%s: %s", label, rawErr)
+		}
+		return hub.ProviderQuotaResult{}, runErr.Error(), fmt.Errorf("%s: %w", label, runErr)
+	}
+	res, parseErr := parseAgyQuotaOutput(rawOut)
+	if parseErr != nil {
+		errDetail := firstNonEmpty(rawErr, rawOut, parseErr.Error())
+		if runErr != nil {
+			return hub.ProviderQuotaResult{}, errDetail, fmt.Errorf("%s: %s", label, errDetail)
+		}
+		return hub.ProviderQuotaResult{}, errDetail, parseErr
+	}
+	return res, "", nil
+}
+
+func fetchAgyQuotaWithRunner(ctx context.Context, runner agyQuotaCommandRunner) (hub.ProviderQuotaResult, error) {
+	res, detail, err := runAgyQuotaArgs(ctx, runner, "agy usage", "usage", "--json")
+	if err == nil {
+		return res, nil
+	}
+	if isAgyUsageSubcommandUnsupported(detail) {
+		fallbackRes, _, fallbackErr := runAgyQuotaArgs(ctx, runner, "agy -p /usage", "-p", "/usage", "--output-format", "json")
+		if fallbackErr == nil {
+			return fallbackRes, nil
+		}
+		return hub.ProviderQuotaResult{}, fallbackErr
+	}
+	return hub.ProviderQuotaResult{}, err
+}
+
 func fetchAgyQuota(ctx context.Context) (hub.ProviderQuotaResult, error) {
 	bin, err := resolveProviderBin("agy")
 	if err != nil {
 		return hub.ProviderQuotaResult{}, err
 	}
-	cmd := exec.CommandContext(ctx, bin, "usage", "--json")
-	cmd.Env = SanitizedEnv("")
-	hideSubprocessWindow(cmd)
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	runErr := cmd.Run()
-	rawOut := strings.TrimSpace(stdout.String())
-	if rawOut == "" && runErr != nil {
-		errDetail := strings.TrimSpace(stderr.String())
-		if errDetail != "" {
-			return hub.ProviderQuotaResult{}, fmt.Errorf("agy usage: %s", errDetail)
-		}
-		return hub.ProviderQuotaResult{}, fmt.Errorf("agy usage: %w", runErr)
+	runner := func(runCtx context.Context, args ...string) (string, string, error) {
+		cmd := exec.CommandContext(runCtx, bin, args...)
+		cmd.Env = SanitizedEnv("")
+		hideSubprocessWindow(cmd)
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		runErr := cmd.Run()
+		return stdout.String(), stderr.String(), runErr
 	}
-	res, parseErr := parseAgyQuotaOutput(rawOut)
-	if parseErr != nil {
-		if runErr != nil {
-			errDetail := firstNonEmpty(strings.TrimSpace(stderr.String()), rawOut)
-			return hub.ProviderQuotaResult{}, fmt.Errorf("agy usage: %s", errDetail)
-		}
-		return hub.ProviderQuotaResult{}, parseErr
-	}
-	return res, nil
+	return fetchAgyQuotaWithRunner(ctx, runner)
 }
 
 func extractJSONObject(raw string) string {

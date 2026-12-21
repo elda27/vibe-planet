@@ -4,7 +4,10 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
+	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -246,4 +249,91 @@ func TestDaemonGetQuotaUnsupportedAndCache(t *testing.T) {
 	if !cached.Available || cached.Source != "cache" || cached.Provider != "agy" {
 		t.Fatalf("expected cache hit for agy-acp -> agy, got %+v", cached)
 	}
+}
+
+func TestFetchAgyQuotaFallbackWhenUsageSubcommandUnsupported(t *testing.T) {
+	t.Run("falls back to agy -p /usage --output-format json on unexpected argument usage", func(t *testing.T) {
+		var calls [][]string
+		runner := func(_ context.Context, args ...string) (string, string, error) {
+			calls = append(calls, append([]string(nil), args...))
+			if len(args) > 0 && args[0] == "usage" {
+				return "", `Error: unexpected argument "usage". Prompts are read only from -p/--print, -i/--prompt-interactive, or stdin, so this argument would have been ignored.`, errors.New("exit status 2")
+			}
+			return `{
+				"status": "SUCCESS",
+				"command": {
+					"name": "usage",
+					"data": {
+						"groups": [
+							{
+								"name": "Gemini Models",
+								"buckets": [
+									{
+										"id": "gemini-5h",
+										"name": "Five Hour Limit Remaining",
+										"window": "5h",
+										"remaining_fraction": 0.85,
+										"reset_time": "2026-12-20T18:58:16Z"
+									}
+								]
+							}
+						]
+					}
+				}
+			}`, "", nil
+		}
+
+		res, err := fetchAgyQuotaWithRunner(context.Background(), runner)
+		if err != nil {
+			t.Fatalf("expected fallback to succeed, got error: %v", err)
+		}
+		if len(calls) != 2 {
+			t.Fatalf("expected 2 calls, got %d (%v)", len(calls), calls)
+		}
+		if !reflect.DeepEqual(calls[0], []string{"usage", "--json"}) {
+			t.Fatalf("unexpected first call args: %v", calls[0])
+		}
+		if !reflect.DeepEqual(calls[1], []string{"-p", "/usage", "--output-format", "json"}) {
+			t.Fatalf("unexpected fallback call args: %v", calls[1])
+		}
+		if !res.Available || len(res.Groups) != 1 || res.Groups[0].Buckets[0].RemainingPercent != 85 {
+			t.Fatalf("unexpected fallback quota result: %+v", res)
+		}
+	})
+
+	t.Run("returns fallback auth error when agy -p /usage fails due to auth", func(t *testing.T) {
+		runner := func(_ context.Context, args ...string) (string, string, error) {
+			if len(args) > 0 && args[0] == "usage" {
+				return "", `Error: unexpected argument "usage". Prompts are read only from -p/--print, -i/--prompt-interactive, or stdin.`, errors.New("exit status 2")
+			}
+			return "", "Error: not logged in. Please run `agy login` to sign in.", errors.New("exit status 1")
+		}
+
+		_, err := fetchAgyQuotaWithRunner(context.Background(), runner)
+		if err == nil {
+			t.Fatal("expected error when fallback fails")
+		}
+		if !IsProviderAuthError("agy", err.Error()) {
+			t.Fatalf("expected error to be recognized as agy auth error, got: %v", err)
+		}
+	})
+
+	t.Run("does not fall back on normal auth error from agy usage", func(t *testing.T) {
+		callCount := 0
+		runner := func(_ context.Context, args ...string) (string, string, error) {
+			callCount++
+			return "", "Error: not logged in. Please run `agy login` to sign in.", errors.New("exit status 1")
+		}
+
+		_, err := fetchAgyQuotaWithRunner(context.Background(), runner)
+		if err == nil {
+			t.Fatal("expected error")
+		}
+		if callCount != 1 {
+			t.Fatalf("expected 1 call without fallback, got %d", callCount)
+		}
+		if !strings.Contains(err.Error(), "not logged in") {
+			t.Fatalf("unexpected error: %v", err)
+		}
+	})
 }

@@ -40,6 +40,7 @@ import { MarkdownContent } from './MarkdownContent';
 import { ModelSelect } from './ModelSelect';
 import { PromptQueuePanel } from './PromptQueuePanel';
 import { ProviderLoginModal } from './ProviderLoginModal';
+import { invalidateAgentQuota } from './ProviderQuota';
 import { TerminalPane } from './TerminalPane';
 import {
   ComposerSuggestionItem,
@@ -1436,6 +1437,7 @@ export function WorkspaceStudio({
                   : it
               )
             );
+            invalidateAgentQuota(workspace.agent_id, loginProvider);
             setNotice(`${providerDisplayName(loginProvider)} のログインが完了しました`);
           }}
         />

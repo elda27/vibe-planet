@@ -65,7 +65,7 @@ import { ComposerAutocompletePopup, ComposerCommandHintBar } from '../components
 import { ImportProjectsModal } from '../components/ImportProjectsModal';
 import { LocalPathPicker } from '../components/LocalPathPicker';
 import { ModelSelect, formatEffortLabel } from '../components/ModelSelect';
-import { ProviderQuotaBadge, ProviderQuotaDetails, useProviderQuota } from '../components/ProviderQuota';
+import { ProviderQuotaBadge, ProviderQuotaDetails, invalidateAgentQuota, useProviderQuota } from '../components/ProviderQuota';
 import { PromptQueuePanel } from '../components/PromptQueuePanel';
 import { ProviderLoginModal } from '../components/ProviderLoginModal';
 import { WorkDirAutocomplete, WorkDirSuggestion } from '../components/WorkDirAutocomplete';
@@ -3021,6 +3021,7 @@ export function ChatPage({
     mobileQuotaState.supported && mobileQuotaState.quota?.available && mobileQuotaState.minRemaining < 20
       ? 'rose'
       : (mobileQuotaState.supported && mobileQuotaState.quota?.available && mobileQuotaState.minRemaining < 50) ||
+          (mobileQuotaState.supported && mobileQuotaState.authError) ||
           isElevatedPermission
         ? 'amber'
         : null;
@@ -4575,6 +4576,7 @@ export function ChatPage({
                           provider={activeProvider}
                           agentId={activeModelAgentId}
                           model={model}
+                          onRequestLogin={openProviderLogin}
                         />
                       </>
                     ) : (
@@ -4638,7 +4640,13 @@ export function ChatPage({
 
                             {mobileQuotaState.supported && activeModelAgentId && (
                               <div className="pt-1 border-t border-slate-800/80">
-                                <ProviderQuotaDetails state={mobileQuotaState} />
+                                <ProviderQuotaDetails
+                                  state={mobileQuotaState}
+                                  onRequestLogin={(prov) => {
+                                    setMobileSettingsOpen(false);
+                                    openProviderLogin(prov);
+                                  }}
+                                />
                               </div>
                             )}
                           </div>
@@ -4854,6 +4862,7 @@ export function ChatPage({
               );
               setQueueNotice('');
               setErrMsg('');
+              invalidateAgentQuota(loginModal.agentId, loginModal.provider);
               onRefreshAll();
               onRefreshLocal();
             }}
