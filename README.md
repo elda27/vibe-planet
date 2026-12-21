@@ -74,11 +74,9 @@ $EDITOR deploy/kubernetes/deploy.env
 
 # 2. Kubernetes へデプロイ
 ./deploy/kubernetes/deploy.sh
-# イメージタグを一時的に上書きする場合:
+# イメージタグ・ダイジェストを一時的に上書きする場合:
 # VIBE_PLANET_IMAGE=ghcr.io/elda27/vibe-planet:v0.1.28 ./deploy/kubernetes/deploy.sh
-
-# （任意）プライベートレジストリ向けにローカルから Kaniko ビルド & Push する場合:
-# ./deploy/kubernetes/build-kaniko.sh v0.1.27
+# VP_IMAGE_DIGEST=sha256:... ./deploy/kubernetes/deploy.sh
 ```
 
 ### エージェントの接続 (ゼロフリクション mTLS)
