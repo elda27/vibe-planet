@@ -22,6 +22,7 @@ import {
   Loader2,
   LogIn,
   MessageSquare,
+  PanelLeftClose,
   Paperclip,
   Plus,
   RefreshCw,
@@ -107,6 +108,7 @@ import {
   mergeLatestTurnEvents,
   mergeSessionEvents,
 } from '../utils/sessionEvents';
+import { useMediaQuery } from '../utils/mediaQuery';
 import { ScrollDirection, ScrollDirectionTracker } from '../utils/scrollDirection';
 import { extractInferredWriteTargets } from '../utils/reviewInference';
 import { UnreadConversationMap, isUnifiedConversationUnread } from '../utils/unreadConversations';
@@ -156,6 +158,7 @@ interface Props {
   launchProject?: ChatProjectLaunchRequest | null;
   onConsumeLaunchProject?: () => void;
   sidebarOpen: boolean;
+  sidebarDocked?: boolean;
   onSidebarOpenChange: (open: boolean) => void;
   onScrollDirection: (dir: ScrollDirection) => void;
   onGoBack: () => void;
@@ -274,25 +277,6 @@ function ActiveTurnElapsed({ startedAt }: { startedAt?: string }) {
       経過時間 {Math.floor(seconds / 60)}:{String(seconds % 60).padStart(2, '0')}
     </span>
   );
-}
-
-function useMediaQuery(query: string): boolean {
-  const [matches, setMatches] = useState(() =>
-    typeof window !== 'undefined' && typeof window.matchMedia === 'function'
-      ? window.matchMedia(query).matches
-      : false
-  );
-
-  useEffect(() => {
-    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
-    const mq = window.matchMedia(query);
-    const onChange = (e: MediaQueryListEvent) => setMatches(e.matches);
-    setMatches(mq.matches);
-    mq.addEventListener('change', onChange);
-    return () => mq.removeEventListener('change', onChange);
-  }, [query]);
-
-  return matches;
 }
 
 function useIsMobileViewport(): boolean {
@@ -438,6 +422,7 @@ export function ChatPage({
   launchProject,
   onConsumeLaunchProject,
   sidebarOpen,
+  sidebarDocked = false,
   onSidebarOpenChange,
   onScrollDirection,
   onGoBack,
@@ -748,15 +733,15 @@ export function ChatPage({
     }
   }, [projects, selectedProjectId]);
 
-  // Close drawer on Escape
+  // Close overlay drawer on Escape (keep docked desktop sidebar open)
   useEffect(() => {
-    if (!sidebarOpen) return;
+    if (!sidebarOpen || sidebarDocked) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') onSidebarOpenChange(false);
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [sidebarOpen, onSidebarOpenChange]);
+  }, [sidebarOpen, sidebarDocked, onSidebarOpenChange]);
 
   // Unified conversation list: merge Vibe Planet sessions with native local CLI threads
   // by (agent_id, external_session_id) so each conversation appears exactly once.
@@ -3131,7 +3116,9 @@ export function ChatPage({
         data-unread={itemUnread ? 'true' : undefined}
         onClick={() => {
           onSelect(item.selection);
-          onSidebarOpenChange(false);
+          if (!sidebarDocked) {
+            onSidebarOpenChange(false);
+          }
         }}
         className={`w-full text-left px-2.5 ${inGroup ? 'py-2 rounded-lg' : 'py-2.5 rounded-xl'} border transition group ${
           isSelected
@@ -3213,20 +3200,30 @@ export function ChatPage({
 
   return (
     <div className="relative flex flex-1 min-h-0 h-full w-full overflow-hidden bg-slate-950">
-      {/* BACKDROP FOR SLIDE-OVER HISTORY DRAWER */}
-      {sidebarOpen && (
+      {/* BACKDROP FOR SLIDE-OVER HISTORY DRAWER (narrow/portrait viewports only) */}
+      {!sidebarDocked && sidebarOpen && (
         <div
+          data-testid="chat-history-backdrop"
           onClick={() => onSidebarOpenChange(false)}
           className="fixed inset-0 z-40 bg-black/60 backdrop-blur-[2px] transition-opacity"
           aria-hidden="true"
         />
       )}
 
-      {/* SLIDE-OVER SIDEBAR DRAWER: CONVERSATION HISTORY (opened from App Bar) */}
+      {/* CONVERSATION HISTORY SIDEBAR (docked on wide landscape viewports, slide-over drawer otherwise) */}
+      {(!sidebarDocked || sidebarOpen) && (
       <aside
-        className={`fixed inset-y-0 left-0 z-50 w-[86vw] max-w-80 bg-slate-950 border-r border-slate-800 shadow-2xl flex flex-col transform transition-transform duration-200 ease-out ${
-          sidebarOpen ? 'translate-x-0' : '-translate-x-full pointer-events-none'
-        }`}
+        data-testid="chat-history-sidebar"
+        data-layout={sidebarDocked ? 'docked' : 'drawer'}
+        aria-label="会話履歴"
+        aria-hidden={!sidebarDocked && !sidebarOpen ? true : undefined}
+        className={
+          sidebarDocked
+            ? 'relative z-20 w-72 xl:w-80 shrink-0 h-full bg-slate-950 border-r border-slate-800 flex flex-col min-h-0'
+            : `fixed inset-y-0 left-0 z-50 w-[86vw] max-w-80 bg-slate-950 border-r border-slate-800 shadow-2xl flex flex-col transform transition-transform duration-200 ease-out ${
+                sidebarOpen ? 'translate-x-0' : '-translate-x-full pointer-events-none'
+              }`
+        }
       >
         <div className="p-3 space-y-2.5 border-b border-slate-800/80">
           <div className="flex items-center justify-between gap-2">
@@ -3248,9 +3245,10 @@ export function ChatPage({
                 type="button"
                 onClick={() => onSidebarOpenChange(false)}
                 className="p-1.5 rounded-lg hover:bg-slate-900 text-slate-400 hover:text-slate-100"
-                title="閉じる"
+                title={sidebarDocked ? '会話履歴を折りたたむ' : '閉じる'}
+                aria-label={sidebarDocked ? '会話履歴を折りたたむ' : '閉じる'}
               >
-                <X className="w-4 h-4" />
+                {sidebarDocked ? <PanelLeftClose className="w-4 h-4" /> : <X className="w-4 h-4" />}
               </button>
             </div>
           </div>
@@ -3261,7 +3259,9 @@ export function ChatPage({
               onClick={() => {
                 onSelect(null);
                 setErrMsg('');
-                onSidebarOpenChange(false);
+                if (!sidebarDocked) {
+                  onSidebarOpenChange(false);
+                }
               }}
               className="flex-1 inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium transition shadow-sm"
             >
@@ -3482,7 +3482,9 @@ export function ChatPage({
                 <button
                   type="button"
                   onClick={() => {
-                    onSidebarOpenChange(false);
+                    if (!sidebarDocked) {
+                      onSidebarOpenChange(false);
+                    }
                     onNavigateAgents();
                   }}
                   className="text-[11px] text-indigo-400 hover:text-indigo-300 underline"
@@ -3512,7 +3514,9 @@ export function ChatPage({
           <button
             type="button"
             onClick={() => {
-              onSidebarOpenChange(false);
+              if (!sidebarDocked) {
+                onSidebarOpenChange(false);
+              }
               onNavigateAgents();
             }}
             className="inline-flex items-center gap-1.5 hover:text-slate-200 transition"
@@ -3529,9 +3533,10 @@ export function ChatPage({
           <span className="text-[10px] text-slate-500">AGY · Claude · Codex</span>
         </div>
       </aside>
+      )}
 
       {/* MAIN CHAT CANVAS */}
-      <section className="flex-1 flex flex-col w-full min-w-0 min-h-0 bg-slate-950">
+      <section className="flex-1 flex flex-col min-w-0 min-h-0 bg-slate-950">
         {/* CASE 1: NEW CHAT (Scrollable target/provider area + always-visible bottom composer!) */}
         {!selection && (
           <div
@@ -3548,7 +3553,10 @@ export function ChatPage({
                   Vibe Planet Agent Chat
                 </h1>
                 <p className="text-xs text-slate-400 max-w-md mx-auto leading-relaxed">
-                  接続中のリモートエージェント（AGY / Claude Code / Codex / Shell 等）へそのままプロンプトを送信できます。上部の「履歴」からローカル CLI の会話も継続できます。
+                  接続中のリモートエージェント（AGY / Claude Code / Codex / Shell 等）へそのままプロンプトを送信できます。
+                  {sidebarDocked && sidebarOpen
+                    ? '左の会話履歴からローカル CLI の会話も継続できます。'
+                    : '上部の「履歴」からローカル CLI の会話も継続できます。'}
                 </p>
               </div>
 

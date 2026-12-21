@@ -206,8 +206,7 @@ test.describe('Unread Completed Conversation Marks', () => {
     await expect(page.getByTestId('history-unread-dot')).toBeVisible();
     await expect(page.getByTestId('nav-chat-unread-dot')).toBeVisible();
 
-    // Open conversation history sidebar
-    await page.getByTitle('会話履歴を開く').click();
+    // Docked conversation history sidebar on desktop shows unread item immediately
     const sidebar = page.locator('aside');
     const bgItem = sidebar.locator('button[data-unread="true"]', { hasText: 'バックグラウンド処理タスク' });
     await expect(bgItem).toBeVisible();
@@ -222,14 +221,13 @@ test.describe('Unread Completed Conversation Marks', () => {
     await expect(bgItem).toBeVisible();
     await expect(currentItem).toHaveCount(0);
 
-    // Clicking the unread conversation opens it and clears the unread mark
+    // Clicking the unread conversation opens it and clears the unread mark while sidebar remains visible
     await bgItem.click();
     await expect(page.getByText('Background analysis done!')).toBeVisible();
     await expect(page.getByTestId('history-unread-dot')).toHaveCount(0);
     await expect(page.getByTestId('nav-chat-unread-dot')).toHaveCount(0);
 
-    // Re-open sidebar to confirm unread count is now 0
-    await page.getByTitle('会話履歴を開く').click();
+    // Docked sidebar stays open and reflects unread count is now 0
     await expect(sidebar.getByRole('button', { name: /未読 \(0\)/ })).toBeVisible();
     await expect(sidebar.locator('button[data-unread="true"]')).toHaveCount(0);
   });
@@ -281,7 +279,6 @@ test.describe('Unread Completed Conversation Marks', () => {
     await expect(page.getByTestId('history-unread-dot')).toHaveCount(0);
     await expect(page.getByTestId('nav-chat-unread-dot')).toHaveCount(0);
 
-    await page.getByTitle('会話履歴を開く').click();
     await expect(page.locator('aside').getByRole('button', { name: /未読 \(0\)/ })).toBeVisible();
     await expect(page.locator('aside').locator('button[data-unread="true"]')).toHaveCount(0);
   });
@@ -437,7 +434,6 @@ test.describe('Unread Completed Conversation Marks', () => {
     );
 
     await expect(page.getByTestId('history-unread-dot')).toBeVisible();
-    await page.getByTitle('会話履歴を開く').click();
     const sidebar = page.locator('aside');
 
     // Chronological view shows unread dot on unified local item
@@ -541,7 +537,6 @@ test.describe('Unread Completed Conversation Marks', () => {
     eventsWs!.send(JSON.stringify({ type: 'session.status', payload: { session_id: 'sess-1', status: 'completed' } }));
     eventsWs!.send(JSON.stringify({ type: 'session.status', payload: { session_id: 'sess-2', status: 'failed' } }));
 
-    await page.getByTitle('会話履歴を開く').click();
     const sidebar = page.locator('aside');
     await expect(sidebar.getByRole('button', { name: /未読 \(2\)/ })).toBeVisible();
     await expect(sidebar.locator('button[data-unread="true"]')).toHaveCount(2);

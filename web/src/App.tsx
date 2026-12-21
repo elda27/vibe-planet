@@ -52,6 +52,7 @@ import {
   sanitizeNotificationURL,
   showFallbackBrowserNotification,
 } from './utils/notifications';
+import { useIsWideLandscape } from './utils/mediaQuery';
 import { ScrollDirection, ScrollDirectionTracker } from './utils/scrollDirection';
 import {
   UnreadConversationMap,
@@ -162,7 +163,10 @@ export function App() {
   const [view, setView] = useState<View>(initialRoute.view);
   const [chatSelection, setChatSelection] = useState<ChatSelection>(initialRoute.chatSelection);
   const [settingsTab, setSettingsTab] = useState<SettingsTab>(initialRoute.settingsTab || 'account');
+  const isWideLandscape = useIsWideLandscape();
   const [historyDrawerOpen, setHistoryDrawerOpen] = useState(false);
+  const [desktopHistoryOpen, setDesktopHistoryOpen] = useState(true);
+  const prevHistoryOpenRef = useRef(false);
   const [appBarVisible, setAppBarVisible] = useState(true);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [shellMounted, setShellMounted] = useState(initialRoute.view === 'shell');
@@ -1510,21 +1514,47 @@ export function App() {
     recordSessionReadNow,
   ]);
 
-  // Silently refresh conversation status & local CLI history when history drawer opens
+  const isHistorySidebarOpen = isWideLandscape ? desktopHistoryOpen : historyDrawerOpen;
+  const isOverlayDrawerOpen = !isWideLandscape && historyDrawerOpen;
+
+  const handleHistorySidebarOpenChange = useCallback(
+    (open: boolean) => {
+      if (isWideLandscape) {
+        setDesktopHistoryOpen(open);
+      } else {
+        setHistoryDrawerOpen(open);
+      }
+    },
+    [isWideLandscape]
+  );
+
+  // Reset overlay drawer state when crossing into wide landscape so resizing back to narrow starts cleanly closed
   useEffect(() => {
-    if (!user || !historyDrawerOpen) return;
-    loadSessionsOnly();
-    loadLocalHistory(true);
-  }, [user, historyDrawerOpen, loadSessionsOnly, loadLocalHistory]);
+    if (isWideLandscape) {
+      setHistoryDrawerOpen(false);
+    }
+  }, [isWideLandscape]);
+
+  // Silently refresh conversation status & local CLI history when history panel transitions from closed -> open
+  useEffect(() => {
+    const isVisible = Boolean(user) && view === 'chat' && isHistorySidebarOpen;
+    const wasVisible = prevHistoryOpenRef.current;
+    prevHistoryOpenRef.current = isVisible;
+    if (!isVisible || wasVisible) return;
+    if (!isWideLandscape || sessionsHydratedRef.current) {
+      loadSessionsOnly();
+      loadLocalHistory(true);
+    }
+  }, [user, view, isHistorySidebarOpen, isWideLandscape, loadSessionsOnly, loadLocalHistory]);
 
   // Lightweight background sync so local CLI conversations & fallback WS disconnects stay live without reloading the UI
   useEffect(() => {
     if (!user) return;
-    const intervalMs = !wsConnected ? 4000 : historyDrawerOpen ? 5000 : view === 'chat' ? 15000 : 30000;
+    const intervalMs = !wsConnected ? 4000 : isOverlayDrawerOpen ? 5000 : view === 'chat' ? 15000 : 30000;
     const timer = window.setInterval(() => {
       if (document.visibilityState === 'hidden') return;
       loadSessionsOnly();
-      if (view === 'chat' || historyDrawerOpen) {
+      if (view === 'chat' || isOverlayDrawerOpen) {
         loadLocalHistory(true);
       }
       if (!wsConnected) {
@@ -1532,7 +1562,7 @@ export function App() {
       }
     }, intervalMs);
     return () => window.clearInterval(timer);
-  }, [user, wsConnected, historyDrawerOpen, view, loadSessionsOnly, loadLocalHistory]);
+  }, [user, wsConnected, isOverlayDrawerOpen, view, loadSessionsOnly, loadLocalHistory]);
 
   // Global Cmd/Ctrl+K shortcut (preserve Ctrl+K inside xterm terminals for shell kill-to-end-of-line)
   useEffect(() => {
@@ -1642,7 +1672,8 @@ export function App() {
   const totalConversations = sessions.length + localSessions.length;
 
   const isFixedViewportView = view === 'chat' || view === 'shell';
-  const showAppBar = (appBarVisible || historyDrawerOpen) && !(view === 'shell' && shellFullscreen);
+  const isChatHistoryVisible = view === 'chat' && isHistorySidebarOpen;
+  const showAppBar = (appBarVisible || isOverlayDrawerOpen) && !(view === 'shell' && shellFullscreen);
 
   return (
     <div
@@ -1667,17 +1698,39 @@ export function App() {
         }`}
       >
         <div className="flex items-center gap-1.5 sm:gap-3 min-w-0 flex-1">
-          {/* Conversation History Drawer Toggle right inside App Bar */}
+          {/* Conversation History Toggle right inside App Bar */}
           <button
             type="button"
+            data-testid="history-toggle-button"
+            aria-expanded={isChatHistoryVisible}
             onClick={() => {
               if (view !== 'chat') {
                 navigateTo('chat', chatSelection);
+                if (isWideLandscape) {
+                  setDesktopHistoryOpen(true);
+                } else {
+                  setHistoryDrawerOpen(true);
+                }
+                return;
               }
-              setHistoryDrawerOpen((v) => !v);
+              if (isWideLandscape) {
+                setDesktopHistoryOpen((v) => !v);
+              } else {
+                setHistoryDrawerOpen((v) => !v);
+              }
             }}
-            className="relative inline-flex items-center gap-1.5 px-2 sm:px-2.5 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-800 text-xs text-slate-200 transition shrink-0"
-            title="会話履歴を開く"
+            className={`relative inline-flex items-center gap-1.5 px-2 sm:px-2.5 py-1.5 rounded-lg border text-xs transition shrink-0 ${
+              isChatHistoryVisible
+                ? 'bg-indigo-600/15 hover:bg-indigo-600/25 border-indigo-500/40 text-indigo-100'
+                : 'bg-slate-900 hover:bg-slate-800 border-slate-800 text-slate-200'
+            }`}
+            title={
+              isChatHistoryVisible
+                ? isWideLandscape
+                  ? '会話履歴を折りたたむ'
+                  : '会話履歴を閉じる'
+                : '会話履歴を開く'
+            }
           >
             <PanelLeft className="w-4 h-4 text-indigo-400" />
             <span className="hidden xs:inline sm:inline">履歴</span>
@@ -1844,8 +1897,9 @@ export function App() {
             onSelect={(sel) => navigateTo('chat', sel)}
             launchProject={chatProjectLaunchRequest}
             onConsumeLaunchProject={() => setChatProjectLaunchRequest(null)}
-            sidebarOpen={historyDrawerOpen}
-            onSidebarOpenChange={setHistoryDrawerOpen}
+            sidebarOpen={isHistorySidebarOpen}
+            sidebarDocked={isWideLandscape}
+            onSidebarOpenChange={handleHistorySidebarOpenChange}
             onScrollDirection={handleChatScrollDirection}
             onGoBack={() => {
               if (typeof window !== 'undefined' && window.history.length > 1) {

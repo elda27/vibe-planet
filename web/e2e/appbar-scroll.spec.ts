@@ -296,7 +296,6 @@ test.describe('Conversation title stability on send', () => {
     await page.route('**/api/v1/sessions', (route) => route.fulfill({ json: { sessions: [active, older] } }));
     await page.route('**/api/v1/local-history**', (route) => route.fulfill({ json: { sessions: [local] } }));
     await page.goto('/#chat/s/sess-scroll-1');
-    await page.getByTitle('会話履歴を開く').click();
     const history = page.getByRole('complementary');
     await expect(history.getByText(local.branch)).toBeInViewport();
     const nextTitle = history.getByText(older.title);

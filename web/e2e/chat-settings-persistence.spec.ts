@@ -275,8 +275,11 @@ async function selectModelAndEffort(page: Page, modelName: string, effortName: s
 }
 
 async function openNewChatFromHistory(page: Page) {
-  await page.getByTitle('会話履歴を開く').click();
-  await page.getByRole('button', { name: 'New Chat' }).click();
+  const newChatBtn = page.getByRole('button', { name: 'New Chat' });
+  if (!(await newChatBtn.isVisible())) {
+    await page.getByTestId('history-toggle-button').click();
+  }
+  await newChatBtn.click();
 }
 
 test.describe('Chat Settings Persistence', () => {

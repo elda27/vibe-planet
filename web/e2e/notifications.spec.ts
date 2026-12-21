@@ -984,7 +984,6 @@ test('marks unread session notifications read when clicking "すべて既読" in
   await page.goto('/#chat');
   await expect(page.getByTestId('notification-unread-badge')).toHaveText('2');
 
-  await page.getByTitle('会話履歴を開く').click();
   await page.getByTitle('未読マークをすべて既読にする').click();
 
   await expect(page.getByTestId('notification-unread-badge')).toHaveText('1');
