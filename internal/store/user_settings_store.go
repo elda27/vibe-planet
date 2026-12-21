@@ -104,6 +104,136 @@ type userSettingsEnvelope struct {
 	Review        *UserReviewSettings       `json:"review,omitempty"`
 	Notifications *UserNotificationSettings `json:"notifications,omitempty"`
 	Worktree      *UserWorktreeSettings     `json:"worktree,omitempty"`
+	Models        *UserModelSettings        `json:"models,omitempty"`
+}
+
+const (
+	ModelFilterModeAll       = "all"
+	ModelFilterModeAllowlist = "allowlist"
+	ModelFilterModeDenylist  = "denylist"
+)
+
+// ProviderModelFilter defines per-provider model visibility filtering preferences.
+type ProviderModelFilter struct {
+	Mode            string   `json:"mode"`
+	AllowedModels   []string `json:"allowed_models,omitempty"`
+	HiddenModels    []string `json:"hidden_models,omitempty"`
+	IncludePatterns []string `json:"include_patterns,omitempty"`
+	ExcludePatterns []string `json:"exclude_patterns,omitempty"`
+}
+
+// UserModelSettings holds per-user model display filtering rules keyed by normalized provider ID.
+type UserModelSettings struct {
+	Providers map[string]ProviderModelFilter `json:"providers"`
+}
+
+func DefaultUserModelSettings() UserModelSettings {
+	return UserModelSettings{
+		Providers: map[string]ProviderModelFilter{},
+	}
+}
+
+func normalizeModelProviderKey(raw string) string {
+	key := strings.ToLower(strings.TrimSpace(raw))
+	switch key {
+	case "antigravity":
+		return "agy"
+	case "claude-code":
+		return "claude"
+	case "github-copilot":
+		return "copilot"
+	case "", "shell":
+		return ""
+	}
+	if len(key) > 32 {
+		return ""
+	}
+	for i := 0; i < len(key); i++ {
+		c := key[i]
+		isLower := c >= 'a' && c <= 'z'
+		isDigit := c >= '0' && c <= '9'
+		if !isLower && !isDigit && c != '-' && c != '_' {
+			return ""
+		}
+	}
+	return key
+}
+
+func cleanModelFilterList(items []string, maxCount int) []string {
+	if len(items) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(items))
+	seen := make(map[string]bool, len(items))
+	for _, raw := range items {
+		s := strings.TrimSpace(raw)
+		if s == "" || len(s) > 128 {
+			continue
+		}
+		invalid := false
+		for i := 0; i < len(s); i++ {
+			if s[i] < 0x20 || s[i] == 0x7f {
+				invalid = true
+				break
+			}
+		}
+		if invalid {
+			continue
+		}
+		lk := strings.ToLower(s)
+		if seen[lk] {
+			continue
+		}
+		seen[lk] = true
+		out = append(out, s)
+		if len(out) >= maxCount {
+			break
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func NormalizeUserModelSettings(in UserModelSettings) UserModelSettings {
+	out := UserModelSettings{
+		Providers: map[string]ProviderModelFilter{},
+	}
+	if len(in.Providers) == 0 {
+		return out
+	}
+	for rawProvider, rawFilter := range in.Providers {
+		provider := normalizeModelProviderKey(rawProvider)
+		if provider == "" {
+			continue
+		}
+		mode := strings.ToLower(strings.TrimSpace(rawFilter.Mode))
+		switch mode {
+		case ModelFilterModeAll, ModelFilterModeAllowlist, ModelFilterModeDenylist:
+		default:
+			mode = ModelFilterModeAll
+		}
+		norm := ProviderModelFilter{
+			Mode:            mode,
+			AllowedModels:   cleanModelFilterList(rawFilter.AllowedModels, 200),
+			HiddenModels:    cleanModelFilterList(rawFilter.HiddenModels, 200),
+			IncludePatterns: cleanModelFilterList(rawFilter.IncludePatterns, 100),
+			ExcludePatterns: cleanModelFilterList(rawFilter.ExcludePatterns, 100),
+		}
+		if norm.Mode == ModelFilterModeAll &&
+			len(norm.AllowedModels) == 0 &&
+			len(norm.HiddenModels) == 0 &&
+			len(norm.IncludePatterns) == 0 &&
+			len(norm.ExcludePatterns) == 0 {
+			continue
+		}
+		if _, exists := out.Providers[provider]; !exists && len(out.Providers) >= 16 {
+			continue
+		}
+		out.Providers[provider] = norm
+	}
+	return out
 }
 
 func DefaultUserReviewSettings() UserReviewSettings {
@@ -314,6 +444,35 @@ func (s *Store) PutUserWorktreeSettings(ctx context.Context, userID string, sett
 			return err
 		}
 		env.Worktree = &normalized
+		return s.saveUserSettingsEnvelopeTx(ctx, tx, userID, env)
+	})
+}
+
+func (s *Store) GetUserModelSettings(ctx context.Context, userID string) (UserModelSettings, error) {
+	def := DefaultUserModelSettings()
+	var env userSettingsEnvelope
+	err := s.WithUserTx(ctx, userID, func(tx pgx.Tx) error {
+		var loadErr error
+		env, loadErr = s.loadUserSettingsEnvelopeTx(ctx, tx, userID)
+		return loadErr
+	})
+	if err != nil {
+		return def, err
+	}
+	if env.Models == nil {
+		return def, nil
+	}
+	return NormalizeUserModelSettings(*env.Models), nil
+}
+
+func (s *Store) PutUserModelSettings(ctx context.Context, userID string, settings UserModelSettings) error {
+	normalized := NormalizeUserModelSettings(settings)
+	return s.WithUserTx(ctx, userID, func(tx pgx.Tx) error {
+		env, err := s.loadUserSettingsEnvelopeTx(ctx, tx, userID)
+		if err != nil {
+			return err
+		}
+		env.Models = &normalized
 		return s.saveUserSettingsEnvelopeTx(ctx, tx, userID, env)
 	})
 }

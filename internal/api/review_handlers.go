@@ -17,6 +17,8 @@ type userSettingsStore interface {
 	PutUserReviewSettings(ctx context.Context, userID string, settings store.UserReviewSettings) error
 	GetUserWorktreeSettings(ctx context.Context, userID string) (store.UserWorktreeSettings, error)
 	PutUserWorktreeSettings(ctx context.Context, userID string, settings store.UserWorktreeSettings) error
+	GetUserModelSettings(ctx context.Context, userID string) (store.UserModelSettings, error)
+	PutUserModelSettings(ctx context.Context, userID string, settings store.UserModelSettings) error
 }
 
 type agentRPCCaller interface {
@@ -28,6 +30,13 @@ func (s *Server) getUserReviewSettings(ctx context.Context, userID string) (stor
 		return store.DefaultUserReviewSettings(), nil
 	}
 	return s.userSettings.GetUserReviewSettings(ctx, userID)
+}
+
+func (s *Server) getUserModelSettings(ctx context.Context, userID string) (store.UserModelSettings, error) {
+	if s.userSettings == nil {
+		return store.DefaultUserModelSettings(), nil
+	}
+	return s.userSettings.GetUserModelSettings(ctx, userID)
 }
 
 func (s *Server) callAgentRPC(ctx context.Context, userID, agentID, method string, params any, out any) error {
@@ -52,9 +61,15 @@ func (s *Server) handleGetUserSettings(w http.ResponseWriter, r *http.Request) {
 		handleStoreErr(w, err)
 		return
 	}
+	modelsCfg, err := s.getUserModelSettings(r.Context(), p.User.ID)
+	if err != nil {
+		handleStoreErr(w, err)
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"review":   reviewCfg,
 		"worktree": worktreeCfg,
+		"models":   modelsCfg,
 		"presets":  reviewfilter.DefaultPresets(),
 	})
 }
@@ -64,9 +79,10 @@ func (s *Server) handleUpdateUserSettings(w http.ResponseWriter, r *http.Request
 	var req struct {
 		Review   *store.UserReviewSettings   `json:"review"`
 		Worktree *store.UserWorktreeSettings `json:"worktree"`
+		Models   *store.UserModelSettings    `json:"models"`
 	}
-	if !readJSON(w, r, &req) || (req.Review == nil && req.Worktree == nil) {
-		writeError(w, http.StatusBadRequest, "review or worktree settings payload is required")
+	if !readJSON(w, r, &req) || (req.Review == nil && req.Worktree == nil && req.Models == nil) {
+		writeError(w, http.StatusBadRequest, "review, worktree, or models settings payload is required")
 		return
 	}
 
@@ -76,6 +92,11 @@ func (s *Server) handleUpdateUserSettings(w http.ResponseWriter, r *http.Request
 		return
 	}
 	worktreeCfg, err := s.getUserWorktreeSettings(r.Context(), p.User.ID)
+	if err != nil {
+		handleStoreErr(w, err)
+		return
+	}
+	modelsCfg, err := s.getUserModelSettings(r.Context(), p.User.ID)
 	if err != nil {
 		handleStoreErr(w, err)
 		return
@@ -106,12 +127,23 @@ func (s *Server) handleUpdateUserSettings(w http.ResponseWriter, r *http.Request
 		auditMeta["worktree_location_mode"] = worktreeCfg.LocationMode
 		auditMeta["worktree_merge_strategy"] = worktreeCfg.DefaultMergeStrategy
 	}
+	if req.Models != nil {
+		modelsCfg = store.NormalizeUserModelSettings(*req.Models)
+		if s.userSettings != nil {
+			if err := s.userSettings.PutUserModelSettings(r.Context(), p.User.ID, modelsCfg); err != nil {
+				handleStoreErr(w, err)
+				return
+			}
+		}
+		auditMeta["models_providers_configured"] = len(modelsCfg.Providers)
+	}
 	if s.store != nil {
 		s.store.RecordAudit(r.Context(), p.User.ID, "user", "settings.user.update", "user_settings", p.User.ID, s.clientIP(r), auditMeta)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"review":   reviewCfg,
 		"worktree": worktreeCfg,
+		"models":   modelsCfg,
 		"presets":  reviewfilter.DefaultPresets(),
 	})
 }

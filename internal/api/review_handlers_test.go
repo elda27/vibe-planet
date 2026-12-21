@@ -16,12 +16,14 @@ import (
 type fakeUserSettingsStore struct {
 	byUser         map[string]store.UserReviewSettings
 	worktreeByUser map[string]store.UserWorktreeSettings
+	modelsByUser   map[string]store.UserModelSettings
 }
 
 func newFakeUserSettingsStore() *fakeUserSettingsStore {
 	return &fakeUserSettingsStore{
 		byUser:         map[string]store.UserReviewSettings{},
 		worktreeByUser: map[string]store.UserWorktreeSettings{},
+		modelsByUser:   map[string]store.UserModelSettings{},
 	}
 }
 
@@ -48,6 +50,19 @@ func (f *fakeUserSettingsStore) GetUserWorktreeSettings(_ context.Context, userI
 
 func (f *fakeUserSettingsStore) PutUserWorktreeSettings(_ context.Context, userID string, settings store.UserWorktreeSettings) error {
 	f.worktreeByUser[userID] = settings
+	return nil
+}
+
+func (f *fakeUserSettingsStore) GetUserModelSettings(_ context.Context, userID string) (store.UserModelSettings, error) {
+	v, ok := f.modelsByUser[userID]
+	if !ok {
+		return store.DefaultUserModelSettings(), nil
+	}
+	return v, nil
+}
+
+func (f *fakeUserSettingsStore) PutUserModelSettings(_ context.Context, userID string, settings store.UserModelSettings) error {
+	f.modelsByUser[userID] = settings
 	return nil
 }
 
