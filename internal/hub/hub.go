@@ -60,9 +60,10 @@ type Hub struct {
 	popChallenges map[string]popChallenge
 	popTickets    map[string]popTicket
 
-	hookMu           sync.RWMutex
-	onTaskTransition func(userID string, before, after store.Task)
-	onSessionNotify  func(ev SessionNotificationEvent)
+	hookMu             sync.RWMutex
+	onTaskTransition   func(userID string, before, after store.Task)
+	onSessionNotify    func(ev SessionNotificationEvent)
+	onSessionCompleted func(userID string, sess store.AgentSession)
 }
 
 // SessionNotificationEvent describes a user-notifiable agent session milestone
@@ -110,6 +111,21 @@ func (h *Hub) SetSessionNotificationCallback(fn func(ev SessionNotificationEvent
 	h.hookMu.Lock()
 	h.onSessionNotify = fn
 	h.hookMu.Unlock()
+}
+
+func (h *Hub) SetSessionCompletedCallback(fn func(userID string, sess store.AgentSession)) {
+	h.hookMu.Lock()
+	h.onSessionCompleted = fn
+	h.hookMu.Unlock()
+}
+
+func (h *Hub) emitSessionCompleted(userID string, sess store.AgentSession) {
+	h.hookMu.RLock()
+	fn := h.onSessionCompleted
+	h.hookMu.RUnlock()
+	if fn != nil {
+		go fn(userID, sess)
+	}
 }
 
 func (h *Hub) emitSessionNotification(ev SessionNotificationEvent) {
@@ -477,6 +493,9 @@ func (h *Hub) handleSessionEvent(ident vpcrypto.AgentIdentity, raw json.RawMessa
 					Kind:    "session.completed",
 					Detail:  extractSessionPayloadNote(f.Payload, ""),
 				})
+				if strings.TrimSpace(sess.KanbanWorkspaceID) != "" {
+					h.emitSessionCompleted(ident.UserID, sess)
+				}
 			}
 		case "failed":
 			if prevStatus != "failed" {

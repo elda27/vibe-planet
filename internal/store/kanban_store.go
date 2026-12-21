@@ -142,6 +142,48 @@ type KanbanWorkspaceSyncState struct {
 	Repos         []KanbanRepoSyncStatus `json:"repos,omitempty"`
 }
 
+type KanbanScheduleTask struct {
+	ID                string `json:"id"`
+	Name              string `json:"name"`
+	Description       string `json:"description,omitempty"`
+	Category          string `json:"category,omitempty"` // "vulnerability" | "status_monitor" | "ops_health" | "custom"
+	Enabled           bool   `json:"enabled"`
+	IsDefault         bool   `json:"is_default,omitempty"`
+	CronExpr          string `json:"cron_expr"`
+	Timezone          string `json:"timezone,omitempty"`       // IANA timezone, default "Asia/Tokyo"
+	ExecutionMode     string `json:"execution_mode,omitempty"` // "workspace" | "per_project"
+	Provider          string `json:"provider,omitempty"`       // "" (inherit) | "claude" | "codex" | "agy" | "opencode" | "copilot" | "shell"
+	Model             string `json:"model,omitempty"`
+	ReasoningEffort   string `json:"reasoning_effort,omitempty"`
+	AgentID           string `json:"agent_id,omitempty"`
+	ProjectID         string `json:"project_id,omitempty"`
+	Prompt            string `json:"prompt"`
+	RequirePermission bool   `json:"require_permission,omitempty"`
+	CreateWorktree    bool   `json:"create_worktree,omitempty"`
+	CooldownSec       int    `json:"cooldown_sec,omitempty"`
+}
+
+type KanbanScheduleRun struct {
+	ID            string     `json:"id"`
+	OwnerUserID   string     `json:"owner_user_id"`
+	WorkspaceID   string     `json:"workspace_id"`
+	WorkspaceName string     `json:"workspace_name"`
+	ScheduleID    string     `json:"schedule_id"`
+	ScheduleName  string     `json:"schedule_name"`
+	ProjectID     string     `json:"project_id,omitempty"`
+	ProjectName   string     `json:"project_name,omitempty"`
+	Trigger       string     `json:"trigger"` // "cron" | "manual"
+	ScheduledFor  *time.Time `json:"scheduled_for,omitempty"`
+	Status        string     `json:"status"` // "running" | "succeeded" | "failed" | "skipped"
+	SessionID     string     `json:"session_id,omitempty"`
+	AgentID       string     `json:"agent_id,omitempty"`
+	Provider      string     `json:"provider,omitempty"`
+	Summary       string     `json:"summary,omitempty"`
+	ErrorMessage  string     `json:"error_message,omitempty"`
+	CreatedAt     time.Time  `json:"created_at"`
+	FinishedAt    *time.Time `json:"finished_at,omitempty"`
+}
+
 func NormalizeKanbanDefaultSort(raw string) string {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "priority":
@@ -153,26 +195,37 @@ func NormalizeKanbanDefaultSort(raw string) string {
 	}
 }
 
+type KanbanWorkspaceModelChoice struct {
+	Provider        string `json:"provider"`
+	Model           string `json:"model,omitempty"`
+	ReasoningEffort string `json:"reasoning_effort,omitempty"`
+	Label           string `json:"label,omitempty"`
+}
+
 type KanbanWorkspace struct {
-	ID                string                   `json:"id"`
-	OwnerUserID       string                   `json:"owner_user_id"`
-	ProjectID         string                   `json:"project_id,omitempty"`
-	ProjectIDs        []string                 `json:"project_ids,omitempty"`
-	ProjectCEL        string                   `json:"project_cel"`
-	MatchedProjectIDs []string                 `json:"matched_project_ids,omitempty"`
-	Name              string                   `json:"name"`
-	Description       string                   `json:"description"`
-	GitHubRepo        string                   `json:"github_repo,omitempty"`
-	FilterCEL         string                   `json:"filter_cel"`
-	GroupByParent     bool                     `json:"group_by_parent"`
-	DefaultSort       string                   `json:"default_sort,omitempty"`
-	Columns           []KanbanColumnConfig     `json:"columns"`
-	LabelCatalog      []KanbanLabelDef         `json:"label_catalog,omitempty"`
-	SkillConfig       KanbanSkillConfig        `json:"skill_config"`
-	SyncState         KanbanWorkspaceSyncState `json:"sync_state"`
-	Position          int                      `json:"position"`
-	CreatedAt         time.Time                `json:"created_at"`
-	UpdatedAt         time.Time                `json:"updated_at"`
+	ID                string                       `json:"id"`
+	OwnerUserID       string                       `json:"owner_user_id"`
+	ProjectID         string                       `json:"project_id,omitempty"`
+	ProjectIDs        []string                     `json:"project_ids,omitempty"`
+	ProjectCEL        string                       `json:"project_cel"`
+	MatchedProjectIDs []string                     `json:"matched_project_ids,omitempty"`
+	Name              string                       `json:"name"`
+	Description       string                       `json:"description"`
+	GitHubRepo        string                       `json:"github_repo,omitempty"`
+	FilterCEL         string                       `json:"filter_cel"`
+	GroupByParent     bool                         `json:"group_by_parent"`
+	DefaultSort       string                       `json:"default_sort,omitempty"`
+	Columns           []KanbanColumnConfig         `json:"columns"`
+	LabelCatalog      []KanbanLabelDef             `json:"label_catalog,omitempty"`
+	SkillConfig       KanbanSkillConfig            `json:"skill_config"`
+	SyncState         KanbanWorkspaceSyncState     `json:"sync_state"`
+	Schedules         []KanbanScheduleTask         `json:"schedules"`
+	SchedulesSeeded   bool                         `json:"schedules_seeded"`
+	AllowedModels     []KanbanWorkspaceModelChoice `json:"allowed_models"`
+	ChatSessionID     string                       `json:"chat_session_id,omitempty"`
+	Position          int                          `json:"position"`
+	CreatedAt         time.Time                    `json:"created_at"`
+	UpdatedAt         time.Time                    `json:"updated_at"`
 }
 
 type TaskAttempt struct {
@@ -438,13 +491,35 @@ func (s *Store) DeleteTask(ctx context.Context, userID, taskID string) error {
 	})
 }
 
-// Kanban Workspaces (Saved board views with CEL filter, column config, label catalog, skill config, and parent-issue aggregation)
+// Kanban Workspaces (Saved board views with CEL filter, column config, label catalog, skill config, schedules, allowed models, and parent-issue aggregation)
+
+const kanbanWorkspaceSelectCols = `id, owner_user_id, project_id, project_ids, project_cel, name, description, github_repo, filter_cel, group_by_parent, default_sort, columns, label_catalog, skill_config, sync_state, schedules, schedules_seeded, allowed_models, chat_session_id, position, created_at, updated_at`
+
+func scanKanbanWorkspace(row pgx.Row, kw *KanbanWorkspace) error {
+	var rawCols, rawLabels, rawSkill, rawSync, rawSchedules, rawAllowedModels []byte
+	if err := row.Scan(
+		&kw.ID, &kw.OwnerUserID, &kw.ProjectID, &kw.ProjectIDs, &kw.ProjectCEL,
+		&kw.Name, &kw.Description, &kw.GitHubRepo, &kw.FilterCEL, &kw.GroupByParent,
+		&kw.DefaultSort, &rawCols, &rawLabels, &rawSkill, &rawSync, &rawSchedules,
+		&kw.SchedulesSeeded, &rawAllowedModels, &kw.ChatSessionID,
+		&kw.Position, &kw.CreatedAt, &kw.UpdatedAt,
+	); err != nil {
+		return err
+	}
+	kw.Columns = decodeKanbanColumns(rawCols)
+	kw.LabelCatalog = decodeKanbanLabelCatalog(rawLabels)
+	kw.SkillConfig = decodeKanbanSkillConfig(rawSkill)
+	kw.SyncState = decodeKanbanSyncState(rawSync)
+	kw.Schedules = decodeKanbanSchedules(rawSchedules)
+	kw.AllowedModels = decodeKanbanAllowedModels(rawAllowedModels)
+	return nil
+}
 
 func (s *Store) ListKanbanWorkspaces(ctx context.Context, userID string) ([]KanbanWorkspace, error) {
 	out := []KanbanWorkspace{}
 	err := s.WithUserTx(ctx, userID, func(tx pgx.Tx) error {
 		rows, err := tx.Query(ctx, `
-			SELECT id, owner_user_id, project_id, project_ids, project_cel, name, description, github_repo, filter_cel, group_by_parent, default_sort, columns, label_catalog, skill_config, sync_state, position, created_at, updated_at
+			SELECT `+kanbanWorkspaceSelectCols+`
 			FROM kanban_workspaces
 			WHERE owner_user_id = $1
 			ORDER BY position ASC, created_at ASC
@@ -455,14 +530,9 @@ func (s *Store) ListKanbanWorkspaces(ctx context.Context, userID string) ([]Kanb
 		defer rows.Close()
 		for rows.Next() {
 			var kw KanbanWorkspace
-			var rawCols, rawLabels, rawSkill, rawSync []byte
-			if err := rows.Scan(&kw.ID, &kw.OwnerUserID, &kw.ProjectID, &kw.ProjectIDs, &kw.ProjectCEL, &kw.Name, &kw.Description, &kw.GitHubRepo, &kw.FilterCEL, &kw.GroupByParent, &kw.DefaultSort, &rawCols, &rawLabels, &rawSkill, &rawSync, &kw.Position, &kw.CreatedAt, &kw.UpdatedAt); err != nil {
+			if err := scanKanbanWorkspace(rows, &kw); err != nil {
 				return err
 			}
-			kw.Columns = decodeKanbanColumns(rawCols)
-			kw.LabelCatalog = decodeKanbanLabelCatalog(rawLabels)
-			kw.SkillConfig = decodeKanbanSkillConfig(rawSkill)
-			kw.SyncState = decodeKanbanSyncState(rawSync)
 			out = append(out, kw)
 		}
 		return rows.Err()
@@ -472,24 +542,17 @@ func (s *Store) ListKanbanWorkspaces(ctx context.Context, userID string) ([]Kanb
 
 func (s *Store) GetKanbanWorkspace(ctx context.Context, userID, workspaceID string) (KanbanWorkspace, error) {
 	var kw KanbanWorkspace
-	var rawCols, rawLabels, rawSkill, rawSync []byte
 	err := s.WithUserTx(ctx, userID, func(tx pgx.Tx) error {
-		err := tx.QueryRow(ctx, `
-			SELECT id, owner_user_id, project_id, project_ids, project_cel, name, description, github_repo, filter_cel, group_by_parent, default_sort, columns, label_catalog, skill_config, sync_state, position, created_at, updated_at
+		err := scanKanbanWorkspace(tx.QueryRow(ctx, `
+			SELECT `+kanbanWorkspaceSelectCols+`
 			FROM kanban_workspaces
 			WHERE id = $1 AND owner_user_id = $2
-		`, workspaceID, userID).Scan(&kw.ID, &kw.OwnerUserID, &kw.ProjectID, &kw.ProjectIDs, &kw.ProjectCEL, &kw.Name, &kw.Description, &kw.GitHubRepo, &kw.FilterCEL, &kw.GroupByParent, &kw.DefaultSort, &rawCols, &rawLabels, &rawSkill, &rawSync, &kw.Position, &kw.CreatedAt, &kw.UpdatedAt)
+		`, workspaceID, userID), &kw)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrNotFound
 		}
 		return err
 	})
-	if err == nil {
-		kw.Columns = decodeKanbanColumns(rawCols)
-		kw.LabelCatalog = decodeKanbanLabelCatalog(rawLabels)
-		kw.SkillConfig = decodeKanbanSkillConfig(rawSkill)
-		kw.SyncState = decodeKanbanSyncState(rawSync)
-	}
 	return kw, err
 }
 
@@ -507,6 +570,12 @@ func (s *Store) CreateKanbanWorkspace(ctx context.Context, userID string, kw Kan
 	if kw.LabelCatalog == nil {
 		kw.LabelCatalog = []KanbanLabelDef{}
 	}
+	if kw.Schedules == nil {
+		kw.Schedules = []KanbanScheduleTask{}
+	}
+	if kw.AllowedModels == nil {
+		kw.AllowedModels = []KanbanWorkspaceModelChoice{}
+	}
 	rawCols, err := json.Marshal(kw.Columns)
 	if err != nil {
 		return KanbanWorkspace{}, err
@@ -520,6 +589,14 @@ func (s *Store) CreateKanbanWorkspace(ctx context.Context, userID string, kw Kan
 		return KanbanWorkspace{}, err
 	}
 	rawSync, err := json.Marshal(kw.SyncState)
+	if err != nil {
+		return KanbanWorkspace{}, err
+	}
+	rawSchedules, err := json.Marshal(kw.Schedules)
+	if err != nil {
+		return KanbanWorkspace{}, err
+	}
+	rawAllowedModels, err := json.Marshal(kw.AllowedModels)
 	if err != nil {
 		return KanbanWorkspace{}, err
 	}
@@ -538,10 +615,10 @@ func (s *Store) CreateKanbanWorkspace(ctx context.Context, userID string, kw Kan
 		_ = tx.QueryRow(ctx, `SELECT COALESCE(MAX(position), -1) FROM kanban_workspaces WHERE owner_user_id = $1`, userID).Scan(&maxPos)
 		kw.Position = maxPos + 1
 		return tx.QueryRow(ctx, `
-			INSERT INTO kanban_workspaces (id, owner_user_id, project_id, project_ids, project_cel, name, description, github_repo, filter_cel, group_by_parent, default_sort, columns, label_catalog, skill_config, sync_state, position)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+			INSERT INTO kanban_workspaces (id, owner_user_id, project_id, project_ids, project_cel, name, description, github_repo, filter_cel, group_by_parent, default_sort, columns, label_catalog, skill_config, sync_state, schedules, schedules_seeded, allowed_models, chat_session_id, position)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)
 			RETURNING created_at, updated_at
-		`, kw.ID, userID, kw.ProjectID, kw.ProjectIDs, kw.ProjectCEL, kw.Name, kw.Description, kw.GitHubRepo, kw.FilterCEL, kw.GroupByParent, kw.DefaultSort, rawCols, rawLabels, rawSkill, rawSync, kw.Position).
+		`, kw.ID, userID, kw.ProjectID, kw.ProjectIDs, kw.ProjectCEL, kw.Name, kw.Description, kw.GitHubRepo, kw.FilterCEL, kw.GroupByParent, kw.DefaultSort, rawCols, rawLabels, rawSkill, rawSync, rawSchedules, kw.SchedulesSeeded, rawAllowedModels, kw.ChatSessionID, kw.Position).
 			Scan(&kw.CreatedAt, &kw.UpdatedAt)
 	})
 	return kw, err
@@ -559,6 +636,12 @@ func (s *Store) UpdateKanbanWorkspace(ctx context.Context, userID string, kw Kan
 	if kw.LabelCatalog == nil {
 		kw.LabelCatalog = []KanbanLabelDef{}
 	}
+	if kw.Schedules == nil {
+		kw.Schedules = []KanbanScheduleTask{}
+	}
+	if kw.AllowedModels == nil {
+		kw.AllowedModels = []KanbanWorkspaceModelChoice{}
+	}
 	rawCols, err := json.Marshal(kw.Columns)
 	if err != nil {
 		return KanbanWorkspace{}, err
@@ -572,6 +655,14 @@ func (s *Store) UpdateKanbanWorkspace(ctx context.Context, userID string, kw Kan
 		return KanbanWorkspace{}, err
 	}
 	rawSync, err := json.Marshal(kw.SyncState)
+	if err != nil {
+		return KanbanWorkspace{}, err
+	}
+	rawSchedules, err := json.Marshal(kw.Schedules)
+	if err != nil {
+		return KanbanWorkspace{}, err
+	}
+	rawAllowedModels, err := json.Marshal(kw.AllowedModels)
 	if err != nil {
 		return KanbanWorkspace{}, err
 	}
@@ -590,10 +681,11 @@ func (s *Store) UpdateKanbanWorkspace(ctx context.Context, userID string, kw Kan
 			UPDATE kanban_workspaces
 			SET project_id = $3, project_ids = $4, project_cel = $5, name = $6, description = $7, github_repo = $8,
 			    filter_cel = $9, group_by_parent = $10, default_sort = $11, columns = $12, label_catalog = $13,
-			    skill_config = $14, sync_state = $15, position = $16, updated_at = NOW()
+			    skill_config = $14, sync_state = $15, schedules = $16, schedules_seeded = $17,
+			    allowed_models = $18, chat_session_id = $19, position = $20, updated_at = NOW()
 			WHERE id = $1 AND owner_user_id = $2
 			RETURNING created_at, updated_at
-		`, kw.ID, userID, kw.ProjectID, kw.ProjectIDs, kw.ProjectCEL, kw.Name, kw.Description, kw.GitHubRepo, kw.FilterCEL, kw.GroupByParent, kw.DefaultSort, rawCols, rawLabels, rawSkill, rawSync, kw.Position).
+		`, kw.ID, userID, kw.ProjectID, kw.ProjectIDs, kw.ProjectCEL, kw.Name, kw.Description, kw.GitHubRepo, kw.FilterCEL, kw.GroupByParent, kw.DefaultSort, rawCols, rawLabels, rawSkill, rawSync, rawSchedules, kw.SchedulesSeeded, rawAllowedModels, kw.ChatSessionID, kw.Position).
 			Scan(&kw.CreatedAt, &kw.UpdatedAt)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrNotFound
@@ -682,6 +774,28 @@ func decodeKanbanSyncState(raw []byte) KanbanWorkspaceSyncState {
 	var out KanbanWorkspaceSyncState
 	if err := json.Unmarshal(raw, &out); err != nil {
 		return KanbanWorkspaceSyncState{}
+	}
+	return out
+}
+
+func decodeKanbanSchedules(raw []byte) []KanbanScheduleTask {
+	if len(raw) == 0 {
+		return []KanbanScheduleTask{}
+	}
+	var out []KanbanScheduleTask
+	if err := json.Unmarshal(raw, &out); err != nil || out == nil {
+		return []KanbanScheduleTask{}
+	}
+	return out
+}
+
+func decodeKanbanAllowedModels(raw []byte) []KanbanWorkspaceModelChoice {
+	if len(raw) == 0 {
+		return []KanbanWorkspaceModelChoice{}
+	}
+	var out []KanbanWorkspaceModelChoice
+	if err := json.Unmarshal(raw, &out); err != nil || out == nil {
+		return []KanbanWorkspaceModelChoice{}
 	}
 	return out
 }
@@ -916,4 +1030,211 @@ func (s *Store) HasRecentHookRun(ctx context.Context, userID, taskID, workspaceI
 		`, userID, taskID, workspaceID, columnID, hookID, cutoff).Scan(&exists)
 	})
 	return exists, err
+}
+
+// Kanban Workspace Scheduled Task Runs & Startup Backfill
+
+func (s *Store) CreateKanbanScheduleRun(ctx context.Context, userID string, run KanbanScheduleRun) (KanbanScheduleRun, error) {
+	if run.ID == "" {
+		run.ID = uuid.NewString()
+	}
+	run.OwnerUserID = userID
+	if run.Trigger == "" {
+		run.Trigger = "cron"
+	}
+	if run.Status == "" {
+		run.Status = "running"
+	}
+	run.Summary = SanitizeAutomationNote(run.Summary)
+	run.ErrorMessage = SanitizeAutomationNote(run.ErrorMessage)
+	err := s.WithUserTx(ctx, userID, func(tx pgx.Tx) error {
+		if err := ensureOwnedRow(ctx, tx, `SELECT EXISTS (SELECT 1 FROM kanban_workspaces WHERE id = $1 AND owner_user_id = $2)`, run.WorkspaceID, userID); err != nil {
+			return err
+		}
+		return tx.QueryRow(ctx, `
+			INSERT INTO kanban_schedule_runs (
+				id, owner_user_id, workspace_id, workspace_name, schedule_id, schedule_name,
+				project_id, project_name, trigger, scheduled_for, status, session_id, agent_id, provider,
+				summary, error_message, finished_at
+			)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
+			RETURNING created_at
+		`, run.ID, userID, run.WorkspaceID, run.WorkspaceName, run.ScheduleID, run.ScheduleName,
+			run.ProjectID, run.ProjectName, run.Trigger, run.ScheduledFor, run.Status, run.SessionID,
+			run.AgentID, run.Provider, run.Summary, run.ErrorMessage, run.FinishedAt).
+			Scan(&run.CreatedAt)
+	})
+	return run, err
+}
+
+func (s *Store) UpdateKanbanScheduleRun(ctx context.Context, userID string, run KanbanScheduleRun) (KanbanScheduleRun, error) {
+	run.Summary = SanitizeAutomationNote(run.Summary)
+	run.ErrorMessage = SanitizeAutomationNote(run.ErrorMessage)
+	err := s.WithUserTx(ctx, userID, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, `
+			UPDATE kanban_schedule_runs
+			SET status = $3, session_id = $4, agent_id = $5, provider = $6, summary = $7, error_message = $8, finished_at = $9
+			WHERE id = $1 AND owner_user_id = $2
+		`, run.ID, userID, run.Status, run.SessionID, run.AgentID, run.Provider, run.Summary, run.ErrorMessage, run.FinishedAt)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() == 0 {
+			return ErrNotFound
+		}
+		return nil
+	})
+	run.OwnerUserID = userID
+	return run, err
+}
+
+func (s *Store) ListWorkspaceScheduleRuns(ctx context.Context, userID, workspaceID, scheduleID string, limit int) ([]KanbanScheduleRun, error) {
+	if limit <= 0 || limit > 100 {
+		limit = 30
+	}
+	out := []KanbanScheduleRun{}
+	err := s.WithUserTx(ctx, userID, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, `
+			SELECT id, owner_user_id, workspace_id, workspace_name, schedule_id, schedule_name,
+			       project_id, project_name, trigger, scheduled_for, status, session_id, agent_id, provider,
+			       summary, error_message, created_at, finished_at
+			FROM kanban_schedule_runs
+			WHERE owner_user_id = $1
+			  AND workspace_id = $2
+			  AND ($3 = '' OR schedule_id = $3)
+			ORDER BY created_at DESC
+			LIMIT $4
+		`, userID, workspaceID, scheduleID, limit)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var r KanbanScheduleRun
+			if err := rows.Scan(
+				&r.ID, &r.OwnerUserID, &r.WorkspaceID, &r.WorkspaceName, &r.ScheduleID, &r.ScheduleName,
+				&r.ProjectID, &r.ProjectName, &r.Trigger, &r.ScheduledFor, &r.Status, &r.SessionID,
+				&r.AgentID, &r.Provider, &r.Summary, &r.ErrorMessage, &r.CreatedAt, &r.FinishedAt,
+			); err != nil {
+				return err
+			}
+			out = append(out, r)
+		}
+		return rows.Err()
+	})
+	return out, err
+}
+
+func (s *Store) HasScheduleRunForSlot(ctx context.Context, userID, workspaceID, scheduleID string, slot time.Time) (bool, error) {
+	var exists bool
+	err := s.WithUserTx(ctx, userID, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, `
+			SELECT EXISTS(
+				SELECT 1 FROM kanban_schedule_runs
+				WHERE owner_user_id = $1
+				  AND workspace_id = $2
+				  AND schedule_id = $3
+				  AND scheduled_for = $4
+			)
+		`, userID, workspaceID, scheduleID, slot.UTC()).Scan(&exists)
+	})
+	return exists, err
+}
+
+func (s *Store) HasRecentScheduleRun(ctx context.Context, userID, workspaceID, scheduleID string, within time.Duration) (bool, error) {
+	if within <= 0 {
+		return false, nil
+	}
+	cutoff := time.Now().UTC().Add(-within)
+	var exists bool
+	err := s.WithUserTx(ctx, userID, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, `
+			SELECT EXISTS(
+				SELECT 1 FROM kanban_schedule_runs
+				WHERE owner_user_id = $1
+				  AND workspace_id = $2
+				  AND schedule_id = $3
+				  AND status <> 'skipped'
+				  AND created_at >= $4
+			)
+		`, userID, workspaceID, scheduleID, cutoff).Scan(&exists)
+	})
+	return exists, err
+}
+
+// ListEnabledScheduledWorkspaces returns all Kanban workspaces that have at least one enabled schedule.
+// Used exclusively by the server-side scheduler loop; all subsequent execution runs strictly inside per-tenant WithUserTx.
+func (s *Store) ListEnabledScheduledWorkspaces(ctx context.Context) ([]KanbanWorkspace, error) {
+	out := []KanbanWorkspace{}
+	err := s.WithSystemTx(ctx, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, `
+			SELECT `+kanbanWorkspaceSelectCols+`
+			FROM kanban_workspaces
+			WHERE schedules @> '[{"enabled": true}]'::jsonb
+			ORDER BY position ASC, created_at ASC
+		`)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var kw KanbanWorkspace
+			if err := scanKanbanWorkspace(rows, &kw); err != nil {
+				return err
+			}
+			out = append(out, kw)
+		}
+		return rows.Err()
+	})
+	return out, err
+}
+
+// BackfillKanbanWorkspaceSchedules idempotently appends default (disabled) schedules to existing
+// workspaces whose schedules_seeded flag is still false.
+func (s *Store) BackfillKanbanWorkspaceSchedules(ctx context.Context, buildDefaults func(kw KanbanWorkspace) []KanbanScheduleTask) (int, error) {
+	if buildDefaults == nil {
+		return 0, nil
+	}
+	updatedCount := 0
+	err := s.WithSystemTx(ctx, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, `
+			SELECT `+kanbanWorkspaceSelectCols+`
+			FROM kanban_workspaces
+			WHERE schedules_seeded = FALSE
+		`)
+		if err != nil {
+			return err
+		}
+		var unseeded []KanbanWorkspace
+		for rows.Next() {
+			var kw KanbanWorkspace
+			if err := scanKanbanWorkspace(rows, &kw); err != nil {
+				rows.Close()
+				return err
+			}
+			unseeded = append(unseeded, kw)
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return err
+		}
+
+		for _, kw := range unseeded {
+			nextSchedules := buildDefaults(kw)
+			rawSchedules, err := json.Marshal(nextSchedules)
+			if err != nil {
+				return err
+			}
+			if _, err := tx.Exec(ctx, `
+				UPDATE kanban_workspaces
+				SET schedules = $2, schedules_seeded = TRUE, updated_at = NOW()
+				WHERE id = $1 AND schedules_seeded = FALSE
+			`, kw.ID, rawSchedules); err != nil {
+				return err
+			}
+			updatedCount++
+		}
+		return nil
+	})
+	return updatedCount, err
 }

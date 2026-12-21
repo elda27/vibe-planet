@@ -64,6 +64,8 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 				{"name": "create_task", "description": "Create a new Kanban task in a project (supports workflow state, labels, parent_task_id, and automation note)", "inputSchema": map[string]any{"type": "object", "required": []string{"project_id", "title"}, "properties": map[string]any{"project_id": map[string]any{"type": "string"}, "title": map[string]any{"type": "string"}, "description": map[string]any{"type": "string"}, "priority": map[string]any{"type": "string"}, "status": map[string]any{"type": "string"}, "labels": map[string]any{"type": "array", "items": map[string]any{"type": "string"}}, "parent_task_id": map[string]any{"type": "string"}, "automation_note": map[string]any{"type": "string"}}}},
 				{"name": "update_task", "description": "Update an existing Kanban task's status, priority, labels (replace or add/remove), parent_task_id, or automation note", "inputSchema": map[string]any{"type": "object", "required": []string{"task_id"}, "properties": map[string]any{"task_id": map[string]any{"type": "string"}, "title": map[string]any{"type": "string"}, "description": map[string]any{"type": "string"}, "status": map[string]any{"type": "string"}, "priority": map[string]any{"type": "string"}, "labels": map[string]any{"type": "array", "items": map[string]any{"type": "string"}}, "add_labels": map[string]any{"type": "array", "items": map[string]any{"type": "string"}}, "remove_labels": map[string]any{"type": "array", "items": map[string]any{"type": "string"}}, "parent_task_id": map[string]any{"type": "string"}, "automation_note": map[string]any{"type": "string"}}}},
 				{"name": "move_task", "description": "Move a Kanban task to another workflow state column (e.g. needs_attention, todo, in_progress, in_review, done)", "inputSchema": map[string]any{"type": "object", "required": []string{"task_id", "status"}, "properties": map[string]any{"task_id": map[string]any{"type": "string"}, "status": map[string]any{"type": "string"}}}},
+				{"name": "upsert_workspace_schedule", "description": "Create or update an autonomous recurring schedule in a Workspace (provider/model must match workspace allowed_models)", "inputSchema": map[string]any{"type": "object", "required": []string{"kanban_workspace_id", "name", "cron_expr", "prompt"}, "properties": map[string]any{"kanban_workspace_id": map[string]any{"type": "string"}, "id": map[string]any{"type": "string"}, "name": map[string]any{"type": "string"}, "description": map[string]any{"type": "string"}, "cron_expr": map[string]any{"type": "string"}, "timezone": map[string]any{"type": "string"}, "execution_mode": map[string]any{"type": "string"}, "provider": map[string]any{"type": "string"}, "model": map[string]any{"type": "string"}, "reasoning_effort": map[string]any{"type": "string"}, "enabled": map[string]any{"type": "boolean"}, "prompt": map[string]any{"type": "string"}}}},
+				{"name": "delete_workspace_schedule", "description": "Delete a recurring schedule from a Workspace", "inputSchema": map[string]any{"type": "object", "required": []string{"kanban_workspace_id", "schedule_id"}, "properties": map[string]any{"kanban_workspace_id": map[string]any{"type": "string"}, "schedule_id": map[string]any{"type": "string"}}}},
 			},
 		})
 
@@ -342,6 +344,74 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 					s.triggerKanbanColumnHooks(p.User.ID, nil, movedTask, hookDispatchOptions{Source: "mcp"})
 				}
 			}
+		case "upsert_workspace_schedule":
+			if !p.HasScope("tasks:write") || !p.HasScope("workspace:write") {
+				replyErr(-32001, "token lacks tasks:write and workspace:write scopes")
+				return
+			}
+			kwID := strings.TrimSpace(strArg("kanban_workspace_id"))
+			if kwID == "" {
+				replyErr(-32602, "kanban_workspace_id is required")
+				return
+			}
+			enabled := true
+			if rawEn, ok := call.Arguments["enabled"].(bool); ok {
+				enabled = rawEn
+			}
+			res := s.executeWorkspaceActions(r.Context(), p.User.ID, kwID, "workspace_chat", []WorkspaceAction{
+				{
+					Type: "upsert_schedule",
+					Schedule: &store.KanbanScheduleTask{
+						ID:              strArg("id"),
+						Name:            strArg("name"),
+						Description:     strArg("description"),
+						CronExpr:        strArg("cron_expr"),
+						Timezone:        strArg("timezone"),
+						ExecutionMode:   strArg("execution_mode"),
+						Provider:        strArg("provider"),
+						Model:           strArg("model"),
+						ReasoningEffort: strArg("reasoning_effort"),
+						Enabled:         enabled,
+						Prompt:          strArg("prompt"),
+					},
+				},
+			})
+			if len(res) == 0 {
+				replyErr(-32000, "workspace not found")
+				return
+			}
+			if res[0].Status != "applied" {
+				msg := res[0].Detail
+				if msg == "" {
+					msg = res[0].Summary
+				}
+				replyErr(-32000, msg)
+				return
+			}
+			data = res[0]
+		case "delete_workspace_schedule":
+			if !p.HasScope("tasks:write") || !p.HasScope("workspace:write") {
+				replyErr(-32001, "token lacks tasks:write and workspace:write scopes")
+				return
+			}
+			kwID := strings.TrimSpace(strArg("kanban_workspace_id"))
+			schedID := strings.TrimSpace(strArg("schedule_id"))
+			if kwID == "" || schedID == "" {
+				replyErr(-32602, "kanban_workspace_id and schedule_id are required")
+				return
+			}
+			res := s.executeWorkspaceActions(r.Context(), p.User.ID, kwID, "workspace_chat", []WorkspaceAction{
+				{Type: "delete_schedule", ScheduleID: schedID},
+			})
+			if len(res) == 0 {
+				replyErr(-32000, "workspace not found")
+				return
+			}
+			if res[0].Status != "applied" {
+				replyErr(-32000, res[0].Summary)
+				return
+			}
+			data = res[0]
 		default:
 			replyErr(-32601, "unknown tool: "+call.Name)
 			return

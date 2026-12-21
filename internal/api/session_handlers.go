@@ -69,19 +69,67 @@ func (s *Server) startCodingSession(ctx context.Context, userID string, ws store
 	return s.startAgentSession(ctx, userID, ws.ID, ws.AgentID, ws.WorktreePath, taskID, "", "", provider, model, reasoningEffort, title, prompt, nil, requirePerm)
 }
 
+type agentSessionStartOpts struct {
+	WorkspaceID       string
+	KanbanWorkspaceID string
+	SessionRole       string
+	AgentID           string
+	WorkDir           string
+	TaskID            string
+	ExternalSessionID string
+	PermissionMode    string
+	Provider          string
+	Model             string
+	ReasoningEffort   string
+	Title             string
+	DisplayPrompt     string
+	EffectivePrompt   string
+	Attachments       []hub.SessionAttachment
+	RequirePermission bool
+}
+
 func (s *Server) startAgentSession(ctx context.Context, userID, workspaceID, agentID, workDir, taskID, externalSessionID, permissionMode, provider, model, reasoningEffort, title, prompt string, attachments []hub.SessionAttachment, requirePerm bool) (store.AgentSession, error) {
+	return s.startAgentSessionEx(ctx, userID, agentSessionStartOpts{
+		WorkspaceID:       workspaceID,
+		AgentID:           agentID,
+		WorkDir:           workDir,
+		TaskID:            taskID,
+		ExternalSessionID: externalSessionID,
+		PermissionMode:    permissionMode,
+		Provider:          provider,
+		Model:             model,
+		ReasoningEffort:   reasoningEffort,
+		Title:             title,
+		DisplayPrompt:     prompt,
+		EffectivePrompt:   prompt,
+		Attachments:       attachments,
+		RequirePermission: requirePerm,
+	})
+}
+
+func (s *Server) startAgentSessionEx(ctx context.Context, userID string, opts agentSessionStartOpts) (store.AgentSession, error) {
+	provider := opts.Provider
 	if provider == "" {
 		provider = "shell"
 	}
-	attMeta, err := buildAttachmentEventMeta(attachments)
+	displayPrompt := opts.DisplayPrompt
+	effectivePrompt := opts.EffectivePrompt
+	if effectivePrompt == "" {
+		effectivePrompt = displayPrompt
+	}
+	if displayPrompt == "" {
+		displayPrompt = effectivePrompt
+	}
+	attMeta, err := buildAttachmentEventMeta(opts.Attachments)
 	if err != nil {
 		return store.AgentSession{}, err
 	}
-	if s.hub == nil || !s.hub.IsOnline(userID, agentID) {
+	if s.hub == nil || !s.hub.IsOnline(userID, opts.AgentID) {
 		return store.AgentSession{}, hub.ErrAgentOffline
 	}
+	title := opts.Title
 	if title == "" {
-		firstLine := strings.TrimSpace(prompt)
+		firstLine := strings.TrimSpace(displayPrompt)
 		if idx := strings.IndexByte(firstLine, '\n'); idx != -1 {
 			firstLine = strings.TrimSpace(firstLine[:idx])
 		}
@@ -93,23 +141,25 @@ func (s *Server) startAgentSession(ctx context.Context, userID, workspaceID, age
 		}
 	}
 	sess, err := s.store.CreateAgentSession(ctx, userID, store.AgentSession{
-		WorkspaceID:       workspaceID,
-		AgentID:           agentID,
-		TaskID:            taskID,
-		WorkDir:           workDir,
-		ExternalSessionID: externalSessionID,
-		PermissionMode:    permissionMode,
+		WorkspaceID:       opts.WorkspaceID,
+		KanbanWorkspaceID: opts.KanbanWorkspaceID,
+		SessionRole:       opts.SessionRole,
+		AgentID:           opts.AgentID,
+		TaskID:            opts.TaskID,
+		WorkDir:           opts.WorkDir,
+		ExternalSessionID: opts.ExternalSessionID,
+		PermissionMode:    opts.PermissionMode,
 		Provider:          provider,
-		Model:             model,
-		ReasoningEffort:   reasoningEffort,
+		Model:             opts.Model,
+		ReasoningEffort:   opts.ReasoningEffort,
 		Title:             title,
 		Status:            "running",
-		Prompt:            prompt,
+		Prompt:            displayPrompt,
 	})
 	if err != nil {
 		return store.AgentSession{}, err
 	}
-	evPayload := map[string]any{"text": prompt}
+	evPayload := map[string]any{"text": displayPrompt}
 	if len(attMeta) > 0 {
 		evPayload["attachments"] = attMeta
 	}
@@ -118,18 +168,18 @@ func (s *Server) startAgentSession(ctx context.Context, userID, workspaceID, age
 
 	rpcCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	err = s.hub.Call(rpcCtx, userID, agentID, "session.start", hub.StartSessionParams{
+	err = s.hub.Call(rpcCtx, userID, opts.AgentID, "session.start", hub.StartSessionParams{
 		SessionID:         sess.ID,
-		TaskID:            taskID,
-		WorktreePath:      workDir,
+		TaskID:            opts.TaskID,
+		WorktreePath:      opts.WorkDir,
 		Provider:          provider,
-		Model:             model,
-		ReasoningEffort:   reasoningEffort,
-		ExternalSessionID: externalSessionID,
-		PermissionMode:    permissionMode,
-		Prompt:            prompt,
-		Attachments:       attachments,
-		RequirePermission: requirePerm,
+		Model:             opts.Model,
+		ReasoningEffort:   opts.ReasoningEffort,
+		ExternalSessionID: opts.ExternalSessionID,
+		PermissionMode:    opts.PermissionMode,
+		Prompt:            effectivePrompt,
+		Attachments:       opts.Attachments,
+		RequirePermission: opts.RequirePermission,
 	}, nil)
 	if err != nil {
 		_ = s.store.UpdateAgentSessionStatus(ctx, userID, sess.ID, "failed")

@@ -14,6 +14,8 @@ type AgentSession struct {
 	ID                string    `json:"id"`
 	OwnerUserID       string    `json:"owner_user_id"`
 	WorkspaceID       string    `json:"workspace_id,omitempty"`
+	KanbanWorkspaceID string    `json:"kanban_workspace_id,omitempty"`
+	SessionRole       string    `json:"session_role,omitempty"`
 	AgentID           string    `json:"agent_id"`
 	TaskID            string    `json:"task_id,omitempty"`
 	WorkDir           string    `json:"work_dir,omitempty"`
@@ -27,6 +29,17 @@ type AgentSession struct {
 	Prompt            string    `json:"prompt"`
 	CreatedAt         time.Time `json:"created_at"`
 	UpdatedAt         time.Time `json:"updated_at"`
+}
+
+const agentSessionSelectCols = `id, owner_user_id, COALESCE(workspace_id, ''), kanban_workspace_id, session_role, agent_id, task_id, work_dir, external_session_id, permission_mode, provider, model, reasoning_effort, title, status, prompt, created_at, updated_at`
+
+func scanAgentSession(row pgx.Row, as *AgentSession) error {
+	return row.Scan(
+		&as.ID, &as.OwnerUserID, &as.WorkspaceID, &as.KanbanWorkspaceID, &as.SessionRole,
+		&as.AgentID, &as.TaskID, &as.WorkDir, &as.ExternalSessionID, &as.PermissionMode,
+		&as.Provider, &as.Model, &as.ReasoningEffort, &as.Title, &as.Status, &as.Prompt,
+		&as.CreatedAt, &as.UpdatedAt,
+	)
 }
 
 type SessionEvent struct {
@@ -56,10 +69,10 @@ func (s *Store) CreateAgentSession(ctx context.Context, userID string, sess Agen
 			}
 		}
 		return tx.QueryRow(ctx, `
-			INSERT INTO agent_sessions (id, owner_user_id, workspace_id, agent_id, task_id, work_dir, external_session_id, permission_mode, provider, model, reasoning_effort, title, status, prompt)
-			VALUES ($1, $2, NULLIF($3, ''), $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+			INSERT INTO agent_sessions (id, owner_user_id, workspace_id, kanban_workspace_id, session_role, agent_id, task_id, work_dir, external_session_id, permission_mode, provider, model, reasoning_effort, title, status, prompt)
+			VALUES ($1, $2, NULLIF($3, ''), $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
 			RETURNING created_at, updated_at
-		`, sess.ID, userID, sess.WorkspaceID, sess.AgentID, sess.TaskID, sess.WorkDir, sess.ExternalSessionID, sess.PermissionMode, sess.Provider, sess.Model, sess.ReasoningEffort, sess.Title, sess.Status, sess.Prompt).
+		`, sess.ID, userID, sess.WorkspaceID, sess.KanbanWorkspaceID, sess.SessionRole, sess.AgentID, sess.TaskID, sess.WorkDir, sess.ExternalSessionID, sess.PermissionMode, sess.Provider, sess.Model, sess.ReasoningEffort, sess.Title, sess.Status, sess.Prompt).
 			Scan(&sess.CreatedAt, &sess.UpdatedAt)
 	})
 	return sess, err
@@ -72,12 +85,12 @@ func (s *Store) ListAgentSessions(ctx context.Context, userID, workspaceID strin
 		var err error
 		if workspaceID != "" {
 			rows, err = tx.Query(ctx, `
-				SELECT id, owner_user_id, COALESCE(workspace_id, ''), agent_id, task_id, work_dir, external_session_id, permission_mode, provider, model, reasoning_effort, title, status, prompt, created_at, updated_at
+				SELECT `+agentSessionSelectCols+`
 				FROM agent_sessions WHERE owner_user_id = $1 AND workspace_id = $2 ORDER BY created_at DESC
 			`, userID, workspaceID)
 		} else {
 			rows, err = tx.Query(ctx, `
-				SELECT id, owner_user_id, COALESCE(workspace_id, ''), agent_id, task_id, work_dir, external_session_id, permission_mode, provider, model, reasoning_effort, title, status, prompt, created_at, updated_at
+				SELECT `+agentSessionSelectCols+`
 				FROM agent_sessions WHERE owner_user_id = $1 ORDER BY created_at DESC LIMIT 100
 			`, userID)
 		}
@@ -87,7 +100,36 @@ func (s *Store) ListAgentSessions(ctx context.Context, userID, workspaceID strin
 		defer rows.Close()
 		for rows.Next() {
 			var as AgentSession
-			if err := rows.Scan(&as.ID, &as.OwnerUserID, &as.WorkspaceID, &as.AgentID, &as.TaskID, &as.WorkDir, &as.ExternalSessionID, &as.PermissionMode, &as.Provider, &as.Model, &as.ReasoningEffort, &as.Title, &as.Status, &as.Prompt, &as.CreatedAt, &as.UpdatedAt); err != nil {
+			if err := scanAgentSession(rows, &as); err != nil {
+				return err
+			}
+			out = append(out, as)
+		}
+		return rows.Err()
+	})
+	return out, err
+}
+
+func (s *Store) ListAgentSessionsByKanbanWorkspace(ctx context.Context, userID, kanbanWorkspaceID string, limit int) ([]AgentSession, error) {
+	if limit <= 0 || limit > 100 {
+		limit = 30
+	}
+	out := []AgentSession{}
+	err := s.WithUserTx(ctx, userID, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, `
+			SELECT `+agentSessionSelectCols+`
+			FROM agent_sessions
+			WHERE owner_user_id = $1 AND kanban_workspace_id = $2
+			ORDER BY updated_at DESC
+			LIMIT $3
+		`, userID, kanbanWorkspaceID, limit)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var as AgentSession
+			if err := scanAgentSession(rows, &as); err != nil {
 				return err
 			}
 			out = append(out, as)
@@ -100,10 +142,10 @@ func (s *Store) ListAgentSessions(ctx context.Context, userID, workspaceID strin
 func (s *Store) GetAgentSession(ctx context.Context, userID, sessionID string) (AgentSession, error) {
 	var as AgentSession
 	err := s.WithUserTx(ctx, userID, func(tx pgx.Tx) error {
-		err := tx.QueryRow(ctx, `
-			SELECT id, owner_user_id, COALESCE(workspace_id, ''), agent_id, task_id, work_dir, external_session_id, permission_mode, provider, model, reasoning_effort, title, status, prompt, created_at, updated_at
+		err := scanAgentSession(tx.QueryRow(ctx, `
+			SELECT `+agentSessionSelectCols+`
 			FROM agent_sessions WHERE id = $1 AND owner_user_id = $2
-		`, sessionID, userID).Scan(&as.ID, &as.OwnerUserID, &as.WorkspaceID, &as.AgentID, &as.TaskID, &as.WorkDir, &as.ExternalSessionID, &as.PermissionMode, &as.Provider, &as.Model, &as.ReasoningEffort, &as.Title, &as.Status, &as.Prompt, &as.CreatedAt, &as.UpdatedAt)
+		`, sessionID, userID), &as)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrNotFound
 		}
@@ -125,15 +167,12 @@ func (s *Store) UpdateAgentSessionStatus(ctx context.Context, userID, sessionID,
 func (s *Store) UpdateAgentSessionConfig(ctx context.Context, userID, sessionID, model, reasoningEffort, permissionMode string) (AgentSession, error) {
 	var as AgentSession
 	err := s.WithUserTx(ctx, userID, func(tx pgx.Tx) error {
-		err := tx.QueryRow(ctx, `
+		err := scanAgentSession(tx.QueryRow(ctx, `
 			UPDATE agent_sessions
 			SET model = $3, reasoning_effort = $4, permission_mode = $5, updated_at = NOW()
 			WHERE id = $1 AND owner_user_id = $2
-			RETURNING id, owner_user_id, COALESCE(workspace_id, ''), agent_id, task_id, work_dir, external_session_id, permission_mode, provider, model, reasoning_effort, title, status, prompt, created_at, updated_at
-		`, sessionID, userID, model, reasoningEffort, permissionMode).Scan(
-			&as.ID, &as.OwnerUserID, &as.WorkspaceID, &as.AgentID, &as.TaskID, &as.WorkDir, &as.ExternalSessionID,
-			&as.PermissionMode, &as.Provider, &as.Model, &as.ReasoningEffort, &as.Title, &as.Status, &as.Prompt, &as.CreatedAt, &as.UpdatedAt,
-		)
+			RETURNING `+agentSessionSelectCols+`
+		`, sessionID, userID, model, reasoningEffort, permissionMode), &as)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrNotFound
 		}
@@ -145,15 +184,12 @@ func (s *Store) UpdateAgentSessionConfig(ctx context.Context, userID, sessionID,
 func (s *Store) UpdateAgentSessionExternalID(ctx context.Context, userID, sessionID, externalSessionID string) (AgentSession, error) {
 	var as AgentSession
 	err := s.WithUserTx(ctx, userID, func(tx pgx.Tx) error {
-		err := tx.QueryRow(ctx, `
+		err := scanAgentSession(tx.QueryRow(ctx, `
 			UPDATE agent_sessions
 			SET external_session_id = $3, updated_at = NOW()
 			WHERE id = $1 AND owner_user_id = $2
-			RETURNING id, owner_user_id, COALESCE(workspace_id, ''), agent_id, task_id, work_dir, external_session_id, permission_mode, provider, model, reasoning_effort, title, status, prompt, created_at, updated_at
-		`, sessionID, userID, externalSessionID).Scan(
-			&as.ID, &as.OwnerUserID, &as.WorkspaceID, &as.AgentID, &as.TaskID, &as.WorkDir, &as.ExternalSessionID,
-			&as.PermissionMode, &as.Provider, &as.Model, &as.ReasoningEffort, &as.Title, &as.Status, &as.Prompt, &as.CreatedAt, &as.UpdatedAt,
-		)
+			RETURNING `+agentSessionSelectCols+`
+		`, sessionID, userID, externalSessionID), &as)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrNotFound
 		}
@@ -165,16 +201,13 @@ func (s *Store) UpdateAgentSessionExternalID(ctx context.Context, userID, sessio
 func (s *Store) FindAgentSessionByExternalID(ctx context.Context, userID, agentID, externalSessionID string) (AgentSession, error) {
 	var as AgentSession
 	err := s.WithUserTx(ctx, userID, func(tx pgx.Tx) error {
-		err := tx.QueryRow(ctx, `
-			SELECT id, owner_user_id, COALESCE(workspace_id, ''), agent_id, task_id, work_dir, external_session_id, permission_mode, provider, model, reasoning_effort, title, status, prompt, created_at, updated_at
+		err := scanAgentSession(tx.QueryRow(ctx, `
+			SELECT `+agentSessionSelectCols+`
 			FROM agent_sessions
 			WHERE owner_user_id = $1 AND agent_id = $2 AND external_session_id = $3
 			ORDER BY updated_at DESC
 			LIMIT 1
-		`, userID, agentID, externalSessionID).Scan(
-			&as.ID, &as.OwnerUserID, &as.WorkspaceID, &as.AgentID, &as.TaskID, &as.WorkDir, &as.ExternalSessionID,
-			&as.PermissionMode, &as.Provider, &as.Model, &as.ReasoningEffort, &as.Title, &as.Status, &as.Prompt, &as.CreatedAt, &as.UpdatedAt,
-		)
+		`, userID, agentID, externalSessionID), &as)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrNotFound
 		}

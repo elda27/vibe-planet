@@ -317,6 +317,11 @@ DROP TABLE IF EXISTS skills;
 DROP TABLE IF EXISTS webhooks;
 ALTER TABLE agent_sessions ADD COLUMN IF NOT EXISTS permission_mode TEXT NOT NULL DEFAULT '';
 ALTER TABLE agent_sessions ADD COLUMN IF NOT EXISTS reasoning_effort TEXT NOT NULL DEFAULT '';
+ALTER TABLE agent_sessions ADD COLUMN IF NOT EXISTS kanban_workspace_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE agent_sessions ADD COLUMN IF NOT EXISTS session_role TEXT NOT NULL DEFAULT '';
+CREATE INDEX IF NOT EXISTS idx_agent_sessions_kanban_ws
+    ON agent_sessions(owner_user_id, kanban_workspace_id, updated_at DESC)
+    WHERE kanban_workspace_id <> '';
 ALTER TABLE agents ADD COLUMN IF NOT EXISTS binary_sha256 TEXT NOT NULL DEFAULT '';
 ALTER TABLE projects ADD COLUMN IF NOT EXISTS import_source TEXT NOT NULL DEFAULT '';
 
@@ -413,6 +418,10 @@ ALTER TABLE kanban_workspaces ADD COLUMN IF NOT EXISTS default_sort TEXT NOT NUL
 ALTER TABLE kanban_workspaces ADD COLUMN IF NOT EXISTS label_catalog JSONB NOT NULL DEFAULT '[]'::JSONB;
 ALTER TABLE kanban_workspaces ADD COLUMN IF NOT EXISTS skill_config JSONB NOT NULL DEFAULT '{}'::JSONB;
 ALTER TABLE kanban_workspaces ADD COLUMN IF NOT EXISTS sync_state JSONB NOT NULL DEFAULT '{}'::JSONB;
+ALTER TABLE kanban_workspaces ADD COLUMN IF NOT EXISTS schedules JSONB NOT NULL DEFAULT '[]'::JSONB;
+ALTER TABLE kanban_workspaces ADD COLUMN IF NOT EXISTS schedules_seeded BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE kanban_workspaces ADD COLUMN IF NOT EXISTS allowed_models JSONB NOT NULL DEFAULT '[]'::JSONB;
+ALTER TABLE kanban_workspaces ADD COLUMN IF NOT EXISTS chat_session_id TEXT NOT NULL DEFAULT '';
 
 CREATE INDEX IF NOT EXISTS idx_kanban_workspaces_owner ON kanban_workspaces(owner_user_id, position, created_at);
 
@@ -529,6 +538,50 @@ BEGIN
         SELECT 1 FROM pg_policies WHERE schemaname = current_schema() AND tablename = 'push_subscriptions' AND policyname = 'tenant_isolation'
     ) THEN
         CREATE POLICY tenant_isolation ON push_subscriptions
+            USING (current_setting('app.bypass_rls', true) = 'on' OR owner_user_id = current_setting('app.current_user_id', true))
+            WITH CHECK (current_setting('app.bypass_rls', true) = 'on' OR owner_user_id = current_setting('app.current_user_id', true));
+    END IF;
+END
+$$;
+
+-- Kanban Workspace Scheduled Task Execution History (tenant-isolated via RLS)
+CREATE TABLE IF NOT EXISTS kanban_schedule_runs (
+    id             TEXT PRIMARY KEY,
+    owner_user_id  TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    workspace_id   TEXT NOT NULL REFERENCES kanban_workspaces(id) ON DELETE CASCADE,
+    workspace_name TEXT NOT NULL DEFAULT '',
+    schedule_id    TEXT NOT NULL DEFAULT '',
+    schedule_name  TEXT NOT NULL DEFAULT '',
+    project_id     TEXT NOT NULL DEFAULT '',
+    project_name   TEXT NOT NULL DEFAULT '',
+    trigger        TEXT NOT NULL DEFAULT 'cron',
+    scheduled_for  TIMESTAMPTZ,
+    status         TEXT NOT NULL DEFAULT 'running',
+    session_id     TEXT NOT NULL DEFAULT '',
+    agent_id       TEXT NOT NULL DEFAULT '',
+    provider       TEXT NOT NULL DEFAULT '',
+    summary        TEXT NOT NULL DEFAULT '',
+    error_message  TEXT NOT NULL DEFAULT '',
+    created_at     TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    finished_at    TIMESTAMPTZ
+);
+
+CREATE INDEX IF NOT EXISTS idx_kanban_schedule_runs_ws
+    ON kanban_schedule_runs(owner_user_id, workspace_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_kanban_schedule_runs_slot
+    ON kanban_schedule_runs(owner_user_id, workspace_id, schedule_id, scheduled_for)
+    WHERE scheduled_for IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_kanban_schedule_runs_dedup
+    ON kanban_schedule_runs(owner_user_id, workspace_id, schedule_id, created_at DESC);
+
+DO $$
+BEGIN
+    ALTER TABLE kanban_schedule_runs ENABLE ROW LEVEL SECURITY;
+    ALTER TABLE kanban_schedule_runs FORCE ROW LEVEL SECURITY;
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_policies WHERE schemaname = current_schema() AND tablename = 'kanban_schedule_runs' AND policyname = 'tenant_isolation'
+    ) THEN
+        CREATE POLICY tenant_isolation ON kanban_schedule_runs
             USING (current_setting('app.bypass_rls', true) = 'on' OR owner_user_id = current_setting('app.current_user_id', true))
             WITH CHECK (current_setting('app.bypass_rls', true) = 'on' OR owner_user_id = current_setting('app.current_user_id', true));
     END IF;

@@ -63,9 +63,12 @@ type Server struct {
 	webPush           *webpush.Client
 	syncNotifications bool
 	hookRuns          hookRunStore
-	hookLauncher     hookSessionLauncher
-	syncHooks        bool
-	rpc              agentRPCCaller
+	hookLauncher      hookSessionLauncher
+	syncHooks         bool
+	scheduleRuns          scheduleRunStore
+	scheduleLauncher      scheduleSessionLauncher
+	workspaceChatLauncher workspaceChatLauncherFn
+	rpc                   agentRPCCaller
 	auth             *auth.Service
 	ca                *vpcrypto.CA
 	hub               *hub.Hub
@@ -84,12 +87,14 @@ func NewServer(cfg config.ServerConfig, st *store.Store, authSvc *auth.Service, 
 	var us userSettingsStore
 	var ns notificationStore
 	var hrs hookRunStore
+	var srs scheduleRunStore
 	if st != nil {
 		sec = st
 		res = st
 		us = st
 		ns = st
 		hrs = st
+		srs = st
 	}
 	var caller agentRPCCaller
 	if h != nil {
@@ -105,15 +110,16 @@ func NewServer(cfg config.ServerConfig, st *store.Store, authSvc *auth.Service, 
 		proxyMgr = authSvc.ProxyManager()
 	}
 	srv := &Server{
-		cfg:          cfg,
-		store:        st,
-		sec:          sec,
-		resources:    res,
-		userSettings:  us,
-		notifications: ns,
-		hookRuns:      hrs,
-		rpc:          caller,
-		auth:         authSvc,
+		cfg:               cfg,
+		store:             st,
+		sec:               sec,
+		resources:         res,
+		userSettings:      us,
+		notifications:     ns,
+		hookRuns:          hrs,
+		scheduleRuns:      srs,
+		rpc:               caller,
+		auth:              authSvc,
 		ca:                ca,
 		hub:               h,
 		releases:          agentdist.NewCatalog(cfg.AgentBinDir),
@@ -127,6 +133,9 @@ func NewServer(cfg config.ServerConfig, st *store.Store, authSvc *auth.Service, 
 		})
 		h.SetSessionNotificationCallback(func(ev hub.SessionNotificationEvent) {
 			srv.handleSessionNotification(ev)
+		})
+		h.SetSessionCompletedCallback(func(userID string, sess store.AgentSession) {
+			srv.processWorkspaceSessionActions(userID, sess)
 		})
 	}
 	return srv
@@ -306,6 +315,15 @@ func (s *Server) authedMux() *http.ServeMux {
 	authed.HandleFunc("PUT /api/v1/kanban/workspaces/{id}", requireScope("tasks:write", s.handleUpdateKanbanWorkspace))
 	authed.HandleFunc("DELETE /api/v1/kanban/workspaces/{id}", requireScope("tasks:write", s.handleDeleteKanbanWorkspace))
 	authed.HandleFunc("POST /api/v1/kanban/workspaces/{id}/sync-skills", requireAllScopes([]string{"tasks:write", "workspace:write"}, s.handleSyncKanbanWorkspaceSkills))
+	authed.HandleFunc("GET /api/v1/kanban/workspaces/{id}/schedule-runs", requireAnyScope([]string{"workspace:read", "tasks:write"}, s.handleListKanbanWorkspaceScheduleRuns))
+	authed.HandleFunc("GET /api/v1/kanban/workspaces/{id}/sessions", requireAnyScope([]string{"workspace:read", "tasks:write"}, s.handleListWorkspaceSessions))
+	authed.HandleFunc("POST /api/v1/kanban/workspaces/{id}/chat", requireAllScopes([]string{"tasks:write", "workspace:write"}, s.handleWorkspaceChat))
+	authed.HandleFunc("POST /api/v1/kanban/workspaces/{id}/schedules/{scheduleId}/toggle", requireScope("tasks:write", s.handleToggleKanbanWorkspaceSchedule))
+	authed.HandleFunc("DELETE /api/v1/kanban/workspaces/{id}/schedules/{scheduleId}", requireScope("tasks:write", s.handleDeleteKanbanWorkspaceSchedule))
+	authed.HandleFunc("POST /api/v1/kanban/workspaces/{id}/schedules/{scheduleId}/run", requireAllScopes([]string{"tasks:write", "workspace:write"}, s.handleRunKanbanWorkspaceSchedule))
+	authed.HandleFunc("POST /api/v1/kanban/workspaces/{id}/schedules/defaults", requireScope("tasks:write", s.handleAddDefaultKanbanWorkspaceSchedules))
+	authed.HandleFunc("POST /api/v1/kanban/workspaces/{id}/triggers/{columnId}/{hookId}/toggle", requireScope("tasks:write", s.handleToggleKanbanWorkspaceTrigger))
+	authed.HandleFunc("DELETE /api/v1/kanban/workspaces/{id}/triggers/{columnId}/{hookId}", requireScope("tasks:write", s.handleDeleteKanbanWorkspaceTrigger))
 	authed.HandleFunc("POST /api/v1/kanban/cel/generate", requireAnyScope([]string{"workspace:read", "tasks:write"}, s.handleGenerateKanbanCEL))
 	authed.HandleFunc("POST /api/v1/kanban/github/sync", requireScope("tasks:write", s.handleSyncGitHubIssues))
 

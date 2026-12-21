@@ -62,3 +62,24 @@ Workspace 設定を単一ソース（SSOT）として、配下リポジトリに
   - 反映方式は `commit`（ローカル `default_branch` へ fast-forward コミットのみ）、`commit_and_push`、`branch_pr`（保護ブランチ向け専用ブランチ＋PR）から選択できます。
   - ワークスペース名 / slug を変更すると、同一 `workspace_id` 管理マーカーを持つ旧ディレクトリを自動リネーム掃除し、対象から外したリポジトリでは管理ディレクトリのみを安全に削除します。
 - **MCP 閉ループ**: 生成されたスキルには対象 `kanban_workspace_id`・ラベル規約・`update_task` / `create_task`（`labels`, `parent_task_id` 対応）の操作手順が埋め込まれるため、ローカル CLI・Vibe Planet 経由のいずれからも同じカンバン規約で自律運用できます。
+
+---
+
+## 5. Workspace 定期スケジュール機能（脆弱性調査・ステータス監視・カスタム Cron）
+
+Vibe Planet サーバー内蔵スケジューラにより、特定のエージェント Harness 機能に依存せず **すべての Harness（`claude` / `codex` / `agy` / `opencode` / `copilot` / `shell`）** に対して Workspace 単位の定期タスクを実行できます。
+
+### デフォルトタスクと既存 Workspace への補完
+
+| Workspace プロファイル | デフォルトタスク | 既定スケジュール (JST) | 実行単位 | 新規作成時 | 既存 Workspace 補完時 |
+| :--- | :--- | :--- | :--- | :---: | :---: |
+| **インフラ運用 (`infra_ops`)** | `default-vuln-scan`（脆弱性調査） | `0 9 * * *`（毎日 09:00） | `per_project` | ON | **OFF** |
+| **インフラ運用 (`infra_ops`)** | `default-status-monitor`（ステータス監視） | `0 * * * *`（毎時 00 分） | `workspace` | ON | **OFF** |
+| **インフラ運用 (`infra_ops`)** | `default-ops-health-check`（構成ドリフト・証明書期限点検） | `0 10 * * 1`（毎週月曜 10:00） | `per_project` | OFF | **OFF** |
+| **障害・トリアージ (`incident_triage`)** | `default-status-monitor`（ステータス・SLA 監視） / `default-vuln-scan`（脆弱性調査） | `*/30 * * * *` / `0 9 * * *` | `workspace` / `per_project` | ON | **OFF** |
+| **アプリ開発 (`dev_flow`)** | `default-vuln-scan`（依存脆弱性調査） / `default-status-monitor`（滞留監視） | `0 9 * * 1` / `0 9,15 * * 1-5` | `per_project` / `workspace` | ON | **OFF** |
+| **汎用 (`agent_automation`)** | `default-vuln-scan`（脆弱性調査） / `default-status-monitor`（ステータス監視） | `0 9 * * 1` / `0 * * * *` | `per_project` / `workspace` | ON | **OFF** |
+
+- **既存 Workspace への安全な導入**: サーバー起動時および Workspace 一覧取得時に未補完（`schedules_seeded = false`）の既存 Workspace へ用途に応じたデフォルトタスクを **すべてデフォルト OFF (`enabled: false`)** で自動追加します。明示的に削除されたタスクは再追加されず、必要時は UI の「デフォルト補完」から復元できます。
+- **UI での即時 ON/OFF 切替・手動実行**: Kanban 画面ツールバーの **スケジュール** ボタン（ドロワー）および **Workspace 編集モーダル** から、各タスクの ON/OFF スイッチ切替・Cron/Harness/プロンプト編集・「今すぐ実行」・実行履歴（`kanban_schedule_runs`、PostgreSQL RLS 分離）の確認を行えます。
+- **権限境界**: スケジュールの有効化 (`enabled: true`) および手動実行には `tasks:write` と `workspace:write` の両スコープを要求し、`tasks:write` のみの PAT によるエージェント自動起動への権限昇格を遮断します。

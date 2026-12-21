@@ -7,10 +7,63 @@ import (
 )
 
 func TestKanbanWorkspaceSchemaIncludesLabelAndSkillColumns(t *testing.T) {
-	for _, col := range []string{"default_sort", "label_catalog", "skill_config", "sync_state"} {
+	for _, col := range []string{"default_sort", "label_catalog", "skill_config", "sync_state", "schedules", "schedules_seeded", "allowed_models", "chat_session_id"} {
 		if !strings.Contains(migrationsSQL, "ALTER TABLE kanban_workspaces ADD COLUMN IF NOT EXISTS "+col) {
 			t.Errorf("migrations.sql missing idempotent column migration for kanban_workspaces.%s", col)
 		}
+	}
+	for _, col := range []string{"kanban_workspace_id", "session_role"} {
+		if !strings.Contains(migrationsSQL, "ALTER TABLE agent_sessions ADD COLUMN IF NOT EXISTS "+col) {
+			t.Errorf("migrations.sql missing idempotent column migration for agent_sessions.%s", col)
+		}
+	}
+	if !strings.Contains(migrationsSQL, "CREATE TABLE IF NOT EXISTS kanban_schedule_runs") {
+		t.Errorf("migrations.sql missing kanban_schedule_runs table")
+	}
+}
+
+func TestKanbanAllowedModelsJSONCodecRoundTrip(t *testing.T) {
+	if got := decodeKanbanAllowedModels(nil); len(got) != 0 {
+		t.Fatalf("expected empty slice for nil allowed_models, got %+v", got)
+	}
+	if got := decodeKanbanAllowedModels([]byte("bad-json")); len(got) != 0 {
+		t.Fatalf("expected empty slice for malformed allowed_models, got %+v", got)
+	}
+	raw := []byte(`[{"provider":"claude","model":"sonnet","reasoning_effort":"medium","label":"Claude Sonnet"},{"provider":"codex","model":"gpt-5.4"}]`)
+	decoded := decodeKanbanAllowedModels(raw)
+	if len(decoded) != 2 || decoded[0].Provider != "claude" || decoded[0].Model != "sonnet" || decoded[0].ReasoningEffort != "medium" || decoded[1].Provider != "codex" || decoded[1].Model != "gpt-5.4" {
+		t.Fatalf("unexpected decoded allowed_models: %+v", decoded)
+	}
+	kw := KanbanWorkspace{
+		ID:            "kw-auto",
+		Name:          "Auto Ops",
+		AllowedModels: decoded,
+		ChatSessionID: "sess-123",
+	}
+	b, err := json.Marshal(kw)
+	if err != nil {
+		t.Fatalf("marshal KanbanWorkspace: %v", err)
+	}
+	var rt KanbanWorkspace
+	if err := json.Unmarshal(b, &rt); err != nil {
+		t.Fatalf("unmarshal KanbanWorkspace: %v", err)
+	}
+	if len(rt.AllowedModels) != 2 || rt.ChatSessionID != "sess-123" {
+		t.Fatalf("round-trip mismatch: %+v", rt)
+	}
+}
+
+func TestKanbanScheduleJSONCodecRoundTrip(t *testing.T) {
+	if got := decodeKanbanSchedules(nil); len(got) != 0 {
+		t.Fatalf("expected empty slice for nil schedules, got %+v", got)
+	}
+	if got := decodeKanbanSchedules([]byte("bad-json")); len(got) != 0 {
+		t.Fatalf("expected empty slice for malformed schedules, got %+v", got)
+	}
+	raw := []byte(`[{"id":"default-vuln-scan","name":"脆弱性調査","category":"vulnerability","enabled":false,"is_default":true,"cron_expr":"0 9 * * *","timezone":"Asia/Tokyo","execution_mode":"per_project","prompt":"scan repo"}]`)
+	decoded := decodeKanbanSchedules(raw)
+	if len(decoded) != 1 || decoded[0].ID != "default-vuln-scan" || decoded[0].Enabled || !decoded[0].IsDefault || decoded[0].CronExpr != "0 9 * * *" {
+		t.Fatalf("unexpected decoded schedules: %+v", decoded)
 	}
 }
 

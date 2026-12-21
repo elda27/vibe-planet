@@ -290,6 +290,36 @@ func RenderWorkspaceSkill(kw store.KanbanWorkspace, projects []store.Project) (R
 		b.WriteString(custom + "\n\n")
 	}
 
+	enabledSchedules := make([]store.KanbanScheduleTask, 0, len(kw.Schedules))
+	for _, sc := range kw.Schedules {
+		if sc.Enabled && strings.TrimSpace(sc.Name) != "" {
+			enabledSchedules = append(enabledSchedules, sc)
+		}
+	}
+	if len(enabledSchedules) > 0 {
+		b.WriteString("## 有効な定期スケジュールタスク\n\n")
+		b.WriteString("| ID | タスク名 | スケジュール (Cron) | タイムゾーン | 実行単位 |\n")
+		b.WriteString("| :--- | :--- | :--- | :--- | :--- |\n")
+		for _, sc := range enabledSchedules {
+			tz := strings.TrimSpace(sc.Timezone)
+			if tz == "" {
+				tz = DefaultScheduleTimezone
+			}
+			mode := strings.TrimSpace(sc.ExecutionMode)
+			if mode == "" {
+				mode = "workspace"
+			}
+			fmt.Fprintf(&b, "| `%s` | %s | `%s` | `%s` | `%s` |\n",
+				sanitizeMarkdownInline(sc.ID),
+				sanitizeMarkdownInline(sc.Name),
+				sanitizeMarkdownInline(sc.CronExpr),
+				sanitizeMarkdownInline(tz),
+				sanitizeMarkdownInline(mode),
+			)
+		}
+		b.WriteString("\n")
+	}
+
 	b.WriteString("## 6. Vibe Planet MCP ツール操作リファレンス\n\n")
 	fmt.Fprintf(&b, "- タスク一覧取得: `list_tasks` に `kanban_workspace_id: %q` を指定して優先度上位から確認する。\n", wsID)
 	b.WriteString("- ラベル・状態・メモ更新: `update_task` で `add_labels` / `remove_labels` / `status` / `automation_note` を更新する（例：`phase:investigating` を外し `review:pre-update` を付けて `status: \"in_review\"` へ遷移）。\n")

@@ -18,6 +18,7 @@ import (
 	"github.com/elda27/vibe-planet/internal/config"
 	vpcrypto "github.com/elda27/vibe-planet/internal/crypto"
 	"github.com/elda27/vibe-planet/internal/hub"
+	"github.com/elda27/vibe-planet/internal/kanban"
 	"github.com/elda27/vibe-planet/internal/store"
 )
 
@@ -55,8 +56,15 @@ func main() {
 		os.Exit(1)
 	}
 
+	if seededCount, seedErr := st.BackfillKanbanWorkspaceSchedules(ctx, kanban.BuildExistingWorkspaceDefaultSchedules); seedErr != nil {
+		slog.Warn("backfill existing workspace default schedules failed", "err", seedErr)
+	} else if seededCount > 0 {
+		slog.Info("backfilled default (disabled) schedules for existing kanban workspaces", "count", seededCount)
+	}
+
 	agentHub := hub.NewHub(st)
 	srv := api.NewServer(cfg, st, authSvc, ca, agentHub)
+	srv.StartWorkspaceScheduler(ctx)
 	if wpClient, wpErr := api.BootstrapWebPushWithProxy(ctx, st, cfg, authSvc.ProxyManager()); wpErr != nil {
 		slog.Warn("Web Push VAPID initialization failed; continuing without Web Push", "err", wpErr)
 	} else {

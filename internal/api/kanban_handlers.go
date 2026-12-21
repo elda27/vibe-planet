@@ -755,6 +755,15 @@ func (s *Server) handleListKanbanWorkspaces(w http.ResponseWriter, r *http.Reque
 		handleStoreErr(w, err)
 		return
 	}
+	for i := range items {
+		s.ensureWorkspaceDefaultSchedulesLoaded(r.Context(), p.User.ID, &items[i])
+		if items[i].Schedules == nil {
+			items[i].Schedules = []store.KanbanScheduleTask{}
+		}
+		if items[i].AllowedModels == nil {
+			items[i].AllowedModels = []store.KanbanWorkspaceModelChoice{}
+		}
+	}
 	s.populateKanbanWorkspaceMatches(r.Context(), p.User.ID, items)
 	writeJSON(w, http.StatusOK, map[string]any{"workspaces": items})
 }
@@ -823,6 +832,32 @@ func (s *Server) handleCreateKanbanWorkspace(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	req.SkillConfig = sanitizedSkill
+	sanitizedAllowed, allowedErr := sanitizeWorkspaceAllowedModels(req.AllowedModels)
+	if allowedErr != nil {
+		writeError(w, http.StatusBadRequest, allowedErr.Error())
+		return
+	}
+	req.AllowedModels = sanitizedAllowed
+	req.ChatSessionID = ""
+
+	if req.Schedules == nil {
+		// Newly created workspace with schedules omitted: populate profile default tasks.
+		// Core defaults are enabled only when caller holds workspace:write scope (preventing PAT escalation).
+		req.Schedules = []store.KanbanScheduleTask{}
+		kanban.MergeDefaultKanbanSchedules(&req, p.HasScope("workspace:write"))
+	} else {
+		if hasEnabledSchedule(req.Schedules) && !p.HasScope("workspace:write") {
+			writeError(w, http.StatusForbidden, "token lacks workspace:write scope to enable scheduled agent execution")
+			return
+		}
+		sanitizedScheds, schedErr := s.sanitizeKanbanSchedulesForUser(r.Context(), p.User.ID, req.Schedules)
+		if schedErr != nil {
+			writeError(w, http.StatusBadRequest, schedErr.Error())
+			return
+		}
+		req.Schedules = sanitizedScheds
+		req.SchedulesSeeded = true
+	}
 
 	created, err := s.resources.CreateKanbanWorkspace(r.Context(), p.User.ID, req)
 	if err != nil {
@@ -865,9 +900,11 @@ func (s *Server) handleUpdateKanbanWorkspace(w http.ResponseWriter, r *http.Requ
 		GroupByParent *bool                       `json:"group_by_parent"`
 		DefaultSort   *string                     `json:"default_sort"`
 		Columns       *[]store.KanbanColumnConfig `json:"columns"`
-		LabelCatalog  *[]store.KanbanLabelDef     `json:"label_catalog"`
-		SkillConfig   *store.KanbanSkillConfig    `json:"skill_config"`
-		Position      *int                        `json:"position"`
+		LabelCatalog  *[]store.KanbanLabelDef             `json:"label_catalog"`
+		SkillConfig   *store.KanbanSkillConfig            `json:"skill_config"`
+		Schedules     *[]store.KanbanScheduleTask         `json:"schedules"`
+		AllowedModels *[]store.KanbanWorkspaceModelChoice `json:"allowed_models"`
+		Position      *int                                `json:"position"`
 	}
 	if !readJSON(w, r, &patch) {
 		return
@@ -925,6 +962,27 @@ func (s *Server) handleUpdateKanbanWorkspace(w http.ResponseWriter, r *http.Requ
 			return
 		}
 		next.SkillConfig = sanitizedSkill
+	}
+	if patch.Schedules != nil {
+		if hasEnabledSchedule(*patch.Schedules) && !p.HasScope("workspace:write") {
+			writeError(w, http.StatusForbidden, "token lacks workspace:write scope to enable scheduled agent execution")
+			return
+		}
+		sanitizedScheds, schedErr := s.sanitizeKanbanSchedulesForUser(r.Context(), p.User.ID, *patch.Schedules)
+		if schedErr != nil {
+			writeError(w, http.StatusBadRequest, schedErr.Error())
+			return
+		}
+		next.Schedules = sanitizedScheds
+		next.SchedulesSeeded = true
+	}
+	if patch.AllowedModels != nil {
+		sanitizedAllowed, allowedErr := sanitizeWorkspaceAllowedModels(*patch.AllowedModels)
+		if allowedErr != nil {
+			writeError(w, http.StatusBadRequest, allowedErr.Error())
+			return
+		}
+		next.AllowedModels = sanitizedAllowed
 	}
 	if patch.Position != nil {
 		next.Position = *patch.Position

@@ -136,6 +136,15 @@ func TestUnauthenticatedRequestsRejectedAcrossProtectedEndpoints(t *testing.T) {
 		{http.MethodPut, "/api/v1/kanban/workspaces/kw-1"},
 		{http.MethodDelete, "/api/v1/kanban/workspaces/kw-1"},
 		{http.MethodPost, "/api/v1/kanban/workspaces/kw-1/sync-skills"},
+		{http.MethodGet, "/api/v1/kanban/workspaces/kw-1/schedule-runs"},
+		{http.MethodGet, "/api/v1/kanban/workspaces/kw-1/sessions"},
+		{http.MethodPost, "/api/v1/kanban/workspaces/kw-1/chat"},
+		{http.MethodPost, "/api/v1/kanban/workspaces/kw-1/schedules/s-1/toggle"},
+		{http.MethodDelete, "/api/v1/kanban/workspaces/kw-1/schedules/s-1"},
+		{http.MethodPost, "/api/v1/kanban/workspaces/kw-1/schedules/s-1/run"},
+		{http.MethodPost, "/api/v1/kanban/workspaces/kw-1/schedules/defaults"},
+		{http.MethodPost, "/api/v1/kanban/workspaces/kw-1/triggers/in_review/h-1/toggle"},
+		{http.MethodDelete, "/api/v1/kanban/workspaces/kw-1/triggers/in_review/h-1"},
 		{http.MethodPost, "/api/v1/kanban/cel/generate"},
 		{http.MethodPost, "/api/v1/kanban/github/sync"},
 
@@ -691,6 +700,8 @@ func TestAuthedRouteTableInteractiveAndPATScopeEnforcement(t *testing.T) {
 		{http.MethodPost, "/api/v1/kanban/workspaces"},
 		{http.MethodPut, "/api/v1/kanban/workspaces/kw-1"},
 		{http.MethodDelete, "/api/v1/kanban/workspaces/kw-1"},
+		{http.MethodPost, "/api/v1/kanban/workspaces/kw-1/schedules/s-1/toggle"},
+		{http.MethodPost, "/api/v1/kanban/workspaces/kw-1/schedules/defaults"},
 		{http.MethodPost, "/api/v1/kanban/github/sync"},
 	}
 	for _, tc := range tasksWriteRoutes {
@@ -717,6 +728,12 @@ func TestAuthedRouteTableInteractiveAndPATScopeEnforcement(t *testing.T) {
 	if rec := doWithPrincipal(http.MethodPost, "/api/v1/tasks/t-1/attempts", wsWriteOnlyPAT); rec.Code != http.StatusForbidden {
 		t.Fatalf("POST /api/v1/tasks/t-1/attempts with workspace:write only: expected 403, got %d", rec.Code)
 	}
+	if rec := doWithPrincipal(http.MethodPost, "/api/v1/kanban/workspaces/kw-1/schedules/s-1/run", tasksOnlyPAT); rec.Code != http.StatusForbidden {
+		t.Fatalf("POST /api/v1/kanban/workspaces/kw-1/schedules/s-1/run with tasks:write only: expected 403, got %d", rec.Code)
+	}
+	if rec := doWithPrincipal(http.MethodPost, "/api/v1/kanban/workspaces/kw-1/schedules/s-1/run", wsWriteOnlyPAT); rec.Code != http.StatusForbidden {
+		t.Fatalf("POST /api/v1/kanban/workspaces/kw-1/schedules/s-1/run with workspace:write only: expected 403, got %d", rec.Code)
+	}
 
 	// 7. requireAnyScope on agents & tasks read endpoints
 	for _, tc := range []struct {
@@ -730,6 +747,7 @@ func TestAuthedRouteTableInteractiveAndPATScopeEnforcement(t *testing.T) {
 		{http.MethodGet, "/api/v1/tasks/t-1", mcpOnlyPAT},
 		{http.MethodGet, "/api/v1/tasks/t-1/attempts", mcpOnlyPAT},
 		{http.MethodGet, "/api/v1/kanban/workspaces", mcpOnlyPAT},
+		{http.MethodGet, "/api/v1/kanban/workspaces/kw-1/schedule-runs", mcpOnlyPAT},
 		{http.MethodPost, "/api/v1/kanban/cel/generate", mcpOnlyPAT},
 	} {
 		rec := doWithPrincipal(tc.method, tc.path, tc.denied)
