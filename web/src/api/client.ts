@@ -855,6 +855,42 @@ export interface CFAccessSettings {
   auto_login: boolean;
 }
 
+export type OutboundProxyGlobalMode = 'env' | 'direct' | 'custom';
+export type ServiceProxyMode = 'inherit' | 'direct' | 'env' | 'custom';
+export type ProxyServiceKey = 'web_push' | 'github' | 'oidc' | 'cf_access';
+
+export interface ServiceProxySettings {
+  mode: ServiceProxyMode;
+  proxy_url?: string;
+  username?: string;
+  password_set: boolean;
+}
+
+export interface OutboundProxySettings {
+  mode: OutboundProxyGlobalMode;
+  http_proxy?: string;
+  https_proxy?: string;
+  no_proxy?: string[];
+  username?: string;
+  password_set: boolean;
+  web_push: ServiceProxySettings;
+  github: ServiceProxySettings;
+  oidc: ServiceProxySettings;
+  cf_access: ServiceProxySettings;
+}
+
+export interface ProxyTestResponse {
+  ok: boolean;
+  service: ProxyServiceKey;
+  target_url: string;
+  route: 'proxy' | 'direct';
+  proxy_url?: string;
+  status_code?: number;
+  proxy_auth_required?: boolean;
+  latency_ms: number;
+  error?: string;
+}
+
 export interface ServerSettingsResponse {
   can_edit: boolean;
   db_override: boolean;
@@ -863,6 +899,7 @@ export interface ServerSettingsResponse {
   agent_cert_ttl_days: number;
   oidc: OIDCSettings;
   cloudflare_access: CFAccessSettings;
+  outbound_proxy?: OutboundProxySettings;
   system: {
     base_url: string;
     trust_domain: string;

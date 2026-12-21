@@ -19,6 +19,7 @@ import {
   KeyRound,
   Lock,
   LogOut,
+  Network,
   Plus,
   RefreshCw,
   RotateCcw,
@@ -51,9 +52,10 @@ import {
   registerPasskey,
 } from '../api/client';
 import { NotificationSettingsPanel } from '../components/NotificationSettingsPanel';
+import { ProxySettingsPanel } from '../components/ProxySettingsPanel';
 import { evaluateFilterPreview } from '../utils/reviewFilterPreview';
 
-export type SettingsTab = 'account' | 'notifications' | 'review' | 'worktree' | 'security' | 'mcp' | 'auth' | 'system';
+export type SettingsTab = 'account' | 'notifications' | 'review' | 'worktree' | 'security' | 'mcp' | 'auth' | 'proxy' | 'system';
 
 export const VALID_SETTINGS_TABS = new Set<SettingsTab>([
   'account',
@@ -63,6 +65,7 @@ export const VALID_SETTINGS_TABS = new Set<SettingsTab>([
   'security',
   'mcp',
   'auth',
+  'proxy',
   'system',
 ]);
 
@@ -354,7 +357,7 @@ export function SettingsPage({
       loadUserReviewSettings().catch(() => {});
     } else if (activeTab === 'security') {
       loadSecurityData().catch(() => {});
-    } else if (activeTab === 'auth' || activeTab === 'system') {
+    } else if (activeTab === 'auth' || activeTab === 'proxy' || activeTab === 'system') {
       loadServerSettings().catch(() => {});
     }
   }, [activeTab, loadUserReviewSettings, loadSecurityData, loadServerSettings]);
@@ -664,6 +667,18 @@ export function SettingsPage({
       desc: 'OIDC・CF Access・登録設定',
       icon: KeyRound,
       badge: authConfig.oidc_enabled ? 'OIDC ON' : undefined,
+    },
+    {
+      id: 'proxy',
+      label: 'プロキシ・通信',
+      desc: '外部通知 Proxy・用途別制御・認証',
+      icon: Network,
+      badge:
+        serverSettings?.outbound_proxy?.mode === 'custom'
+          ? 'CUSTOM'
+          : serverSettings?.outbound_proxy?.mode === 'direct'
+          ? 'DIRECT'
+          : undefined,
     },
     { id: 'system', label: 'システム情報', desc: 'PKI Root CA・エンドポイント', icon: Server },
   ];
@@ -1604,6 +1619,20 @@ export function SettingsPage({
                 </>
               )}
             </div>
+          )}
+
+          {/* ================= PROXY TAB ================= */}
+          {activeTab === 'proxy' && (
+            <ProxySettingsPanel
+              user={user}
+              serverSettings={serverSettings}
+              loading={settingsLoading}
+              onReload={loadServerSettings}
+              onUpdated={(res) => {
+                populateServerSettingsForm(res);
+                onAuthConfigRefresh();
+              }}
+            />
           )}
 
           {/* ================= SYSTEM INFO TAB ================= */}
