@@ -17,8 +17,8 @@ func TestDiscoverLocalProjects(t *testing.T) {
 	stateDir := filepath.Join(home, ".vibe-planet-agent")
 
 	repoAgyOnly := filepath.Join(workspaceRoot, "vibe-planet")
-	repoShared := filepath.Join(workspaceRoot, "dude")
-	repoCodexOnly := filepath.Join(workspaceRoot, "k8s-admin")
+	repoShared := filepath.Join(workspaceRoot, "sample-app")
+	repoCodexOnly := filepath.Join(workspaceRoot, "infra-ops")
 	repoCodexSession := filepath.Join(workspaceRoot, "session-repo")
 	scratchCodex := filepath.Join(home, "Documents", "Codex", "2026-11-01-scratch")
 	untrustedRepo := filepath.Join(workspaceRoot, "untrusted-repo")
@@ -63,12 +63,12 @@ func TestDiscoverLocalProjects(t *testing.T) {
 		}
 	}
 
-	initFakeGit(repoAgyOnly, "https://user:supersecret@github.com/elda27/vibe-planet.git", "feature/import", "main")
-	initFakeGit(repoShared, "https://github.com/elda27/dude.git", "develop", "develop")
-	initFakeGit(repoCodexOnly, "git@github.com:elda27/k8s-admin.git", "master", "")
-	initFakeGit(repoCodexSession, "https://github.com/elda27/session-repo.git", "main", "main")
-	initFakeGit(outsideDir, "https://github.com/elda27/outside.git", "main", "main")
-	initFakeGit(scratchCodex, "https://github.com/elda27/scratch.git", "main", "main")
+	initFakeGit(repoAgyOnly, "https://user:supersecret@github.com/example-org/vibe-planet.git", "feature/import", "main")
+	initFakeGit(repoShared, "https://github.com/example-org/sample-app.git", "develop", "develop")
+	initFakeGit(repoCodexOnly, "git@github.com:example-org/infra-ops.git", "master", "")
+	initFakeGit(repoCodexSession, "https://github.com/example-org/session-repo.git", "main", "main")
+	initFakeGit(outsideDir, "https://github.com/example-org/outside.git", "main", "main")
+	initFakeGit(scratchCodex, "https://github.com/example-org/scratch.git", "main", "main")
 
 	// 1. Antigravity projects (~/.gemini/config/projects/*.json + settings.json)
 	agyProjDir := filepath.Join(home, ".gemini", "config", "projects")
@@ -88,7 +88,7 @@ func TestDiscoverLocalProjects(t *testing.T) {
 	}
 	if err := os.WriteFile(filepath.Join(agyProjDir, "p2.json"), []byte(fmt.Sprintf(`{
   "id": "9815a6e9-465e-4b90-8227-204800d3bf03",
-  "name": "Dude App",
+  "name": "Sample App",
   "projectResources": {
     "resources": [
       { "gitFolder": { "folderUri": "file://%s", "defaultBranch": "develop" } }
@@ -141,7 +141,7 @@ trust_level = "trusted"
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(codexSessionsDir, "rollout-1.jsonl"), []byte(fmt.Sprintf(
-		`{"type":"session_meta","payload":{"id":"s1","cwd":%q,"git":{"branch":"main","repository_url":"https://github.com/elda27/session-repo.git"}}}`,
+		`{"type":"session_meta","payload":{"id":"s1","cwd":%q,"git":{"branch":"main","repository_url":"https://github.com/example-org/session-repo.git"}}}`,
 		repoCodexSession,
 	)+"\n"), 0o644); err != nil {
 		t.Fatal(err)
@@ -192,7 +192,7 @@ trust_level = "trusted"
 	if pAgy.Name != "Vibe Planet Custom" {
 		t.Errorf("expected custom agy name, got %q", pAgy.Name)
 	}
-	if pAgy.RepoURL != "https://github.com/elda27/vibe-planet.git" {
+	if pAgy.RepoURL != "https://github.com/example-org/vibe-planet.git" {
 		t.Errorf("expected sanitized repo URL without credentials, got %q", pAgy.RepoURL)
 	}
 	if pAgy.DefaultBranch != "main" {
@@ -210,8 +210,8 @@ trust_level = "trusted"
 	if !ok {
 		t.Fatalf("expected %s to be discovered", repoShared)
 	}
-	if pShared.Name != "Dude App" {
-		t.Errorf("expected explicit agy name 'Dude App', got %q", pShared.Name)
+	if pShared.Name != "Sample App" {
+		t.Errorf("expected explicit agy name 'Sample App', got %q", pShared.Name)
 	}
 	if !reflect.DeepEqual(pShared.Sources, []string{"agy", "codex", "claude"}) {
 		t.Errorf("expected merged sources [agy codex claude], got %v", pShared.Sources)
@@ -225,7 +225,7 @@ trust_level = "trusted"
 	if !ok {
 		t.Fatalf("expected %s to be discovered", repoCodexOnly)
 	}
-	if pCodex.RepoURL != "git@github.com:elda27/k8s-admin.git" || pCodex.DefaultBranch != "master" {
+	if pCodex.RepoURL != "git@github.com:example-org/infra-ops.git" || pCodex.DefaultBranch != "master" {
 		t.Errorf("unexpected codex project git info: %+v", pCodex)
 	}
 	if !reflect.DeepEqual(pCodex.Sources, []string{"codex"}) || pCodex.DefaultProvider != "codex" {

@@ -32,9 +32,9 @@ const mockProjects = [
   },
   {
     id: 'proj-2',
-    name: 'dude',
-    repo_path: '/workspace/dude',
-    repo_url: 'https://github.com/elda27/dude.git',
+    name: 'sample-app',
+    repo_path: '/workspace/sample-app',
+    repo_url: 'https://github.com/example-org/sample-app.git',
     agent_id: 'agent-1',
     default_provider: 'agy',
     created_at: '2026-01-01T00:00:00Z',
