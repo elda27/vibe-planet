@@ -14,13 +14,13 @@
 <!-- OWASP-INDEX-SUMMARY:START -->
 ### 統合カバレッジダッシュボード (Auto-Generated)
 
-- **全体カバレッジ**: `188 / 188` (**100.0%**) `██████████`（総観点 `198` 件 / 対象外 N/A `10` 件）
-- **自動紐付けテスト参照**: `417` 件（Go Unit: `389`, Playwright E2E: `28`）
+- **全体カバレッジ**: `197 / 197` (**100.0%**) `██████████`（総観点 `207` 件 / 対象外 N/A `10` 件）
+- **自動紐付けテスト参照**: `482` 件（Go Unit: `444`, Playwright E2E: `38`）
 
 | 規格 / ドキュメント | 総観点 | 対象数 | カバー済み | 未カバー | N/A | カバレッジ |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| [OWASP Top 10:2025 Security Test Coverage](./owasp-top10.md) | 71 | 70 | 70 | 0 | 1 | **100.0%** |
-| [OWASP ASVS v5.0.0 Security Test Coverage](./owasp-asvs.md) | 127 | 118 | 118 | 0 | 9 | **100.0%** |
+| [OWASP Top 10:2025 Security Test Coverage](./owasp-top10.md) | 75 | 74 | 74 | 0 | 1 | **100.0%** |
+| [OWASP ASVS v5.0.0 Security Test Coverage](./owasp-asvs.md) | 132 | 123 | 123 | 0 | 9 | **100.0%** |
 <!-- OWASP-INDEX-SUMMARY:END -->
 
 ---
