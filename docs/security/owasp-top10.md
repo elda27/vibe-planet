@@ -12,7 +12,7 @@
 - **対象内カバレッジ**: `74 / 74` (**100.0%**) `██████████`（総観点 `75` 件）
 - **内訳**: ✅ Covered `74` / ⬜ Uncovered `0` / ⚠️ Skipped `0` / ➖ N/A `1`
 - **優先度 / Level 別**: Critical `28/28` | High `33/33` | Medium `12/12` | Low `1/1`
-- **自動紐付けテスト参照数**: `216` 件（Go Unit: `199`, Playwright E2E: `17`）
+- **自動紐付けテスト参照数**: `217` 件（Go Unit: `200`, Playwright E2E: `17`）
 
 | カテゴリ / 章 | 総観点 | 対象数 | カバー済み | 未カバー | N/A | カバレッジ |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -78,7 +78,7 @@
 | `OWASP-A03-01` | A03 / CWE-1104 / CWE-1395: Go / npm 依存パッケージの既知脆弱性スキャン | `infra / deploy-ci` | `govulncheck` および `npm audit` により依存パッケージの既知 CVE を継続検知・修正できること | High | ✅ Covered | [`TestCIWorkflowEnforcesVulnerabilityScanningSBOMAndChecksums`](../../internal/config/deploy_security_test.go#L127) |
 | `OWASP-A03-02` | A03 / CWE-1104: 配布エージェントバイナリの OS/Arch 厳格限定とキャッシュ整合性 | `server / agent-fleet` | 許可された OS/Arch のバイナリのみ配布カタログへ登録し、バイナリ更新時の SHA-256 キャッシュ無効化が正しく機能すること | Medium | ✅ Covered | [`TestCatalogDiscoveryAndCacheInvalidation`](../../internal/agentdist/catalog_test.go#L13) |
 | `OWASP-A03-03` | A03 / CWE-1357: CI/CD ガバナンスと OWASP/ASVS テスト紐付け整合性保証 | `infra / deploy-ci` | `TestRepositoryOWASPCoverageInSync` が CI / `go test` で観点定義とテスト紐付けのドリフト・スキップ放置をブロックすること | Medium | ✅ Covered | [`TestRepositoryOWASPCoverageInSync`](../../internal/owaspcov/verify_repo_test.go#L10) |
-| `OWASP-A03-04` | A03 / CWE-1357: コンテナベースイメージおよびビルドツールチェーンのバージョン固定 | `infra / deploy-ci` | Dockerfile ベースイメージ・Go/Node バージョンがサポート版に固定され、`latest` 依存や外部未検証 CDN 読込を避けていること | Low | ✅ Covered | [`TestPinnedBaseImagesAndNoExternalCDNScripts`](../../internal/config/deploy_security_test.go#L67) |
+| `OWASP-A03-04` | A03 / CWE-1357: コンテナベースイメージおよびビルドツールチェーンのバージョン固定 | `infra / deploy-ci` | Dockerfile ベースイメージ・Go/Node バージョンがサポート版に固定され、`latest` 依存や外部未検証 CDN 読込を避けていること | Low | ✅ Covered | [`TestPinnedBaseImagesAndNoExternalCDNScripts`](../../internal/config/deploy_security_test.go#L67)<br>[`TestCIWorkflowsPinActionsBySHAAndDependabot`](../../internal/config/deploy_security_test.go#L159) |
 
 ### A04:2025 - Cryptographic Failures
 

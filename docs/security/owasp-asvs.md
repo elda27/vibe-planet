@@ -16,7 +16,7 @@
 - **対象内カバレッジ**: `123 / 123` (**100.0%**) `██████████`（総観点 `132` 件）
 - **内訳**: ✅ Covered `123` / ⬜ Uncovered `0` / ⚠️ Skipped `0` / ➖ N/A `9`
 - **優先度 / Level 別**: L1 `65/65` | L2 `48/48` | L3 `10/10`
-- **自動紐付けテスト参照数**: `266` 件（Go Unit: `245`, Playwright E2E: `21`）
+- **自動紐付けテスト参照数**: `267` 件（Go Unit: `246`, Playwright E2E: `21`）
 
 | カテゴリ / 章 | 総観点 | 対象数 | カバー済み | 未カバー | N/A | カバレッジ |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -240,7 +240,7 @@
 | `ASVS-V15-04` | V15.3 Defensive Coding: 非シェル起動 (`exec.Command` 引数配列渡し) とプロバイダ許可リスト | `agent / provider-runner`, `agent / pty-terminal` | プロバイダログイン・AI CLI 起動が固定プロバイダ許可リストと引数配列渡しで行われ、未許可コマンドを実行できないこと | L2 | ✅ Covered | [`TestBuildProviderLoginCommand`](../../internal/agent/provider_auth_test.go#L12)<br>[`TestBuildProviderCommandAllowlistRejectsArbitraryProvider`](../../internal/agent/provider_auth_test.go#L201) |
 | `ASVS-V15-05` | V15.4 Safe Concurrency: ワンタイムトークン消費・Passkey カウンタ更新の競合状態 (TOCTOU) 耐性 | `server / hub`, `server / store` | PoP チャレンジ/チケット・登録トークン (`vpe_`) の並行同時消費で 1 件のみ成功し、Passkey カウンタ CAS 更新競合が安全に排他されること | L2 | ✅ Covered | [`TestEnrollmentTokenExpiryMalformedAndConcurrentConsumption`](../../internal/api/security_controls_integration_test.go#L575)<br>[`TestWebAuthnChallengeSingleUseOriginCloneWarningAndCASConcurrency`](../../internal/auth/security_controls_test.go#L987)<br>[`TestPoPChallengeAndTicketConcurrentConsumptionSingleWinner`](../../internal/hub/hub_test.go#L102) |
 | `ASVS-V15-06` | V15.3 Defensive Coding: PTY コンソールの同時接続上限・アイドル切断・切断時プロセス回収 | `agent / pty-terminal`, `server / workspace-api` | ユーザー/エージェントあたりの PTY 同時接続数上限、無操作アイドル切断、WS 切断時の PTY 子プロセスグループ確実終了（残留シェル防止）が機能すること | L3 | ✅ Covered | [`TestTerminalManagerConcurrencyLimitIdleTimeoutAndProcessGroupCleanup`](../../internal/agent/terminal_test.go#L55)<br>[`TestHubImmediateRevocationDisconnectsAgentAndBrowserWSAndEnforcesPTYLimit`](../../internal/hub/hub_test.go#L154) |
-| `ASVS-V15-07` | V15.2 Architecture & Dependencies: SBOM 生成およびリリースバイナリの再現可能ビルド検証 | `infra / deploy-ci` | CI パイプラインで Go/npm の SBOM 生成・脆弱性チェックおよび配布バイナリのチェックサム記録が自動実行されること | L3 | ✅ Covered | [`TestCIWorkflowEnforcesVulnerabilityScanningSBOMAndChecksums`](../../internal/config/deploy_security_test.go#L127) |
+| `ASVS-V15-07` | V15.2 Architecture & Dependencies: SBOM 生成およびリリースバイナリの再現可能ビルド検証 | `infra / deploy-ci` | CI パイプラインで Go/npm の SBOM 生成・脆弱性チェックおよび配布バイナリのチェックサム記録が自動実行されること | L3 | ✅ Covered | [`TestCIWorkflowEnforcesVulnerabilityScanningSBOMAndChecksums`](../../internal/config/deploy_security_test.go#L127)<br>[`TestCIWorkflowsPinActionsBySHAAndDependabot`](../../internal/config/deploy_security_test.go#L159) |
 | `ASVS-V15-08` | V15.2 Architecture & Dependencies: 初回ペアリングコマンド同梱バイナリの SHA-256 ピンニング・改ざん拒否 | `server / agent-fleet` | 登録コマンドに同梱されたバイナリ取得が対象 OS/Arch 許可リストとサーバ固定 SHA-256 を検証し、改ざん・未対応環境では配置や実行を行わず安全終了すること | L2 | ✅ Covered | [`TestBuildEnrollmentCommandsWithReleases`](../../internal/api/agent_enrollment_test.go#L140)<br>[`TestEnrollmentDownloadCommandEndToEndExecution`](../../internal/api/agent_enrollment_test.go#L227)<br>[`TestHandleCreateEnrollmentTokenIncludesBinaryDownload`](../../internal/api/agent_enrollment_test.go#L369) |
 
 ### V16 - Security Logging and Error Handling

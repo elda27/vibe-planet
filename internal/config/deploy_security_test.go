@@ -154,3 +154,51 @@ func TestCIWorkflowEnforcesVulnerabilityScanningSBOMAndChecksums(t *testing.T) {
 		t.Error(".github/workflows/container.yml must enable container SBOM attestation (sbom: true)")
 	}
 }
+
+// @owasp OWASP-A03-04, ASVS-V15-07
+func TestCIWorkflowsPinActionsBySHAAndDependabot(t *testing.T) {
+	root := repoRootDir(t)
+
+	// 1. All third-party GitHub Actions in .github/workflows/*.yml must be pinned to 40-char commit SHAs.
+	wfDir := filepath.Join(root, ".github", "workflows")
+	entries, err := os.ReadDir(wfDir)
+	if err != nil {
+		t.Fatalf("read .github/workflows: %v", err)
+	}
+	reUses := regexp.MustCompile(`(?m)^\s*-?\s*uses:\s*([^\s#]+)`)
+	reFullSHA := regexp.MustCompile(`^[^@]+@[0-9a-f]{40}$`)
+	for _, e := range entries {
+		if !strings.HasSuffix(e.Name(), ".yml") && !strings.HasSuffix(e.Name(), ".yaml") {
+			continue
+		}
+		raw, err := os.ReadFile(filepath.Join(wfDir, e.Name()))
+		if err != nil {
+			t.Fatalf("read workflow %s: %v", e.Name(), err)
+		}
+		text := string(raw)
+		for _, m := range reUses.FindAllStringSubmatch(text, -1) {
+			actionRef := strings.Trim(m[1], `"'`)
+			if strings.HasPrefix(actionRef, "./") {
+				continue
+			}
+			if !reFullSHA.MatchString(actionRef) {
+				t.Errorf(".github/workflows/%s uses unpinned action %q; pin to full 40-char commit SHA", e.Name(), actionRef)
+			}
+		}
+		if strings.Contains(text, "govulncheck@latest") {
+			t.Errorf(".github/workflows/%s must pin govulncheck to an explicit version tag (not @latest)", e.Name())
+		}
+	}
+
+	// 2. Dependabot must be configured for github-actions, gomod, and npm.
+	depRaw, err := os.ReadFile(filepath.Join(root, ".github", "dependabot.yml"))
+	if err != nil {
+		t.Fatalf("read .github/dependabot.yml: %v", err)
+	}
+	depText := string(depRaw)
+	for _, eco := range []string{"github-actions", "gomod", "npm"} {
+		if !strings.Contains(depText, eco) {
+			t.Errorf(".github/dependabot.yml must configure package-ecosystem %q", eco)
+		}
+	}
+}
