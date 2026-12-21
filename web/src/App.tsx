@@ -54,6 +54,7 @@ import {
 } from './utils/notifications';
 import { useIsWideLandscape } from './utils/mediaQuery';
 import { ScrollDirection, ScrollDirectionTracker } from './utils/scrollDirection';
+import { refreshUserModelSettings, resetUserModelSettingsCache } from './utils/models';
 import {
   UnreadConversationMap,
   clearUnreadForSelection,
@@ -951,6 +952,14 @@ export function App() {
     setNotifications(next);
     apiFetch('/api/v1/notifications', { method: 'DELETE' }).catch(() => {});
   }, []);
+
+  useEffect(() => {
+    if (!user?.id) {
+      resetUserModelSettingsCache();
+      return;
+    }
+    refreshUserModelSettings().catch(() => {});
+  }, [user?.id]);
 
   useEffect(() => {
     if (!user) {
@@ -1937,6 +1946,7 @@ export function App() {
             onNavigateAgents={() => navigateTo('agents', null)}
             onOpenReviewSettings={() => navigateTo('settings', null, false, 'review')}
             onOpenWorktreeSettings={() => navigateTo('settings', null, false, 'worktree')}
+            onOpenModelSettings={() => navigateTo('settings', null, false, 'models')}
             liveEvents={liveEvents}
             wsConnected={wsConnected}
             syncGeneration={syncGeneration}
@@ -1963,6 +1973,7 @@ export function App() {
               onSelectTask={setSelectedTask}
               onViewingSessionChange={setActiveKanbanSessionId}
               onRefresh={loadData}
+              onOpenModelSettings={() => navigateTo('settings', null, false, 'models')}
               liveEvents={liveEvents}
               syncGeneration={syncGeneration}
             />
@@ -1998,6 +2009,7 @@ export function App() {
               user={user}
               hasPassword={hasPassword}
               authConfig={authConfig}
+              agents={agents}
               activeTab={settingsTab}
               onSelectTab={(tab) => navigateTo('settings', null, false, tab)}
               onUserUpdated={(updated, nextHasPw) => {

@@ -102,6 +102,7 @@ interface Props {
   onSelectTask: (t: Task | null) => void;
   onViewingSessionChange?: (sessionId: string) => void;
   onRefresh: () => void;
+  onOpenModelSettings?: () => void;
   liveEvents: LiveEvent[];
   syncGeneration?: number;
 }
@@ -150,6 +151,7 @@ export function KanbanPage({
   onSelectTask,
   onViewingSessionChange,
   onRefresh,
+  onOpenModelSettings,
   liveEvents,
   syncGeneration,
 }: Props) {
@@ -2681,6 +2683,7 @@ export function KanbanPage({
                 }
                 value={runModel}
                 effort={runEffort}
+                onOpenModelSettings={onOpenModelSettings}
                 onChange={(nextModel, nextEffort) => {
                   setRunModel(nextModel);
                   setRunEffort(nextEffort);

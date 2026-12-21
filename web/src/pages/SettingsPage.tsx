@@ -29,11 +29,13 @@ import {
   Shield,
   ShieldAlert,
   ShieldCheck,
+  Sparkles,
   Terminal,
   Trash2,
   User as UserIcon,
 } from 'lucide-react';
 import {
+  Agent,
   AuditLog,
   AuthConfig,
   FilterPresetCategory,
@@ -43,6 +45,7 @@ import {
   ServerSettingsResponse,
   SessionRecord,
   User,
+  UserModelSettings,
   UserNotificationSettings,
   UserReviewSettings,
   UserSettingsResponse,
@@ -51,15 +54,18 @@ import {
   apiFetch,
   registerPasskey,
 } from '../api/client';
+import { ModelSettingsPanel } from '../components/ModelSettingsPanel';
 import { NotificationSettingsPanel } from '../components/NotificationSettingsPanel';
 import { ProxySettingsPanel } from '../components/ProxySettingsPanel';
+import { countActiveModelFilterProviders, useUserModelSettings } from '../utils/models';
 import { evaluateFilterPreview } from '../utils/reviewFilterPreview';
 
-export type SettingsTab = 'account' | 'notifications' | 'review' | 'worktree' | 'security' | 'mcp' | 'auth' | 'proxy' | 'system';
+export type SettingsTab = 'account' | 'notifications' | 'models' | 'review' | 'worktree' | 'security' | 'mcp' | 'auth' | 'proxy' | 'system';
 
 export const VALID_SETTINGS_TABS = new Set<SettingsTab>([
   'account',
   'notifications',
+  'models',
   'review',
   'worktree',
   'security',
@@ -73,6 +79,7 @@ interface Props {
   user: User;
   hasPassword: boolean;
   authConfig: AuthConfig;
+  agents?: Agent[];
   activeTab: SettingsTab;
   onSelectTab: (tab: SettingsTab) => void;
   onUserUpdated: (user: User, hasPassword?: boolean) => void;
@@ -80,6 +87,7 @@ interface Props {
   onLoggedOut: () => void;
   onNotificationSettingsChanged?: (settings: UserNotificationSettings) => void;
   onWebPushSubscriptionChanged?: (subscribed: boolean) => void;
+  onModelSettingsChanged?: (settings: UserModelSettings) => void;
 }
 
 const MCP_TOOLS = [
@@ -145,6 +153,7 @@ export function SettingsPage({
   user,
   hasPassword,
   authConfig,
+  agents = [],
   activeTab,
   onSelectTab,
   onUserUpdated,
@@ -152,7 +161,10 @@ export function SettingsPage({
   onLoggedOut,
   onNotificationSettingsChanged,
   onWebPushSubscriptionChanged,
+  onModelSettingsChanged,
 }: Props) {
+  const cachedModelSettings = useUserModelSettings();
+  const activeModelFilterCount = countActiveModelFilterProviders(cachedModelSettings);
   // Account & Profile state
   const [displayName, setDisplayName] = useState(user.display_name || '');
   const [email, setEmail] = useState(user.email || '');
@@ -645,6 +657,13 @@ export function SettingsPage({
   }[] = [
     { id: 'account', label: 'アカウント', desc: 'プロフィール・パスワード', icon: UserIcon },
     { id: 'notifications', label: '通知', desc: 'Web Push・通知イベント・端末管理', icon: Bell },
+    {
+      id: 'models',
+      label: 'モデル表示',
+      desc: 'プロバイダー別の表示モデル絞り込み',
+      icon: Sparkles,
+      badge: activeModelFilterCount > 0 ? `${activeModelFilterCount}件絞込` : undefined,
+    },
     {
       id: 'review',
       label: 'レビュー・Git',
@@ -2274,6 +2293,13 @@ VP_WORKTREE_MODE=custom VP_WORKTREE_DIR=~/worktrees vibe-planet-agent run`}
             <NotificationSettingsPanel
               onSettingsChanged={onNotificationSettingsChanged}
               onSubscriptionChanged={onWebPushSubscriptionChanged}
+            />
+          )}
+
+          {activeTab === 'models' && (
+            <ModelSettingsPanel
+              agents={agents}
+              onSettingsChanged={onModelSettingsChanged}
             />
           )}
         </div>

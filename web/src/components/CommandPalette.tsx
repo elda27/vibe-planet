@@ -11,6 +11,7 @@ import {
   Server,
   Settings,
   Shield,
+  Sparkles,
   Terminal,
   Zap,
 } from 'lucide-react';
@@ -66,6 +67,7 @@ export function CommandPalette({
     { id: 'projects', label: 'Projects — Repositories & Defaults', icon: FolderGit2 },
     { id: 'agents', label: 'mTLS Agent Fleet & Certificates', icon: Cpu },
     { id: 'settings:account', label: 'Settings: Account & Profile', icon: Settings },
+    { id: 'settings:models', label: 'Settings: Model Visibility & Filtering (表示モデル設定)', icon: Sparkles },
     { id: 'settings:security', label: 'Settings: Security (Passkeys, PATs, Sessions, Audit Log)', icon: Shield },
     { id: 'settings:mcp', label: 'Settings: MCP Server (JSON-RPC 2.0)', icon: Zap },
     { id: 'settings:auth', label: 'Settings: OIDC / SSO & Cloudflare Access', icon: KeyRound },

@@ -789,9 +789,24 @@ export interface GitWorktreePRResult {
   output?: string;
 }
 
+export type ModelFilterMode = 'all' | 'allowlist' | 'denylist';
+
+export interface ProviderModelFilter {
+  mode: ModelFilterMode;
+  allowed_models?: string[];
+  hidden_models?: string[];
+  include_patterns?: string[];
+  exclude_patterns?: string[];
+}
+
+export interface UserModelSettings {
+  providers: Record<string, ProviderModelFilter>;
+}
+
 export interface UserSettingsResponse {
   review: UserReviewSettings;
   worktree?: UserWorktreeSettings;
+  models?: UserModelSettings;
   presets: FilterPresetCategory[];
 }
 

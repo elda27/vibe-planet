@@ -173,6 +173,7 @@ interface Props {
   onNavigateAgents: () => void;
   onOpenReviewSettings?: () => void;
   onOpenWorktreeSettings?: () => void;
+  onOpenModelSettings?: () => void;
   liveEvents: LiveEvent[];
   wsConnected: boolean;
   syncGeneration: number;
@@ -437,6 +438,7 @@ export function ChatPage({
   onNavigateAgents,
   onOpenReviewSettings,
   onOpenWorktreeSettings,
+  onOpenModelSettings,
   liveEvents,
   wsConnected,
   syncGeneration,
@@ -4668,6 +4670,7 @@ export function ChatPage({
                       value={model}
                       effort={reasoningEffort}
                       openTrigger={modelPickerOpenEpoch}
+                      onOpenModelSettings={onOpenModelSettings}
                       onChange={(nextModel, nextEffort) => {
                         modelTouchedKeyRef.current = selectionKey || 'new';
                         setModel(nextModel);
