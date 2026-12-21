@@ -53,7 +53,7 @@ Vibe Planet は、**Paseo** のマルチエージェント管理と **Vibe Kanba
 | Agent リレー URL | `https://vibe-planet-agent.example.com` (PoP フォールバック用) |
 | Namespace | `vibe-planet` (`VP_NAMESPACE` で変更可能) |
 | データベース | CloudNativePG PostgreSQL 17 (`vibe-planet-db`, TLS `verify-full`, RLS 強制) |
-| コンテナレジストリ | `ghcr.io/elda27/vibe-planet:v0.1.26` (GitHub Actions で自動公開) |
+| コンテナレジストリ | `ghcr.io/elda27/vibe-planet:v0.1.27` (GitHub Actions で自動公開) |
 
 ### 環境設定ファイル (`deploy.env`) の作成
 
@@ -75,10 +75,10 @@ $EDITOR deploy/kubernetes/deploy.env
 # 2. Kubernetes へデプロイ
 ./deploy/kubernetes/deploy.sh
 # イメージタグを一時的に上書きする場合:
-# VIBE_PLANET_IMAGE=ghcr.io/elda27/vibe-planet:v0.1.27 ./deploy/kubernetes/deploy.sh
+# VIBE_PLANET_IMAGE=ghcr.io/elda27/vibe-planet:v0.1.28 ./deploy/kubernetes/deploy.sh
 
 # （任意）プライベートレジストリ向けにローカルから Kaniko ビルド & Push する場合:
-# ./deploy/kubernetes/build-kaniko.sh v0.1.26
+# ./deploy/kubernetes/build-kaniko.sh v0.1.27
 ```
 
 ### エージェントの接続 (ゼロフリクション mTLS)
