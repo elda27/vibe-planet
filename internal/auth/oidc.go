@@ -15,6 +15,7 @@ import (
 	"github.com/coreos/go-oidc/v3/oidc"
 	"github.com/elda27/vibe-planet/internal/config"
 	vpcrypto "github.com/elda27/vibe-planet/internal/crypto"
+	"github.com/elda27/vibe-planet/internal/netproxy"
 	"github.com/elda27/vibe-planet/internal/store"
 	"golang.org/x/oauth2"
 )
@@ -90,34 +91,13 @@ func ValidateOIDCIssuerURL(rawURL string, allowInsecure bool) error {
 	return nil
 }
 
-func newSafeOIDCHTTPClient(allowInsecure bool) *http.Client {
-	dialer := &net.Dialer{Timeout: 8 * time.Second, KeepAlive: 30 * time.Second}
-	tr := &http.Transport{
-		Proxy: http.ProxyFromEnvironment,
-		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			host, port, err := net.SplitHostPort(addr)
-			if err != nil {
-				return nil, err
-			}
-			ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
-			if err != nil {
-				return nil, err
-			}
-			if len(ips) == 0 {
-				return nil, fmt.Errorf("no IP addresses resolved for %s", host)
-			}
-			var allowedIP net.IP
-			for _, ipAddr := range ips {
-				if isBlockedSSRFIP(ipAddr.IP, allowInsecure) {
-					return nil, fmt.Errorf("blocked SSRF target IP %s for host %s", ipAddr.IP.String(), host)
-				}
-				if allowedIP == nil {
-					allowedIP = ipAddr.IP
-				}
-			}
-			return dialer.DialContext(ctx, network, net.JoinHostPort(allowedIP.String(), port))
-		},
-	}
+func newSafeOIDCHTTPClient(allowInsecure bool, proxyMgr *netproxy.Manager, svc netproxy.Service) *http.Client {
+	tr := netproxy.NewSafeTransport(netproxy.SafeTransportOptions{
+		Service:     svc,
+		Manager:     proxyMgr,
+		Policy:      netproxy.OIDCPolicy(allowInsecure),
+		DialTimeout: 8 * time.Second,
+	})
 	return &http.Client{
 		Timeout:   15 * time.Second,
 		Transport: tr,
@@ -131,18 +111,22 @@ func newSafeOIDCHTTPClient(allowInsecure bool) *http.Client {
 }
 
 func NewOIDCProvider(ctx context.Context, baseURL string, cfg config.OIDCConfig) (*OIDCProvider, error) {
-	return NewOIDCProviderWithOptions(ctx, baseURL, cfg, false)
+	return NewOIDCProviderWithProxy(ctx, baseURL, cfg, false, nil)
 }
 
 func NewOIDCProviderWithOptions(ctx context.Context, baseURL string, cfg config.OIDCConfig, allowInsecure bool) (*OIDCProvider, error) {
+	return NewOIDCProviderWithProxy(ctx, baseURL, cfg, allowInsecure, nil)
+}
+
+func NewOIDCProviderWithProxy(ctx context.Context, baseURL string, cfg config.OIDCConfig, allowInsecure bool, proxyMgr *netproxy.Manager) (*OIDCProvider, error) {
 	if err := ValidateOIDCIssuerURL(cfg.IssuerURL, allowInsecure); err != nil {
 		return nil, err
 	}
-	httpClient := newSafeOIDCHTTPClient(allowInsecure)
+	httpClient := newSafeOIDCHTTPClient(allowInsecure, proxyMgr, netproxy.ServiceOIDC)
 	ctx = oidc.ClientContext(ctx, httpClient)
 	provider, err := oidc.NewProvider(ctx, cfg.IssuerURL)
 	if err != nil {
-		return nil, fmt.Errorf("discover oidc issuer %s: %w", cfg.IssuerURL, err)
+		return nil, fmt.Errorf("discover oidc issuer %s: %s", cfg.IssuerURL, netproxy.RedactError(err))
 	}
 	scopes := cfg.Scopes
 	if len(scopes) == 0 {
@@ -179,19 +163,24 @@ type OIDCDiscoveryInfo struct {
 
 // DiscoverOIDC probes an issuer URL's OpenID Connect Discovery document without mutating live config.
 func DiscoverOIDC(ctx context.Context, issuerURL string) (*OIDCDiscoveryInfo, error) {
-	return DiscoverOIDCWithOptions(ctx, issuerURL, false)
+	return DiscoverOIDCWithProxy(ctx, issuerURL, false, nil)
 }
 
 // DiscoverOIDCWithOptions probes an OIDC issuer with SSRF protection (allowInsecure should only be true in local dev/tests).
 func DiscoverOIDCWithOptions(ctx context.Context, issuerURL string, allowInsecure bool) (*OIDCDiscoveryInfo, error) {
+	return DiscoverOIDCWithProxy(ctx, issuerURL, allowInsecure, nil)
+}
+
+// DiscoverOIDCWithProxy probes an OIDC issuer using the supplied enterprise outbound proxy manager.
+func DiscoverOIDCWithProxy(ctx context.Context, issuerURL string, allowInsecure bool, proxyMgr *netproxy.Manager) (*OIDCDiscoveryInfo, error) {
 	issuerURL = strings.TrimRight(strings.TrimSpace(issuerURL), "/")
 	if err := ValidateOIDCIssuerURL(issuerURL, allowInsecure); err != nil {
 		return nil, err
 	}
-	ctx = oidc.ClientContext(ctx, newSafeOIDCHTTPClient(allowInsecure))
+	ctx = oidc.ClientContext(ctx, newSafeOIDCHTTPClient(allowInsecure, proxyMgr, netproxy.ServiceOIDC))
 	provider, err := oidc.NewProvider(ctx, issuerURL)
 	if err != nil {
-		return nil, fmt.Errorf("discover oidc issuer %s: %w", issuerURL, err)
+		return nil, fmt.Errorf("discover oidc issuer %s: %s", issuerURL, netproxy.RedactError(err))
 	}
 	var claims struct {
 		Issuer                string   `json:"issuer"`
@@ -295,11 +284,11 @@ func (s *Service) CompleteOIDCLogin(w http.ResponseWriter, r *http.Request) (sto
 		return store.User{}, err
 	}
 
-	safeClient := newSafeOIDCHTTPClient(s.cfg.AllowInsecureOIDC)
+	safeClient := newSafeOIDCHTTPClient(s.cfg.AllowInsecureOIDC, s.proxyMgr, netproxy.ServiceOIDC)
 	exCtx := context.WithValue(r.Context(), oauth2.HTTPClient, safeClient)
 	token, err := op.oauth2.Exchange(exCtx, code, oauth2.VerifierOption(ch.Verifier))
 	if err != nil {
-		return store.User{}, fmt.Errorf("oidc token exchange: %w", err)
+		return store.User{}, fmt.Errorf("oidc token exchange: %s", netproxy.RedactError(err))
 	}
 	rawIDToken, ok := token.Extra("id_token").(string)
 	if !ok || rawIDToken == "" {
@@ -385,28 +374,33 @@ func (s *Service) CompleteOIDCLogin(w http.ResponseWriter, r *http.Request) (sto
 type CFAccessVerifier struct {
 	verifier      *oidc.IDTokenVerifier
 	allowInsecure bool
+	proxyMgr      *netproxy.Manager
 }
 
 func NewCFAccessVerifier(ctx context.Context, cfg config.CFAccessCfg) (*CFAccessVerifier, error) {
-	return NewCFAccessVerifierWithOptions(ctx, cfg, false)
+	return NewCFAccessVerifierWithProxy(ctx, cfg, false, nil)
 }
 
 func NewCFAccessVerifierWithOptions(ctx context.Context, cfg config.CFAccessCfg, allowInsecure bool) (*CFAccessVerifier, error) {
+	return NewCFAccessVerifierWithProxy(ctx, cfg, allowInsecure, nil)
+}
+
+func NewCFAccessVerifierWithProxy(ctx context.Context, cfg config.CFAccessCfg, allowInsecure bool, proxyMgr *netproxy.Manager) (*CFAccessVerifier, error) {
 	teamURL := strings.TrimRight(strings.TrimSpace(cfg.TeamDomain), "/")
 	if err := ValidateOIDCIssuerURL(teamURL, allowInsecure); err != nil {
 		return nil, fmt.Errorf("cloudflare access team_domain: %w", err)
 	}
 	jwksURL := teamURL + "/cdn-cgi/access/certs"
-	safeCtx := oidc.ClientContext(ctx, newSafeOIDCHTTPClient(allowInsecure))
+	safeCtx := oidc.ClientContext(ctx, newSafeOIDCHTTPClient(allowInsecure, proxyMgr, netproxy.ServiceCFAccess))
 	keySet := oidc.NewRemoteKeySet(safeCtx, jwksURL)
 	verifier := oidc.NewVerifier(teamURL, keySet, &oidc.Config{
 		ClientID: cfg.Audience,
 	})
-	return &CFAccessVerifier{verifier: verifier, allowInsecure: allowInsecure}, nil
+	return &CFAccessVerifier{verifier: verifier, allowInsecure: allowInsecure, proxyMgr: proxyMgr}, nil
 }
 
 func (v *CFAccessVerifier) Verify(ctx context.Context, rawJWT string) (email, sub string, err error) {
-	verifyCtx := oidc.ClientContext(ctx, newSafeOIDCHTTPClient(v.allowInsecure))
+	verifyCtx := oidc.ClientContext(ctx, newSafeOIDCHTTPClient(v.allowInsecure, v.proxyMgr, netproxy.ServiceCFAccess))
 	tok, err := v.verifier.Verify(verifyCtx, rawJWT)
 	if err != nil {
 		return "", "", err

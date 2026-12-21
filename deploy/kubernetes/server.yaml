@@ -129,6 +129,72 @@ spec:
                   name: vibe-planet-oidc
                   key: display_name
                   optional: true
+            - name: VP_PROXY_MODE
+              valueFrom:
+                secretKeyRef:
+                  name: vibe-planet-proxy
+                  key: mode
+                  optional: true
+            - name: VP_PROXY_HTTP
+              valueFrom:
+                secretKeyRef:
+                  name: vibe-planet-proxy
+                  key: http_proxy
+                  optional: true
+            - name: VP_PROXY_HTTPS
+              valueFrom:
+                secretKeyRef:
+                  name: vibe-planet-proxy
+                  key: https_proxy
+                  optional: true
+            - name: VP_PROXY_NO_PROXY
+              valueFrom:
+                secretKeyRef:
+                  name: vibe-planet-proxy
+                  key: no_proxy
+                  optional: true
+            - name: VP_PROXY_USERNAME
+              valueFrom:
+                secretKeyRef:
+                  name: vibe-planet-proxy
+                  key: username
+                  optional: true
+            - name: VP_PROXY_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: vibe-planet-proxy
+                  key: password
+                  optional: true
+            - name: VP_PROXY_WEBPUSH_MODE
+              valueFrom:
+                secretKeyRef:
+                  name: vibe-planet-proxy
+                  key: webpush_mode
+                  optional: true
+            - name: VP_PROXY_WEBPUSH_URL
+              valueFrom:
+                secretKeyRef:
+                  name: vibe-planet-proxy
+                  key: webpush_url
+                  optional: true
+            - name: VP_PROXY_GITHUB_MODE
+              valueFrom:
+                secretKeyRef:
+                  name: vibe-planet-proxy
+                  key: github_mode
+                  optional: true
+            - name: VP_PROXY_OIDC_MODE
+              valueFrom:
+                secretKeyRef:
+                  name: vibe-planet-proxy
+                  key: oidc_mode
+                  optional: true
+            - name: VP_PROXY_CF_ACCESS_MODE
+              valueFrom:
+                secretKeyRef:
+                  name: vibe-planet-proxy
+                  key: cf_access_mode
+                  optional: true
           ports:
             - name: http
               containerPort: 8080

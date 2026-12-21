@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/elda27/vibe-planet/internal/netproxy"
 	"github.com/elda27/vibe-planet/internal/store"
 )
 
@@ -101,13 +102,13 @@ func TestFetchGitHubIssuesSafeHTTPClientBlocksInternalSSRF(t *testing.T) {
 		t.Fatal("expected CheckRedirect to reject redirect to RFC1918 private IP")
 	}
 
-	// 3. Direct DialContext against loopback / private / link-local must be rejected
-	tr, ok := safeClient.Transport.(*http.Transport)
-	if !ok || tr.DialContext == nil {
-		t.Fatal("expected safe GitHub HTTP client transport to define custom DialContext")
+	// 3. Direct DialDirectContext against loopback / private / link-local must be rejected
+	tr, ok := safeClient.Transport.(*netproxy.SafeTransport)
+	if !ok {
+		t.Fatal("expected safe GitHub HTTP client transport to be *netproxy.SafeTransport")
 	}
 	for _, addr := range []string{"127.0.0.1:443", "169.254.169.254:80", "10.0.0.1:443", "192.168.1.1:443", "[::1]:443"} {
-		conn, err := tr.DialContext(ctx, "tcp", addr)
+		conn, err := tr.DialDirectContext(ctx, "tcp", addr)
 		if err == nil {
 			_ = conn.Close()
 			t.Errorf("expected DialContext to block internal address %s", addr)

@@ -37,10 +37,11 @@ type ServerConfig struct {
 	MaxPTYsPerUser            int          `json:"max_ptys_per_user,omitempty"`
 	PTYIdleTimeoutMinutes     int          `json:"pty_idle_timeout_minutes,omitempty"`
 	AgentCertTTLDays          int          `json:"agent_cert_ttl_days"`
-	OIDC               *OIDCConfig    `json:"oidc,omitempty"`
-	CloudflareAccess   *CFAccessCfg   `json:"cloudflare_access,omitempty"`
-	TrustedProxyCIDRs  []string       `json:"trusted_proxy_cidrs,omitempty"`
-	AllowInsecureOIDC  bool           `json:"allow_insecure_oidc,omitempty"`
+	OIDC               *OIDCConfig          `json:"oidc,omitempty"`
+	CloudflareAccess   *CFAccessCfg         `json:"cloudflare_access,omitempty"`
+	OutboundProxy      *OutboundProxyConfig `json:"outbound_proxy,omitempty"`
+	TrustedProxyCIDRs  []string             `json:"trusted_proxy_cidrs,omitempty"`
+	AllowInsecureOIDC  bool                 `json:"allow_insecure_oidc,omitempty"`
 }
 
 // OIDCConfig configures an OpenID Connect identity provider.
@@ -162,6 +163,9 @@ func LoadServerConfig(path string) (ServerConfig, error) {
 		}
 	}
 
+	// Enterprise outbound proxy env overrides
+	applyOutboundProxyEnv(&cfg)
+
 	cfg.BaseURL = strings.TrimRight(cfg.BaseURL, "/")
 	cfg.MTLSPublicURL = strings.TrimRight(cfg.MTLSPublicURL, "/")
 	cfg.AgentRelayURL = strings.TrimRight(cfg.AgentRelayURL, "/")
@@ -214,6 +218,11 @@ func (c ServerConfig) Validate() error {
 			return errors.New("cloudflare_access enabled but team_domain or audience is missing")
 		}
 	}
+	if c.OutboundProxy != nil {
+		if err := ValidateOutboundProxyConfig(*c.OutboundProxy); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -256,9 +265,10 @@ type RuntimeSettings struct {
 	RequireInteractivePTY     bool        `json:"require_interactive_pty,omitempty"`
 	MaxPTYsPerUser            int         `json:"max_ptys_per_user,omitempty"`
 	PTYIdleTimeoutMinutes     int         `json:"pty_idle_timeout_minutes,omitempty"`
-	AgentCertTTLDays          int         `json:"agent_cert_ttl_days"`
-	OIDC                      OIDCConfig  `json:"oidc"`
-	CloudflareAccess          CFAccessCfg `json:"cloudflare_access"`
+	AgentCertTTLDays          int                 `json:"agent_cert_ttl_days"`
+	OIDC                      OIDCConfig          `json:"oidc"`
+	CloudflareAccess          CFAccessCfg         `json:"cloudflare_access"`
+	OutboundProxy             OutboundProxyConfig `json:"outbound_proxy"`
 }
 
 // RuntimeSettingsFromConfig extracts editable runtime settings from a ServerConfig.
@@ -283,6 +293,7 @@ func (c ServerConfig) RuntimeSettings() RuntimeSettings {
 			AutoCreate:  true,
 		},
 		CloudflareAccess: CFAccessCfg{},
+		OutboundProxy:    DefaultOutboundProxyConfig(),
 	}
 	if rs.SessionTTLHours <= 0 {
 		rs.SessionTTLHours = 168
@@ -304,6 +315,9 @@ func (c ServerConfig) RuntimeSettings() RuntimeSettings {
 	}
 	if c.CloudflareAccess != nil {
 		rs.CloudflareAccess = *c.CloudflareAccess
+	}
+	if c.OutboundProxy != nil {
+		rs.OutboundProxy = NormalizeOutboundProxyConfig(*c.OutboundProxy)
 	}
 	return rs
 }

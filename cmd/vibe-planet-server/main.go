@@ -57,7 +57,7 @@ func main() {
 
 	agentHub := hub.NewHub(st)
 	srv := api.NewServer(cfg, st, authSvc, ca, agentHub)
-	if wpClient, wpErr := api.BootstrapWebPush(ctx, st, cfg); wpErr != nil {
+	if wpClient, wpErr := api.BootstrapWebPushWithProxy(ctx, st, cfg, authSvc.ProxyManager()); wpErr != nil {
 		slog.Warn("Web Push VAPID initialization failed; continuing without Web Push", "err", wpErr)
 	} else {
 		srv.SetWebPushClient(wpClient)

@@ -10,6 +10,7 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
@@ -24,7 +25,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/elda27/vibe-planet/internal/config"
 	vpcrypto "github.com/elda27/vibe-planet/internal/crypto"
+	"github.com/elda27/vibe-planet/internal/netproxy"
 	"golang.org/x/crypto/hkdf"
 )
 
@@ -349,8 +352,7 @@ func ValidateEndpointURL(raw string, allowLoopbackForTest bool) error {
 	if p := u.Port(); p != "" && p != "443" {
 		return fmt.Errorf("%w: only standard port 443 is permitted", ErrInvalidEndpoint)
 	}
-	if host == "localhost" || strings.HasSuffix(host, ".localhost") ||
-		strings.HasSuffix(host, ".local") || strings.HasSuffix(host, ".internal") {
+	if netproxy.IsInternalHostname(host) {
 		return fmt.Errorf("%w: internal hostname rejected", ErrInvalidEndpoint)
 	}
 	if ip := net.ParseIP(host); ip != nil && isBlockedPushIP(ip) {
@@ -375,60 +377,62 @@ type Client struct {
 	allowLoopback bool
 }
 
-// NewClient constructs a production SSRF-hardened Web Push client.
+// NewClient constructs a production SSRF-hardened Web Push client honoring outbound proxy env vars.
 func NewClient(vapid *VAPIDKeys) *Client {
-	return newClient(vapid, false)
+	return newClient(vapid, false, nil, nil)
+}
+
+// NewClientWithProxyManager constructs a production SSRF-hardened Web Push client wired to
+// a hot-reloadable enterprise outbound proxy manager.
+func NewClientWithProxyManager(vapid *VAPIDKeys, proxyMgr *netproxy.Manager) *Client {
+	return newClient(vapid, false, proxyMgr, nil)
+}
+
+// NewClientWithProxyManagerAndTLSForTest constructs a Web Push client wired to proxyMgr with
+// a custom TLS config (for unit tests verifying HTTPS CONNECT tunneling against local httptest backends).
+func NewClientWithProxyManagerAndTLSForTest(vapid *VAPIDKeys, proxyMgr *netproxy.Manager, tlsCfg *tls.Config) *Client {
+	return newClient(vapid, false, proxyMgr, tlsCfg)
 }
 
 // NewClientWithLoopbackForTest constructs a client permitting loopback httptest servers in unit tests.
 func NewClientWithLoopbackForTest(vapid *VAPIDKeys) *Client {
-	return newClient(vapid, true)
+	return newClient(vapid, true, nil, nil)
 }
 
-func newClient(vapid *VAPIDKeys, allowLoopback bool) *Client {
-	dialer := &net.Dialer{
-		Timeout:   8 * time.Second,
-		KeepAlive: 30 * time.Second,
-	}
-	transport := &http.Transport{
-		Proxy:               nil, // Do not honor untrusted proxy for push SSRF surface
-		MaxIdleConns:        16,
-		IdleConnTimeout:     30 * time.Second,
-		TLSHandshakeTimeout: 8 * time.Second,
-		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			if allowLoopback {
-				return dialer.DialContext(ctx, network, addr)
-			}
-			host, port, err := net.SplitHostPort(addr)
-			if err != nil {
-				return nil, fmt.Errorf("%w: invalid dial target", ErrInvalidEndpoint)
-			}
-			ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
-			if err != nil || len(ips) == 0 {
-				return nil, fmt.Errorf("resolve push host: %w", err)
-			}
-			for _, ipAddr := range ips {
-				if isBlockedPushIP(ipAddr.IP) {
-					return nil, fmt.Errorf("%w: resolved non-public IP %s", ErrInvalidEndpoint, ipAddr.IP.String())
-				}
-			}
-			var lastErr error
-			for _, ipAddr := range ips {
-				conn, err := dialer.DialContext(ctx, network, net.JoinHostPort(ipAddr.IP.String(), port))
-				if err == nil {
-					return conn, nil
-				}
-				lastErr = err
-			}
-			return nil, lastErr
-		},
+func newClient(vapid *VAPIDKeys, allowLoopback bool, proxyMgr *netproxy.Manager, tlsCfg *tls.Config) *Client {
+	var rt http.RoundTripper
+	if allowLoopback {
+		directCfg := config.OutboundProxyConfig{Mode: config.ProxyModeDirect}
+		rt = netproxy.NewSafeTransport(netproxy.SafeTransportOptions{
+			Service:      netproxy.ServiceWebPush,
+			StaticConfig: &directCfg,
+			Policy: netproxy.TargetPolicy{
+				AllowLoopbackDirect: true,
+			},
+			TLSClientConfig:     tlsCfg,
+			MaxIdleConns:        16,
+			IdleConnTimeout:     30 * time.Second,
+			TLSHandshakeTimeout: 8 * time.Second,
+			DialTimeout:         8 * time.Second,
+		})
+	} else {
+		rt = netproxy.NewSafeTransport(netproxy.SafeTransportOptions{
+			Service:             netproxy.ServiceWebPush,
+			Manager:             proxyMgr,
+			Policy:              netproxy.StrictExternalPolicy(443),
+			TLSClientConfig:     tlsCfg,
+			MaxIdleConns:        16,
+			IdleConnTimeout:     30 * time.Second,
+			TLSHandshakeTimeout: 8 * time.Second,
+			DialTimeout:         8 * time.Second,
+		})
 	}
 	return &Client{
 		vapid:         vapid,
 		allowLoopback: allowLoopback,
 		httpClient: &http.Client{
 			Timeout:   10 * time.Second,
-			Transport: transport,
+			Transport: rt,
 			CheckRedirect: func(req *http.Request, via []*http.Request) error {
 				return errors.New("redirects are disallowed for web push endpoints")
 			},
@@ -485,7 +489,7 @@ func (c *Client) Send(ctx context.Context, sub Subscription, payload []byte, opt
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return fmt.Errorf("web push http request: %w", err)
+		return fmt.Errorf("web push http request: %s", netproxy.RedactError(err))
 	}
 	defer func() {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))

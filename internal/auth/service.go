@@ -18,6 +18,7 @@ import (
 
 	"github.com/elda27/vibe-planet/internal/config"
 	vpcrypto "github.com/elda27/vibe-planet/internal/crypto"
+	"github.com/elda27/vibe-planet/internal/netproxy"
 	"github.com/elda27/vibe-planet/internal/store"
 	"golang.org/x/crypto/argon2"
 )
@@ -58,6 +59,7 @@ type Service struct {
 	passkeys       *PasskeyManager
 	limiter        *RateLimiter
 	trustedProxies []*net.IPNet
+	proxyMgr       *netproxy.Manager
 
 	mu               sync.RWMutex
 	runtime          config.RuntimeSettings
@@ -82,6 +84,7 @@ func NewService(ctx context.Context, cfg config.ServerConfig, st AuthStore) (*Se
 		store:          st,
 		limiter:        NewRateLimiter(),
 		trustedProxies: parseTrustedProxies(cfg.TrustedProxyCIDRs),
+		proxyMgr:       netproxy.NewManager(baseRS.OutboundProxy),
 		reauthAt:       make(map[string]time.Time),
 	}
 
@@ -113,9 +116,10 @@ func NewService(ctx context.Context, cfg config.ServerConfig, st AuthStore) (*Se
 	}
 	svc.runtime = activeRS
 	svc.dbOverride = fromDB
+	svc.proxyMgr.Update(activeRS.OutboundProxy)
 
 	if activeRS.OIDC.Enabled {
-		op, err := NewOIDCProviderWithOptions(ctx, cfg.BaseURL, activeRS.OIDC, cfg.AllowInsecureOIDC)
+		op, err := NewOIDCProviderWithProxy(ctx, cfg.BaseURL, activeRS.OIDC, cfg.AllowInsecureOIDC, svc.proxyMgr)
 		if err != nil {
 			if fromDB {
 				slog.Warn("persisted OIDC settings failed to initialize; keeping server up so admin can fix in Settings", "err", err)
@@ -129,7 +133,7 @@ func NewService(ctx context.Context, cfg config.ServerConfig, st AuthStore) (*Se
 	}
 
 	if activeRS.CloudflareAccess.Enabled {
-		cf, err := NewCFAccessVerifierWithOptions(ctx, activeRS.CloudflareAccess, cfg.AllowInsecureOIDC)
+		cf, err := NewCFAccessVerifierWithProxy(ctx, activeRS.CloudflareAccess, cfg.AllowInsecureOIDC, svc.proxyMgr)
 		if err != nil {
 			if fromDB {
 				slog.Warn("persisted Cloudflare Access verifier failed to initialize", "err", err)
@@ -181,6 +185,7 @@ func normalizeRuntimeSettings(rs config.RuntimeSettings) config.RuntimeSettings 
 
 	rs.CloudflareAccess.TeamDomain = strings.TrimRight(strings.TrimSpace(rs.CloudflareAccess.TeamDomain), "/")
 	rs.CloudflareAccess.Audience = strings.TrimSpace(rs.CloudflareAccess.Audience)
+	rs.OutboundProxy = config.NormalizeOutboundProxyConfig(rs.OutboundProxy)
 	return rs
 }
 
@@ -190,6 +195,9 @@ func validateRuntimeSettings(rs config.RuntimeSettings, allowInsecureOIDC bool) 
 	}
 	if rs.AgentCertTTLDays < 1 || rs.AgentCertTTLDays > 365 {
 		return errors.New("agent_cert_ttl_days must be between 1 and 365")
+	}
+	if err := config.ValidateOutboundProxyConfig(rs.OutboundProxy); err != nil {
+		return err
 	}
 	if rs.OIDC.Enabled {
 		if err := ValidateOIDCIssuerURL(rs.OIDC.IssuerURL, allowInsecureOIDC); err != nil {
@@ -230,8 +238,9 @@ func cleanStringList(items []string) []string {
 	return out
 }
 
-func (s *Service) Config() config.ServerConfig { return s.cfg }
-func (s *Service) Store() AuthStore            { return s.store }
+func (s *Service) Config() config.ServerConfig    { return s.cfg }
+func (s *Service) Store() AuthStore               { return s.store }
+func (s *Service) ProxyManager() *netproxy.Manager { return s.proxyMgr }
 
 func (s *Service) SetSessionRevokedHook(fn func(userID, sessionID string)) {
 	s.mu.Lock()
@@ -432,11 +441,13 @@ func (s *Service) ApplyRuntimeSettings(ctx context.Context, next config.RuntimeS
 		return err
 	}
 
+	candidateProxyMgr := netproxy.NewManager(next.OutboundProxy)
+
 	var newOIDC *OIDCProvider
 	if next.OIDC.Enabled {
 		discCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 		defer cancel()
-		op, err := NewOIDCProviderWithOptions(discCtx, s.cfg.BaseURL, next.OIDC, s.cfg.AllowInsecureOIDC)
+		op, err := NewOIDCProviderWithProxy(discCtx, s.cfg.BaseURL, next.OIDC, s.cfg.AllowInsecureOIDC, candidateProxyMgr)
 		if err != nil {
 			return fmt.Errorf("OIDC provider validation failed: %w", err)
 		}
@@ -445,7 +456,7 @@ func (s *Service) ApplyRuntimeSettings(ctx context.Context, next config.RuntimeS
 
 	var newCF *CFAccessVerifier
 	if next.CloudflareAccess.Enabled {
-		cf, err := NewCFAccessVerifierWithOptions(context.Background(), next.CloudflareAccess, s.cfg.AllowInsecureOIDC)
+		cf, err := NewCFAccessVerifierWithProxy(context.Background(), next.CloudflareAccess, s.cfg.AllowInsecureOIDC, s.proxyMgr)
 		if err != nil {
 			return fmt.Errorf("Cloudflare Access initialization failed: %w", err)
 		}
@@ -462,16 +473,18 @@ func (s *Service) ApplyRuntimeSettings(ctx context.Context, next config.RuntimeS
 			return fmt.Errorf("encrypt runtime settings: %w", err)
 		}
 		meta, _ := json.Marshal(map[string]any{
-			"version":            1,
-			"oidc_enabled":       next.OIDC.Enabled,
-			"cf_access_enabled":  next.CloudflareAccess.Enabled,
-			"allow_registration": next.AllowRegistration,
+			"version":             1,
+			"oidc_enabled":        next.OIDC.Enabled,
+			"cf_access_enabled":   next.CloudflareAccess.Enabled,
+			"allow_registration":  next.AllowRegistration,
+			"outbound_proxy_mode": next.OutboundProxy.Mode,
 		})
 		if err := s.store.PutSystemSetting(ctx, runtimeSettingsKey, meta, enc, updatedBy); err != nil {
 			return fmt.Errorf("persist runtime settings: %w", err)
 		}
 	}
 
+	s.proxyMgr.Update(next.OutboundProxy)
 	s.mu.Lock()
 	s.runtime = next
 	s.dbOverride = true
@@ -490,13 +503,14 @@ func (s *Service) ResetRuntimeSettings(ctx context.Context) error {
 		}
 	}
 	base := normalizeRuntimeSettings(s.baseRuntime)
+	s.proxyMgr.Update(base.OutboundProxy)
 
 	var newOIDC *OIDCProvider
 	var oidcErr string
 	if base.OIDC.Enabled {
 		discCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 		defer cancel()
-		op, err := NewOIDCProviderWithOptions(discCtx, s.cfg.BaseURL, base.OIDC, s.cfg.AllowInsecureOIDC)
+		op, err := NewOIDCProviderWithProxy(discCtx, s.cfg.BaseURL, base.OIDC, s.cfg.AllowInsecureOIDC, s.proxyMgr)
 		if err != nil {
 			oidcErr = err.Error()
 		} else {
@@ -506,7 +520,7 @@ func (s *Service) ResetRuntimeSettings(ctx context.Context) error {
 
 	var newCF *CFAccessVerifier
 	if base.CloudflareAccess.Enabled {
-		if cf, err := NewCFAccessVerifierWithOptions(context.Background(), base.CloudflareAccess, s.cfg.AllowInsecureOIDC); err == nil {
+		if cf, err := NewCFAccessVerifierWithProxy(context.Background(), base.CloudflareAccess, s.cfg.AllowInsecureOIDC, s.proxyMgr); err == nil {
 			newCF = cf
 		}
 	}

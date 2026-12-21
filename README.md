@@ -131,6 +131,28 @@ kubectl -n vibe-planet create secret generic vibe-planet-oidc \
 kubectl -n vibe-planet rollout restart deployment/vibe-planet
 ```
 
+### エンタープライズ Proxy 対応（外部通信 Proxy / エージェント間 非 Proxy）
+
+Vibe Planet は、サーバー側の外部通信（Web Push 通知・GitHub API・OIDC / Cloudflare Access）と、エージェント ↔ サーバー間通信（Post-Quantum TLS 1.3 mTLS / PoP）のプロキシ経路を明確に分離して運用できます。
+
+- **サーバー側（管理者 Web UI「設定 → プロキシ・通信」または環境変数 / `vibe-planet.json` / K8s Secret）**:
+  - 共通モード (`env` / `custom` / `direct`)、`NO_PROXY`（CIDR・ドメインワイルドカード・ホスト:ポート）、Basic 認証（AES-256-GCM 暗号化保存・ログ/API マスク）、および用途別上書き（`web_push` / `github` / `oidc` / `cf_access`）に対応し、設定画面から保存前に疎通テストを実行できます。
+  - Kubernetes では任意の `vibe-planet-proxy` Secret を作成して反映できます:
+    ```bash
+    kubectl -n vibe-planet create secret generic vibe-planet-proxy \
+      --from-literal=mode="custom" \
+      --from-literal=https_proxy="http://proxy.corp.local:8080" \
+      --from-literal=no_proxy="localhost,127.0.0.1,10.0.0.0/8,.corp.local" \
+      --from-literal=username="proxy-user" \
+      --from-literal=password="<PROXY_PASSWORD>" \
+      --from-literal=oidc_mode="direct"
+    kubectl -n vibe-planet rollout restart deployment/vibe-planet
+    ```
+- **エージェント側 (`vibe-planet-agent` / `vibe-planet-cli`)**:
+  - エージェント ↔ サーバー間通信は既定で **非 Proxy (`direct`)** のため、ホストに `HTTPS_PROXY` が設定されていても直接 mTLS 通信を妨げません。
+  - 外部 Relay のみ Proxy を経由させたい場合は `--proxy-mode relay-only --proxy http://proxy.corp.local:8080`（または `VP_AGENT_PROXY_MODE` / `VP_AGENT_PROXY_URL` / `VP_AGENT_PROXY_USERNAME` / `VP_AGENT_PROXY_PASSWORD`）を指定します。
+  - 子プロセス（`claude` / `codex` / `copilot` / `gemini` / `git` / PTY）にはホストの外部 Proxy 環境変数（または `--child-http-proxy` / `--child-https-proxy` / `--child-no-proxy`）を分離して引き継ぎ、`vibe-planet-agent service install` で OS サービス定義 (`0600`) に永続化されます。
+
 ### 初期管理者パスワードの確認
 
 ```bash

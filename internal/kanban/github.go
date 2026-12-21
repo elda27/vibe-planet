@@ -3,6 +3,7 @@ package kanban
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -14,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/elda27/vibe-planet/internal/netproxy"
 	"github.com/elda27/vibe-planet/internal/store"
 )
 
@@ -85,7 +87,7 @@ func validateExternalHTTPSURL(raw string) error {
 		return fmt.Errorf("blocked external URL with embedded credentials")
 	}
 	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
-	if host == "" || host == "localhost" || strings.HasSuffix(host, ".localhost") || strings.HasSuffix(host, ".internal") {
+	if netproxy.IsInternalHostname(host) {
 		return fmt.Errorf("blocked internal host %q", host)
 	}
 	if ip := net.ParseIP(host); ip != nil && isBlockedExternalIP(ip) {
@@ -95,34 +97,31 @@ func validateExternalHTTPSURL(raw string) error {
 }
 
 // NewSafeGitHubHTTPClient returns an HTTP client hardened against SSRF with
-// DialContext IP validation, redirect target checking, and strict timeouts.
+// enterprise proxy routing, DialContext IP validation, redirect target checking, and strict timeouts.
 func NewSafeGitHubHTTPClient() *http.Client {
-	dialer := &net.Dialer{Timeout: 8 * time.Second, KeepAlive: 30 * time.Second}
-	tr := &http.Transport{
-		Proxy:               http.ProxyFromEnvironment,
+	return NewSafeGitHubHTTPClientWithProxy(nil)
+}
+
+// NewSafeGitHubHTTPClientWithProxy returns an SSRF-hardened GitHub HTTP client wired to proxyMgr.
+func NewSafeGitHubHTTPClientWithProxy(proxyMgr *netproxy.Manager) *http.Client {
+	return newSafeGitHubHTTPClient(proxyMgr, nil)
+}
+
+// NewSafeGitHubHTTPClientWithProxyAndTLSForTest returns a GitHub HTTP client with custom TLS config
+// for testing CONNECT proxy tunneling against local httptest backends.
+func NewSafeGitHubHTTPClientWithProxyAndTLSForTest(proxyMgr *netproxy.Manager, tlsCfg *tls.Config) *http.Client {
+	return newSafeGitHubHTTPClient(proxyMgr, tlsCfg)
+}
+
+func newSafeGitHubHTTPClient(proxyMgr *netproxy.Manager, tlsCfg *tls.Config) *http.Client {
+	tr := netproxy.NewSafeTransport(netproxy.SafeTransportOptions{
+		Service:             netproxy.ServiceGitHub,
+		Manager:             proxyMgr,
+		Policy:              netproxy.StrictExternalPolicy(0),
+		TLSClientConfig:     tlsCfg,
 		TLSHandshakeTimeout: 8 * time.Second,
-		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			host, port, err := net.SplitHostPort(addr)
-			if err != nil {
-				return nil, err
-			}
-			ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
-			if err != nil {
-				return nil, err
-			}
-			var allowed []net.IP
-			for _, ipAddr := range ips {
-				if isBlockedExternalIP(ipAddr.IP) {
-					return nil, fmt.Errorf("blocked connection to non-public/internal address %s", ipAddr.IP.String())
-				}
-				allowed = append(allowed, ipAddr.IP)
-			}
-			if len(allowed) == 0 {
-				return nil, fmt.Errorf("no routable IP found for %s", host)
-			}
-			return dialer.DialContext(ctx, network, net.JoinHostPort(allowed[0].String(), port))
-		},
-	}
+		DialTimeout:         8 * time.Second,
+	})
 	return &http.Client{
 		Timeout:   20 * time.Second,
 		Transport: tr,

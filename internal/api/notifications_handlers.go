@@ -17,6 +17,7 @@ import (
 	"github.com/elda27/vibe-planet/internal/config"
 	vpcrypto "github.com/elda27/vibe-planet/internal/crypto"
 	"github.com/elda27/vibe-planet/internal/hub"
+	"github.com/elda27/vibe-planet/internal/netproxy"
 	"github.com/elda27/vibe-planet/internal/store"
 	"github.com/elda27/vibe-planet/internal/webpush"
 )
@@ -50,6 +51,12 @@ type vapidSettingMeta struct {
 // BootstrapWebPush loads or auto-generates the server's ECDSA P-256 VAPID keypair,
 // encrypting the private scalar at rest with AES-256-GCM inside system_settings.
 func BootstrapWebPush(ctx context.Context, st *store.Store, cfg config.ServerConfig) (*webpush.Client, error) {
+	return BootstrapWebPushWithProxy(ctx, st, cfg, nil)
+}
+
+// BootstrapWebPushWithProxy loads or generates VAPID keys and constructs a Web Push client
+// wired to the server's hot-reloadable enterprise outbound proxy manager.
+func BootstrapWebPushWithProxy(ctx context.Context, st *store.Store, cfg config.ServerConfig, proxyMgr *netproxy.Manager) (*webpush.Client, error) {
 	subject := "mailto:notifications@" + strings.TrimSpace(cfg.TrustDomain)
 	if strings.TrimSpace(cfg.TrustDomain) == "" {
 		subject = "mailto:notifications@vibe-planet.local"
@@ -63,7 +70,7 @@ func BootstrapWebPush(ctx context.Context, st *store.Store, cfg config.ServerCon
 			_ = json.Unmarshal(rec.ValueJSON, &meta)
 			if kp, loadErr := webpush.LoadVAPIDKeys(meta.PublicKey, meta.Subject, rec.EncryptedBlob, encKey); loadErr == nil {
 				slog.Info("loaded persisted Web Push VAPID keys", "subject", kp.Subject)
-				return webpush.NewClient(kp), nil
+				return webpush.NewClientWithProxyManager(kp, proxyMgr), nil
 			} else {
 				slog.Warn("failed to decrypt persisted VAPID keys; regenerating", "err", loadErr)
 			}
@@ -93,7 +100,7 @@ func BootstrapWebPush(ctx context.Context, st *store.Store, cfg config.ServerCon
 		}
 		slog.Info("generated and persisted Web Push VAPID keys", "subject", kp.Subject)
 	}
-	return webpush.NewClient(kp), nil
+	return webpush.NewClientWithProxyManager(kp, proxyMgr), nil
 }
 
 func (s *Server) SetWebPushClient(c *webpush.Client) {

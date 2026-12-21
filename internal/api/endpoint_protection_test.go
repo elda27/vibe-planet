@@ -551,6 +551,7 @@ func TestAuthedRouteTableInteractiveAndPATScopeEnforcement(t *testing.T) {
 		{http.MethodPut, "/api/v1/settings/server"},
 		{http.MethodPost, "/api/v1/settings/server/reset"},
 		{http.MethodPost, "/api/v1/settings/oidc/test"},
+		{http.MethodPost, "/api/v1/settings/proxy/test"},
 		{http.MethodPut, "/api/v1/settings/user"},
 		{http.MethodPost, "/api/v1/notifications/read-all"},
 		{http.MethodPost, "/api/v1/notifications/read-by-target"},
@@ -769,6 +770,7 @@ func TestServerSettingsAdminRBACThroughRouter(t *testing.T) {
 		{http.MethodPut, "/api/v1/settings/server", `{"allow_registration":true}`},
 		{http.MethodPost, "/api/v1/settings/server/reset", `{}`},
 		{http.MethodPost, "/api/v1/settings/oidc/test", `{"issuer_url":"https://sso.example.com"}`},
+		{http.MethodPost, "/api/v1/settings/proxy/test", `{"service":"web_push"}`},
 	} {
 		req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
 		req = req.WithContext(auth.WithPrincipal(req.Context(), memberSession))

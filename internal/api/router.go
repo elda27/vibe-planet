@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"io"
@@ -20,6 +21,8 @@ import (
 	"github.com/elda27/vibe-planet/internal/config"
 	vpcrypto "github.com/elda27/vibe-planet/internal/crypto"
 	"github.com/elda27/vibe-planet/internal/hub"
+	"github.com/elda27/vibe-planet/internal/kanban"
+	"github.com/elda27/vibe-planet/internal/netproxy"
 	"github.com/elda27/vibe-planet/internal/store"
 	"github.com/elda27/vibe-planet/internal/webpush"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -70,8 +73,9 @@ type Server struct {
 	releaseSigMu      sync.Mutex
 	releaseSigCache   map[string]string
 	publicDownloadSem chan struct{}
-	githubAPIBaseURL  string
-	githubHTTPClient  *http.Client
+	githubAPIBaseURL   string
+	githubHTTPClient   *http.Client
+	proxyTestTLSConfig *tls.Config
 }
 
 func NewServer(cfg config.ServerConfig, st *store.Store, authSvc *auth.Service, ca *vpcrypto.CA, h *hub.Hub) *Server {
@@ -96,6 +100,10 @@ func NewServer(cfg config.ServerConfig, st *store.Store, authSvc *auth.Service, 
 			h.DisconnectUserSession(userID, sessionID, "session revoked")
 		})
 	}
+	var proxyMgr *netproxy.Manager
+	if authSvc != nil {
+		proxyMgr = authSvc.ProxyManager()
+	}
 	srv := &Server{
 		cfg:          cfg,
 		store:        st,
@@ -111,6 +119,7 @@ func NewServer(cfg config.ServerConfig, st *store.Store, authSvc *auth.Service, 
 		releases:          agentdist.NewCatalog(cfg.AgentBinDir),
 		releaseSigCache:   make(map[string]string),
 		publicDownloadSem: make(chan struct{}, maxConcurrentPublicAgentDownloads),
+		githubHTTPClient:  kanban.NewSafeGitHubHTTPClientWithProxy(proxyMgr),
 	}
 	if h != nil {
 		h.SetTaskTransitionCallback(func(userID string, before, after store.Task) {
@@ -196,6 +205,7 @@ func (s *Server) authedMux() *http.ServeMux {
 	authed.HandleFunc("PUT /api/v1/settings/server", requireInteractive(s.handleUpdateServerSettings))
 	authed.HandleFunc("POST /api/v1/settings/server/reset", requireInteractive(s.handleResetServerSettings))
 	authed.HandleFunc("POST /api/v1/settings/oidc/test", requireInteractive(s.handleTestOIDC))
+	authed.HandleFunc("POST /api/v1/settings/proxy/test", requireInteractive(s.handleTestProxy))
 	authed.HandleFunc("GET /api/v1/settings/user", requireScope("workspace:read", s.handleGetUserSettings))
 	authed.HandleFunc("PUT /api/v1/settings/user", requireInteractive(s.handleUpdateUserSettings))
 
