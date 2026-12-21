@@ -14,6 +14,7 @@ import (
 	"syscall"
 
 	"github.com/elda27/vibe-planet/internal/agent"
+	"github.com/elda27/vibe-planet/internal/netproxy"
 	"github.com/elda27/vibe-planet/internal/version"
 )
 
@@ -41,6 +42,12 @@ func main() {
 		wtDir := fs.String("worktree-dir", os.Getenv("VP_WORKTREE_DIR"), "Custom base directory when --worktree-mode=custom")
 		stateDir := fs.String("state-dir", agent.DefaultStateDir(), "Directory to store agent certificates & state")
 		insecure := fs.Bool("insecure", false, "Skip TLS verification during enrollment (local dev only)")
+		proxyMode := fs.String("proxy-mode", os.Getenv("VP_AGENT_PROXY_MODE"), "Control-plane proxy mode (direct|relay-only|env|custom; default direct)")
+		proxyURL := fs.String("proxy", os.Getenv("VP_AGENT_PROXY_URL"), "Optional HTTP/HTTPS proxy URL for control-plane relay/custom mode")
+		noProxy := fs.String("no-proxy", os.Getenv("VP_AGENT_NO_PROXY"), "Comma-separated NO_PROXY patterns (domains, CIDRs, hosts)")
+		childHTTPProxy := fs.String("child-http-proxy", os.Getenv("VP_CHILD_HTTP_PROXY"), "Optional HTTP_PROXY injected into spawned AI CLIs/PTYs")
+		childHTTPSProxy := fs.String("child-https-proxy", os.Getenv("VP_CHILD_HTTPS_PROXY"), "Optional HTTPS_PROXY injected into spawned AI CLIs/PTYs")
+		childNoProxy := fs.String("child-no-proxy", os.Getenv("VP_CHILD_NO_PROXY"), "Optional NO_PROXY injected into spawned AI CLIs/PTYs")
 		_ = fs.Parse(os.Args[2:])
 
 		st, err := agent.Enroll(ctx, agent.EnrollOptions{
@@ -54,13 +61,23 @@ func main() {
 			WorktreeBaseDir: *wtDir,
 			StateDir:        *stateDir,
 			InsecureTLS:     *insecure,
+			Proxy: agent.ProxySettings{
+				ControlPlaneMode: *proxyMode,
+				ProxyURL:         *proxyURL,
+				ProxyUsername:    os.Getenv("VP_AGENT_PROXY_USERNAME"),
+				ProxyPassword:    os.Getenv("VP_AGENT_PROXY_PASSWORD"),
+				NoProxy:          splitCSV(*noProxy),
+				ChildHTTPProxy:   *childHTTPProxy,
+				ChildHTTPSProxy:  *childHTTPSProxy,
+				ChildNoProxy:     *childNoProxy,
+			},
 		})
 		if err != nil {
 			slog.Error("enrollment failed", "err", err)
 			os.Exit(1)
 		}
-		fmt.Printf("Enrolled successfully!\n  Agent ID:      %s\n  SPIFFE ID:     %s\n  Root CA:       %s\n  Agent Key:     %s\n  Cert Serial:   %s\n  Cert Expires:  %s\n  mTLS Endpoint: %s\n  Relay URL:     %s\n  State Dir:     %s\n",
-			st.AgentID, st.SPIFFEID, st.CAAlgorithm, st.CertAlgorithm, st.CertSerial, st.CertExpiresAt, st.MTLSEndpoint, st.ServerURL, *stateDir)
+		fmt.Printf("Enrolled successfully!\n  Agent ID:      %s\n  SPIFFE ID:     %s\n  Root CA:       %s\n  Agent Key:     %s\n  Cert Serial:   %s\n  Cert Expires:  %s\n  mTLS Endpoint: %s\n  Relay URL:     %s\n  Proxy Mode:    %s\n  State Dir:     %s\n",
+			st.AgentID, st.SPIFFEID, st.CAAlgorithm, st.CertAlgorithm, st.CertSerial, st.CertExpiresAt, st.MTLSEndpoint, st.ServerURL, st.Proxy.ControlPlaneMode, *stateDir)
 
 	case "run":
 		fs := flag.NewFlagSet("run", flag.ExitOnError)
@@ -68,6 +85,12 @@ func main() {
 		roots := fs.String("roots", os.Getenv("VP_ALLOWED_ROOTS"), "Extra comma-separated allowed root directories")
 		wtMode := fs.String("worktree-mode", os.Getenv("VP_WORKTREE_MODE"), "Default git worktree location mode (managed|repo_dotdir|sibling|custom)")
 		wtDir := fs.String("worktree-dir", os.Getenv("VP_WORKTREE_DIR"), "Custom base directory when --worktree-mode=custom")
+		proxyMode := fs.String("proxy-mode", "", "Override control-plane proxy mode (direct|relay-only|env|custom)")
+		proxyURL := fs.String("proxy", "", "Override control-plane HTTP/HTTPS proxy URL")
+		noProxy := fs.String("no-proxy", "", "Override comma-separated NO_PROXY patterns")
+		childHTTPProxy := fs.String("child-http-proxy", "", "Override HTTP_PROXY for spawned AI CLIs/PTYs")
+		childHTTPSProxy := fs.String("child-https-proxy", "", "Override HTTPS_PROXY for spawned AI CLIs/PTYs")
+		childNoProxy := fs.String("child-no-proxy", "", "Override NO_PROXY for spawned AI CLIs/PTYs")
 		logFile := fs.String("log-file", "", "Optional log file path for background daemon output")
 		_ = fs.Parse(os.Args[2:])
 
@@ -86,6 +109,17 @@ func main() {
 		d := agent.NewDaemon(*stateDir, splitCSV(*roots))
 		if strings.TrimSpace(*wtMode) != "" || strings.TrimSpace(*wtDir) != "" {
 			d.SetWorktreeDefaults(*wtMode, *wtDir)
+		}
+		overrideProxy := agent.ProxySettings{
+			ControlPlaneMode: *proxyMode,
+			ProxyURL:         *proxyURL,
+			NoProxy:          splitCSV(*noProxy),
+			ChildHTTPProxy:   *childHTTPProxy,
+			ChildHTTPSProxy:  *childHTTPSProxy,
+			ChildNoProxy:     *childNoProxy,
+		}
+		if !overrideProxy.IsEmpty() {
+			d.SetProxyOverride(overrideProxy)
 		}
 		if err := d.Run(ctx); err != nil && ctx.Err() == nil {
 			slog.Error("agent exited with error", "err", err)
@@ -131,8 +165,13 @@ func main() {
 		if len(st.AllowedRoots) > 0 {
 			currentDir = st.AllowedRoots[0]
 		}
-		fmt.Printf("Agent ID:      %s\nName:          %s\nVersion:       %s\nBinary SHA256: %s\nSPIFFE ID:     %s\nServer URL:    %s\nmTLS Endpoint: %s\nCurrent Dir:   %s\nAllowed Roots: %s\nCert Serial:   %s\nExpires At:    %s\nNeeds Renewal: %v\nProviders:     %s\n",
-			st.AgentID, st.Name, version.DisplayVersion(), selfSHA, st.SPIFFEID, st.ServerURL, st.MTLSEndpoint, currentDir, strings.Join(st.AllowedRoots, ", "), st.CertSerial, st.CertExpiresAt, agent.NeedsRenewal(certPEM), strings.Join(agent.DetectProviders(), ", "))
+		effectiveProxy := agent.ResolveEffectiveProxy(st.Proxy, agent.ProxySettings{})
+		proxySummary := effectiveProxy.ControlPlaneMode
+		if effectiveProxy.ProxyURL != "" {
+			proxySummary += " (" + netproxy.RedactURLString(effectiveProxy.ProxyURL) + ")"
+		}
+		fmt.Printf("Agent ID:      %s\nName:          %s\nVersion:       %s\nBinary SHA256: %s\nSPIFFE ID:     %s\nServer URL:    %s\nmTLS Endpoint: %s\nProxy Mode:    %s\nCurrent Dir:   %s\nAllowed Roots: %s\nCert Serial:   %s\nExpires At:    %s\nNeeds Renewal: %v\nProviders:     %s\n",
+			st.AgentID, st.Name, version.DisplayVersion(), selfSHA, st.SPIFFEID, st.ServerURL, st.MTLSEndpoint, proxySummary, currentDir, strings.Join(st.AllowedRoots, ", "), st.CertSerial, st.CertExpiresAt, agent.NeedsRenewal(certPEM), strings.Join(agent.DetectProviders(), ", "))
 
 	case "update":
 		fs := flag.NewFlagSet("update", flag.ExitOnError)

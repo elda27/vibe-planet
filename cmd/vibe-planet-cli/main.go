@@ -13,9 +13,43 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"github.com/elda27/vibe-planet/internal/netproxy"
 )
 
 var reSafeResourceID = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
+
+func buildCLIHTTPClient() (*http.Client, error) {
+	mode := strings.TrimSpace(os.Getenv("VP_CLI_PROXY_MODE"))
+	proxyURL := strings.TrimSpace(os.Getenv("VP_CLI_PROXY_URL"))
+	if mode == "" && proxyURL != "" {
+		mode = netproxy.AgentProxyModeCustom
+	}
+	var noProxy []string
+	if raw := strings.TrimSpace(os.Getenv("VP_CLI_NO_PROXY")); raw != "" {
+		for _, p := range strings.Split(raw, ",") {
+			if s := strings.TrimSpace(p); s != "" {
+				noProxy = append(noProxy, s)
+			}
+		}
+	}
+	cfg := netproxy.AgentProxyConfig{
+		Mode:     mode,
+		ProxyURL: proxyURL,
+		Username: strings.TrimSpace(os.Getenv("VP_CLI_PROXY_USERNAME")),
+		Password: os.Getenv("VP_CLI_PROXY_PASSWORD"),
+		NoProxy:  noProxy,
+	}.Normalize()
+	if err := cfg.Validate(); err != nil {
+		return nil, err
+	}
+	return &http.Client{
+		Timeout: 30 * time.Second,
+		Transport: &http.Transport{
+			Proxy: cfg.ProxyFuncForEndpoint(false),
+		},
+	}, nil
+}
 
 func buildTasksListPath(projectID string) string {
 	projectID = strings.TrimSpace(projectID)
@@ -70,10 +104,14 @@ Commands:
 		if body != nil {
 			req.Header.Set("Content-Type", "application/json")
 		}
-		hc := &http.Client{Timeout: 30 * time.Second}
+		hc, err := buildCLIHTTPClient()
+		if err != nil {
+			fmt.Fprintln(os.Stderr, netproxy.RedactError(err))
+			os.Exit(1)
+		}
 		resp, err := hc.Do(req)
 		if err != nil {
-			fmt.Fprintln(os.Stderr, err)
+			fmt.Fprintln(os.Stderr, netproxy.RedactError(err))
 			os.Exit(1)
 		}
 		defer resp.Body.Close()

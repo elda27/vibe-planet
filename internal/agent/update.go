@@ -21,6 +21,7 @@ import (
 
 	vpcrypto "github.com/elda27/vibe-planet/internal/crypto"
 	"github.com/elda27/vibe-planet/internal/hub"
+	"github.com/elda27/vibe-planet/internal/netproxy"
 	"github.com/elda27/vibe-planet/internal/version"
 )
 
@@ -276,9 +277,10 @@ func doAuthenticatedAgentGET(ctx context.Context, st State, caPEM, certPEM, keyP
 		return http.ErrUseLastResponse
 	}
 
+	effectiveProxy := ResolveEffectiveProxy(st.Proxy, ProxySettings{})
 	var lastErr error
 
-	// 1. Direct Post-Quantum TLS 1.3 mTLS listener (preferred)
+	// 1. Direct Post-Quantum TLS 1.3 mTLS listener (preferred; direct / non-proxied by default)
 	if st.MTLSEndpoint != "" {
 		if u, err := url.Parse(st.MTLSEndpoint); err == nil {
 			tlsCfg, err := vpcrypto.BuildAgentMTLSClientConfig(caPEM, certPEM, keyPEM, u.Hostname())
@@ -286,7 +288,10 @@ func doAuthenticatedAgentGET(ctx context.Context, st State, caPEM, certPEM, keyP
 				hc := &http.Client{
 					Timeout:       timeout,
 					CheckRedirect: noRedirect,
-					Transport:     &http.Transport{TLSClientConfig: tlsCfg},
+					Transport: &http.Transport{
+						Proxy:           effectiveProxy.ProxyFunc(true),
+						TLSClientConfig: tlsCfg,
+					},
 				}
 				req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(st.MTLSEndpoint, "/")+reqPath, nil)
 				if reqErr == nil {
@@ -295,7 +300,7 @@ func doAuthenticatedAgentGET(ctx context.Context, st State, caPEM, certPEM, keyP
 						return resp, nil
 					}
 					lastErr = doErr
-					slog.Debug("direct mTLS GET failed; trying HTTPS PoP relay", "path", reqPath, "err", doErr)
+					slog.Debug("direct mTLS GET failed; trying HTTPS PoP relay", "path", reqPath, "err", netproxy.RedactError(doErr))
 				}
 			}
 		}
@@ -308,12 +313,12 @@ func doAuthenticatedAgentGET(ctx context.Context, st State, caPEM, certPEM, keyP
 		}
 		return nil, errors.New("no reachable server endpoint configured")
 	}
-	ticket, err := acquirePoPTicket(ctx, st.ServerURL, caPEM, certPEM, keyPEM)
+	ticket, err := acquirePoPTicket(ctx, st.ServerURL, caPEM, certPEM, keyPEM, effectiveProxy)
 	if err != nil {
-		return nil, fmt.Errorf("pop authentication failed: %w", err)
+		return nil, fmt.Errorf("pop authentication failed: %s", netproxy.RedactError(err))
 	}
 	baseURL := normalizeEndpointURL(st.ServerURL)
-	hc := buildAgentHTTPClient(baseURL, caPEM, timeout, false)
+	hc := buildAgentHTTPClient(baseURL, caPEM, timeout, false, effectiveProxy)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+reqPath, nil)
 	if err != nil {
 		return nil, err

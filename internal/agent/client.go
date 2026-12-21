@@ -23,6 +23,7 @@ import (
 	"github.com/coder/websocket/wsjson"
 	vpcrypto "github.com/elda27/vibe-planet/internal/crypto"
 	"github.com/elda27/vibe-planet/internal/hub"
+	"github.com/elda27/vibe-planet/internal/netproxy"
 	"github.com/elda27/vibe-planet/internal/version"
 )
 
@@ -37,6 +38,9 @@ type Daemon struct {
 	worktreeMu      sync.RWMutex
 	worktreeMode    string
 	worktreeBaseDir string
+
+	proxyMu       sync.RWMutex
+	proxyOverride ProxySettings
 
 	writeMu sync.Mutex
 	ws      *websocket.Conn
@@ -282,11 +286,28 @@ func (d *Daemon) sendAgentHello() error {
 	})
 }
 
+func (d *Daemon) SetProxyOverride(p ProxySettings) {
+	d.proxyMu.Lock()
+	d.proxyOverride = p
+	d.proxyMu.Unlock()
+}
+
+func (d *Daemon) getProxyOverride() ProxySettings {
+	d.proxyMu.RLock()
+	defer d.proxyMu.RUnlock()
+	return d.proxyOverride
+}
+
 func (d *Daemon) connectAndServe(ctx context.Context) error {
 	st, caPEM, certPEM, keyPEM, err := LoadCredentials(d.stateDir)
 	if err != nil {
 		return fmt.Errorf("load credentials: %w", err)
 	}
+	effectiveProxy := ResolveEffectiveProxy(st.Proxy, d.getProxyOverride())
+	if err := effectiveProxy.Validate(); err != nil {
+		return fmt.Errorf("invalid proxy settings: %w", err)
+	}
+	SetChildProxyEnv(effectiveProxy.ChildHTTPProxy, effectiveProxy.ChildHTTPSProxy, effectiveProxy.ChildNoProxy)
 	if len(d.explicitRoots) == 0 {
 		d.setAllowedRoots(st.AllowedRoots)
 	}
@@ -305,7 +326,7 @@ func (d *Daemon) connectAndServe(ctx context.Context) error {
 		d.SetWorktreeDefaults(mode, st.WorktreeBaseDir)
 	}
 
-	ws, mode, err := d.dialControlPlane(ctx, st, caPEM, certPEM, keyPEM)
+	ws, mode, err := d.dialControlPlane(ctx, st, caPEM, certPEM, keyPEM, effectiveProxy)
 	if err != nil {
 		return err
 	}
@@ -356,8 +377,9 @@ func (d *Daemon) connectAndServe(ctx context.Context) error {
 	}
 }
 
-func (d *Daemon) dialControlPlane(ctx context.Context, st State, caPEM, certPEM, keyPEM []byte) (*websocket.Conn, string, error) {
+func (d *Daemon) dialControlPlane(ctx context.Context, st State, caPEM, certPEM, keyPEM []byte, proxyCfg ProxySettings) (*websocket.Conn, string, error) {
 	// 1. Primary path: Native TLS 1.3 mTLS WebSocket directly to the control plane's mTLS listener!
+	// Direct mTLS bypasses proxy by default (including in relay-only mode).
 	if st.MTLSEndpoint != "" {
 		if u, err := url.Parse(st.MTLSEndpoint); err == nil {
 			tlsCfg, err := vpcrypto.BuildAgentMTLSClientConfig(caPEM, certPEM, keyPEM, u.Hostname())
@@ -366,14 +388,17 @@ func (d *Daemon) dialControlPlane(ctx context.Context, st State, caPEM, certPEM,
 				dialCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 				ws, _, derr := websocket.Dial(dialCtx, wsURL, &websocket.DialOptions{
 					HTTPClient: &http.Client{
-						Transport: &http.Transport{TLSClientConfig: tlsCfg},
+						Transport: &http.Transport{
+							Proxy:           proxyCfg.ProxyFunc(true),
+							TLSClientConfig: tlsCfg,
+						},
 					},
 				})
 				cancel()
 				if derr == nil {
 					return ws, "mtls", nil
 				}
-				slog.Debug("direct mTLS endpoint unreachable; trying HTTPS PoP tunnel", "mtls_endpoint", st.MTLSEndpoint, "err", derr)
+				slog.Debug("direct mTLS endpoint unreachable; trying HTTPS PoP tunnel", "mtls_endpoint", st.MTLSEndpoint, "err", netproxy.RedactError(derr))
 			}
 		}
 	}
@@ -382,29 +407,29 @@ func (d *Daemon) dialControlPlane(ctx context.Context, st State, caPEM, certPEM,
 	if st.ServerURL == "" {
 		return nil, "", errors.New("no reachable server endpoint configured")
 	}
-	ticket, err := acquirePoPTicket(ctx, st.ServerURL, caPEM, certPEM, keyPEM)
+	ticket, err := acquirePoPTicket(ctx, st.ServerURL, caPEM, certPEM, keyPEM, proxyCfg)
 	if err != nil {
-		return nil, "", fmt.Errorf("pop authentication failed: %w", err)
+		return nil, "", fmt.Errorf("pop authentication failed: %s", netproxy.RedactError(err))
 	}
 	// Send single-use PoP ticket in HTTP header (not URL query string) so it never leaks into proxy access logs.
 	wsURL := toWSURL(st.ServerURL) + "/api/v1/agent/ws"
 	dialCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	ws, _, err := websocket.Dial(dialCtx, wsURL, &websocket.DialOptions{
-		HTTPClient: buildAgentHTTPClient(st.ServerURL, caPEM, 15*time.Second, true),
+		HTTPClient: buildAgentHTTPClient(st.ServerURL, caPEM, 15*time.Second, true, proxyCfg),
 		HTTPHeader: http.Header{
 			"X-Agent-PoP-Ticket": []string{ticket},
 		},
 	})
 	if err != nil {
-		return nil, "", fmt.Errorf("tunnel ws dial failed: %w", err)
+		return nil, "", fmt.Errorf("tunnel ws dial failed: %s", netproxy.RedactError(err))
 	}
 	return ws, "tunnel_pop", nil
 }
 
-func acquirePoPTicket(ctx context.Context, serverURL string, caPEM, certPEM, keyPEM []byte) (string, error) {
+func acquirePoPTicket(ctx context.Context, serverURL string, caPEM, certPEM, keyPEM []byte, proxyCfg ProxySettings) (string, error) {
 	baseURL := normalizeEndpointURL(serverURL)
-	hc := buildAgentHTTPClient(baseURL, caPEM, 15*time.Second, false)
+	hc := buildAgentHTTPClient(baseURL, caPEM, 15*time.Second, false, proxyCfg)
 	req1, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/api/v1/agent/challenge", nil)
 	if err != nil {
 		return "", err

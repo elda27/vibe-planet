@@ -11,6 +11,7 @@ import (
 	"os/user"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"unicode/utf16"
 )
@@ -26,6 +27,7 @@ type ServiceOptions struct {
 	Name         string
 	StateDir     string
 	AllowedRoots []string
+	ProxyEnv     map[string]string
 }
 
 // ServiceResult describes the installed OS service.
@@ -77,6 +79,7 @@ type ServiceManager struct {
 	UID           int
 	ExecPath      string
 	EnvPath       string
+	ProxyEnv      map[string]string
 	RunCmd        func(ctx context.Context, name string, args ...string) ([]byte, error)
 }
 
@@ -111,6 +114,7 @@ func DefaultServiceManager() *ServiceManager {
 		UID:           os.Getuid(),
 		ExecPath:      execPath,
 		EnvPath:       os.Getenv("PATH"),
+		ProxyEnv:      CaptureProxyEnvFromOS(),
 		RunCmd: func(ctx context.Context, name string, args ...string) ([]byte, error) {
 			cmd := exec.CommandContext(ctx, name, args...)
 			hideSubprocessWindow(cmd)
@@ -321,10 +325,11 @@ func (m *ServiceManager) Install(ctx context.Context, opts ServiceOptions) (Serv
 	}
 
 	envPath := sanitizeEnvValue(strings.TrimSpace(m.EnvPath))
+	proxyEnv := mergeProxyEnvMaps(m.ProxyEnv, opts.ProxyEnv)
 
 	switch mgrName {
 	case "systemd":
-		content := renderSystemdUnit(execPath, stateDir, cleanRoots, envPath)
+		content := renderSystemdUnit(execPath, stateDir, cleanRoots, envPath, proxyEnv)
 		if err := os.WriteFile(svcPath, []byte(content), 0o600); err != nil {
 			return ServiceResult{}, fmt.Errorf("write systemd unit: %w", err)
 		}
@@ -339,7 +344,7 @@ func (m *ServiceManager) Install(ctx context.Context, opts ServiceOptions) (Serv
 		}
 
 	case "launchd":
-		content := renderLaunchdPlist(svcName, execPath, stateDir, cleanRoots, envPath)
+		content := renderLaunchdPlist(svcName, execPath, stateDir, cleanRoots, envPath, proxyEnv)
 		if err := os.WriteFile(svcPath, []byte(content), 0o600); err != nil {
 			return ServiceResult{}, fmt.Errorf("write launchd plist: %w", err)
 		}
@@ -602,12 +607,13 @@ func (m *ServiceManager) SyncServiceAfterDirChange(ctx context.Context, opts Ser
 			return res, err
 		}
 		envPath := sanitizeEnvValue(strings.TrimSpace(m.EnvPath))
+		proxyEnv := mergeProxyEnvMaps(m.ProxyEnv, nil)
 		var updatedBytes []byte
 		switch st.Manager {
 		case "systemd":
-			updatedBytes = []byte(renderSystemdUnit(execPath, stateDir, nil, envPath))
+			updatedBytes = []byte(renderSystemdUnit(execPath, stateDir, nil, envPath, proxyEnv))
 		case "launchd":
-			updatedBytes = []byte(renderLaunchdPlist(st.ServiceName, execPath, stateDir, nil, envPath))
+			updatedBytes = []byte(renderLaunchdPlist(st.ServiceName, execPath, stateDir, nil, envPath, proxyEnv))
 		case "task-scheduler":
 			username := sanitizeEnvValue(strings.TrimSpace(m.Username))
 			updatedBytes = encodeUTF16LEWithBOM(renderWindowsTaskXML(st.ServiceName, username, execPath, stateDir, nil))
@@ -666,7 +672,41 @@ func serviceMatchesStateDir(content, stateDir string) bool {
 	return false
 }
 
-func renderSystemdUnit(execPath, stateDir string, allowedRoots []string, envPath string) string {
+func mergeProxyEnvMaps(base, override map[string]string) map[string]string {
+	if len(base) == 0 && len(override) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(base)+len(override))
+	for k, v := range base {
+		ck := sanitizeEnvValue(strings.TrimSpace(k))
+		cv := sanitizeEnvValue(strings.TrimSpace(v))
+		if ck != "" && cv != "" && !strings.Contains(ck, "=") {
+			out[ck] = cv
+		}
+	}
+	for k, v := range override {
+		ck := sanitizeEnvValue(strings.TrimSpace(k))
+		cv := sanitizeEnvValue(strings.TrimSpace(v))
+		if ck != "" && cv != "" && !strings.Contains(ck, "=") {
+			out[ck] = cv
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func sortedEnvKeys(m map[string]string) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+func renderSystemdUnit(execPath, stateDir string, allowedRoots []string, envPath string, proxyEnv map[string]string) string {
 	var execArgs []string
 	execArgs = append(execArgs, quoteSystemdArg(execPath), "run", "--state-dir", quoteSystemdArg(stateDir))
 	if len(allowedRoots) > 0 {
@@ -686,12 +726,15 @@ func renderSystemdUnit(execPath, stateDir string, allowedRoots []string, envPath
 	if envPath != "" {
 		b.WriteString("Environment=" + quoteSystemdArg("PATH="+envPath) + "\n")
 	}
+	for _, k := range sortedEnvKeys(proxyEnv) {
+		b.WriteString("Environment=" + quoteSystemdArg(k+"="+proxyEnv[k]) + "\n")
+	}
 	b.WriteString("\n[Install]\n")
 	b.WriteString("WantedBy=default.target\n")
 	return b.String()
 }
 
-func renderLaunchdPlist(label, execPath, stateDir string, allowedRoots []string, envPath string) string {
+func renderLaunchdPlist(label, execPath, stateDir string, allowedRoots []string, envPath string, proxyEnv map[string]string) string {
 	progArgs := []string{execPath, "run", "--state-dir", stateDir}
 	if len(allowedRoots) > 0 {
 		progArgs = append(progArgs, "--roots", strings.Join(allowedRoots, ","))
@@ -719,11 +762,17 @@ func renderLaunchdPlist(label, execPath, stateDir string, allowedRoots []string,
 	b.WriteString("  <string>" + xmlEscape(logPath) + "</string>\n")
 	b.WriteString("  <key>StandardErrorPath</key>\n")
 	b.WriteString("  <string>" + xmlEscape(logPath) + "</string>\n")
-	if envPath != "" {
+	if envPath != "" || len(proxyEnv) > 0 {
 		b.WriteString("  <key>EnvironmentVariables</key>\n")
 		b.WriteString("  <dict>\n")
-		b.WriteString("    <key>PATH</key>\n")
-		b.WriteString("    <string>" + xmlEscape(envPath) + "</string>\n")
+		if envPath != "" {
+			b.WriteString("    <key>PATH</key>\n")
+			b.WriteString("    <string>" + xmlEscape(envPath) + "</string>\n")
+		}
+		for _, k := range sortedEnvKeys(proxyEnv) {
+			b.WriteString("    <key>" + xmlEscape(k) + "</key>\n")
+			b.WriteString("    <string>" + xmlEscape(proxyEnv[k]) + "</string>\n")
+		}
 		b.WriteString("  </dict>\n")
 	}
 	b.WriteString("</dict>\n")

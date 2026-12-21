@@ -20,6 +20,7 @@ import (
 	"time"
 
 	vpcrypto "github.com/elda27/vibe-planet/internal/crypto"
+	"github.com/elda27/vibe-planet/internal/netproxy"
 	"github.com/elda27/vibe-planet/internal/version"
 )
 
@@ -40,9 +41,10 @@ type State struct {
 	WorktreeBaseDir string   `json:"worktree_base_dir,omitempty"`
 	SPIFFEID        string   `json:"spiffe_id"`
 	CertSerial      string   `json:"cert_serial"`
-	CertAlgorithm   string   `json:"cert_algorithm,omitempty"`
-	CAAlgorithm     string   `json:"ca_algorithm,omitempty"`
-	CertExpiresAt   string   `json:"cert_expires_at"`
+	CertAlgorithm   string        `json:"cert_algorithm,omitempty"`
+	CAAlgorithm     string        `json:"ca_algorithm,omitempty"`
+	CertExpiresAt   string        `json:"cert_expires_at"`
+	Proxy           ProxySettings `json:"proxy,omitempty"`
 }
 
 type EnrollOptions struct {
@@ -56,6 +58,7 @@ type EnrollOptions struct {
 	WorktreeBaseDir string
 	StateDir        string
 	InsecureTLS     bool // Only for local dev testing without --ca-sha256
+	Proxy           ProxySettings
 }
 
 // Enroll performs zero-friction Post-Quantum (ML-DSA-65) mTLS agent enrollment:
@@ -103,14 +106,23 @@ func Enroll(ctx context.Context, opts EnrollOptions) (State, error) {
 	}
 	rawBody, _ := json.Marshal(reqBody)
 
+	effectiveProxy := ResolveEffectiveProxy(ProxySettings{}, opts.Proxy)
+	if err := effectiveProxy.Validate(); err != nil {
+		return State{}, fmt.Errorf("invalid proxy configuration: %w", err)
+	}
+
 	// Build prioritized candidate endpoints: direct mTLS endpoint first, then public relay/server URL
-	candidates := make([]string, 0, 2)
+	type enrollCandidate struct {
+		base   string
+		isMTLS bool
+	}
+	candidates := make([]enrollCandidate, 0, 2)
 	if ep := normalizeEndpointURL(opts.MTLSEndpoint); ep != "" {
-		candidates = append(candidates, ep)
+		candidates = append(candidates, enrollCandidate{base: ep, isMTLS: true})
 	}
 	if ep := normalizeEndpointURL(opts.ServerURL); ep != "" {
-		if len(candidates) == 0 || !strings.EqualFold(candidates[0], ep) {
-			candidates = append(candidates, ep)
+		if len(candidates) == 0 || !strings.EqualFold(candidates[0].base, ep) {
+			candidates = append(candidates, enrollCandidate{base: ep, isMTLS: false})
 		}
 	}
 	if len(candidates) == 0 {
@@ -123,11 +135,12 @@ func Enroll(ctx context.Context, opts EnrollOptions) (State, error) {
 	var body []byte
 	var usedEndpoint string
 
-	for _, base := range candidates {
-		hc, err := buildEnrollHTTPClient(ctx, base, expectedPin, opts.InsecureTLS)
+	for _, cand := range candidates {
+		base := cand.base
+		hc, err := buildEnrollHTTPClient(ctx, base, expectedPin, opts.InsecureTLS, cand.isMTLS, effectiveProxy)
 		if err != nil {
-			slog.Warn("enrollment endpoint unavailable; trying next", "endpoint", base, "err", err)
-			lastErr = fmt.Errorf("%s: %w", base, err)
+			slog.Warn("enrollment endpoint unavailable; trying next", "endpoint", base, "err", netproxy.RedactError(err))
+			lastErr = fmt.Errorf("%s: %s", base, netproxy.RedactError(err))
 			continue
 		}
 		endpoint := base + "/api/v1/agents/enroll"
@@ -140,8 +153,8 @@ func Enroll(ctx context.Context, opts EnrollOptions) (State, error) {
 
 		resp, err := hc.Do(req)
 		if err != nil {
-			slog.Warn("enrollment request failed; trying next", "endpoint", base, "err", err)
-			lastErr = fmt.Errorf("%s: %w", base, err)
+			slog.Warn("enrollment request failed; trying next", "endpoint", base, "err", netproxy.RedactError(err))
+			lastErr = fmt.Errorf("%s: %s", base, netproxy.RedactError(err))
 			continue
 		}
 		respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
@@ -230,6 +243,7 @@ func Enroll(ctx context.Context, opts EnrollOptions) (State, error) {
 		CertAlgorithm:   res.Algorithm,
 		CAAlgorithm:     res.CAAlgorithm,
 		CertExpiresAt:   res.ExpiresAt,
+		Proxy:           effectiveProxy,
 	}
 
 	if err := SaveCredentials(opts.StateDir, state, []byte(res.CACertPEM), []byte(res.ClientCertPEM), keyPEM); err != nil {
@@ -243,11 +257,12 @@ func Enroll(ctx context.Context, opts EnrollOptions) (State, error) {
 //   - If expectedCAPin is set and the endpoint uses Vibe Planet's internal Root CA,
 //     fetches /api/v1/pki/ca.crt, verifies its SHA-256 against expectedCAPin, and pins
 //     TLS 1.3 RootCAs to that exact verified Post-Quantum Root CA!
-func buildEnrollHTTPClient(ctx context.Context, baseURL, expectedCAPin string, insecure bool) (*http.Client, error) {
+func buildEnrollHTTPClient(ctx context.Context, baseURL, expectedCAPin string, insecure, isMTLS bool, proxyCfg ProxySettings) (*http.Client, error) {
 	u, err := url.Parse(baseURL)
 	if err != nil || u.Hostname() == "" {
 		return nil, fmt.Errorf("invalid endpoint URL %q", baseURL)
 	}
+	proxyFn := proxyCfg.ProxyFunc(isMTLS)
 	noRedirect := func(req *http.Request, via []*http.Request) error {
 		return http.ErrUseLastResponse
 	}
@@ -256,6 +271,7 @@ func buildEnrollHTTPClient(ctx context.Context, baseURL, expectedCAPin string, i
 			Timeout:       20 * time.Second,
 			CheckRedirect: noRedirect,
 			Transport: &http.Transport{
+				Proxy: proxyFn,
 				TLSClientConfig: &tls.Config{
 					MinVersion:         tls.VersionTLS12,
 					CurvePreferences:   vpcrypto.PostQuantumCurvePreferences,
@@ -271,6 +287,7 @@ func buildEnrollHTTPClient(ctx context.Context, baseURL, expectedCAPin string, i
 		Timeout:       12 * time.Second,
 		CheckRedirect: noRedirect,
 		Transport: &http.Transport{
+			Proxy: proxyFn,
 			TLSClientConfig: &tls.Config{
 				MinVersion:       tls.VersionTLS12,
 				CurvePreferences: vpcrypto.PostQuantumCurvePreferences,
@@ -311,6 +328,7 @@ func buildEnrollHTTPClient(ctx context.Context, baseURL, expectedCAPin string, i
 		Timeout:       12 * time.Second,
 		CheckRedirect: noRedirect,
 		Transport: &http.Transport{
+			Proxy: proxyFn,
 			TLSClientConfig: &tls.Config{
 				MinVersion:         tls.VersionTLS13,
 				CurvePreferences:   vpcrypto.PostQuantumCurvePreferences,
@@ -347,6 +365,7 @@ func buildEnrollHTTPClient(ctx context.Context, baseURL, expectedCAPin string, i
 		Timeout:       20 * time.Second,
 		CheckRedirect: noRedirect,
 		Transport: &http.Transport{
+			Proxy: proxyFn,
 			TLSClientConfig: &tls.Config{
 				MinVersion:       tls.VersionTLS13,
 				CurvePreferences: vpcrypto.PostQuantumCurvePreferences,
@@ -416,8 +435,8 @@ func inheritPortIfSameHost(targetURL, sourceURL string) string {
 
 // buildAgentHTTPClient creates an HTTP client that trusts both the OS system CA pool
 // (for public Cloudflare/TLS relays) and the agent's pinned internal Post-Quantum Root CA
-// (for direct HTTPS endpoints on custom ports).
-func buildAgentHTTPClient(targetURL string, caPEM []byte, timeout time.Duration, followRedirects bool) *http.Client {
+// (for direct HTTPS endpoints on custom ports), applying the configured agent proxy policy.
+func buildAgentHTTPClient(targetURL string, caPEM []byte, timeout time.Duration, followRedirects bool, proxyCfg ProxySettings) *http.Client {
 	pool, err := x509.SystemCertPool()
 	if err != nil || pool == nil {
 		pool = x509.NewCertPool()
@@ -436,6 +455,7 @@ func buildAgentHTTPClient(targetURL string, caPEM []byte, timeout time.Duration,
 	hc := &http.Client{
 		Timeout: timeout,
 		Transport: &http.Transport{
+			Proxy:           proxyCfg.ProxyFunc(false),
 			TLSClientConfig: tlsCfg,
 		},
 	}
@@ -521,13 +541,20 @@ func RenewCertificate(ctx context.Context, stateDir string) (State, error) {
 	}
 
 	reqPayload, _ := json.Marshal(map[string]any{"csr_pem": string(newCSRPEM)})
+	effectiveProxy := ResolveEffectiveProxy(st.Proxy, ProxySettings{})
 
-	// Try native Post-Quantum mTLS endpoint first
+	// Try native Post-Quantum mTLS endpoint first (direct / non-proxied by default)
 	if st.MTLSEndpoint != "" {
 		if u, err := url.Parse(st.MTLSEndpoint); err == nil {
 			tlsCfg, err := vpcrypto.BuildAgentMTLSClientConfig(caPEM, certPEM, keyPEM, u.Hostname())
 			if err == nil {
-				hc := &http.Client{Timeout: 20 * time.Second, Transport: &http.Transport{TLSClientConfig: tlsCfg}}
+				hc := &http.Client{
+					Timeout: 20 * time.Second,
+					Transport: &http.Transport{
+						Proxy:           effectiveProxy.ProxyFunc(true),
+						TLSClientConfig: tlsCfg,
+					},
+				}
 				req, _ := http.NewRequestWithContext(ctx, http.MethodPost, st.MTLSEndpoint+"/api/v1/agent/renew", bytes.NewReader(reqPayload))
 				req.Header.Set("Content-Type", "application/json")
 				if resp, err := hc.Do(req); err == nil {
@@ -541,11 +568,11 @@ func RenewCertificate(ctx context.Context, stateDir string) (State, error) {
 	}
 
 	// Fallback: HTTPS Proof-of-Possession renewal through public agent relay
-	ticket, err := acquirePoPTicket(ctx, st.ServerURL, caPEM, certPEM, keyPEM)
+	ticket, err := acquirePoPTicket(ctx, st.ServerURL, caPEM, certPEM, keyPEM, effectiveProxy)
 	if err != nil {
 		return State{}, fmt.Errorf("renew pop auth failed: %w", err)
 	}
-	hc := buildAgentHTTPClient(st.ServerURL, caPEM, 20*time.Second, false)
+	hc := buildAgentHTTPClient(st.ServerURL, caPEM, 20*time.Second, false, effectiveProxy)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(st.ServerURL, "/")+"/api/v1/agent/renew", bytes.NewReader(reqPayload))
 	if err != nil {
 		return State{}, err

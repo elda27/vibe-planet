@@ -130,7 +130,8 @@ func ValidateAllowedRoot(targetPath string, allowedRoots []string, worktreesDir 
 }
 
 // SanitizedEnv returns the process environment stripped of Vibe Planet agent/server secrets
-// so spawned coding agents and PTY shells cannot read control plane credentials.
+// and control-plane proxy credentials so spawned coding agents and PTY shells cannot read them,
+// while preserving or applying separated child-process external proxy variables.
 // Matching is case-insensitive so Windows mixed-case environment variables cannot bypass filtering.
 func SanitizedEnv(workDir string) []string {
 	blockedPrefixes := []string{
@@ -141,12 +142,20 @@ func SanitizedEnv(workDir string) []string {
 		"VP_OIDC_CLIENT_SECRET=",
 		"VP_BOOTSTRAP_PASSWORD=",
 		"VP_AGENT_KEY",
+		"VP_PROXY_",
+		"VP_AGENT_PROXY_",
+		"VP_CLI_PROXY_",
+		"VP_CHILD_HTTP_PROXY=",
+		"VP_CHILD_HTTPS_PROXY=",
+		"VP_CHILD_NO_PROXY=",
 		"DATABASE_URI=",
 		"TUNNEL_TOKEN=",
 		"CLOUDFLARE_API_TOKEN=",
 	}
+	childHTTP, childHTTPS, childNoProxy := getChildProxyEnv()
+
 	in := os.Environ()
-	out := make([]string, 0, len(in)+3)
+	out := make([]string, 0, len(in)+9)
 	for _, kv := range in {
 		upper := strings.ToUpper(kv)
 		blocked := false
@@ -163,7 +172,25 @@ func SanitizedEnv(workDir string) []string {
 		if strings.HasPrefix(upper, "TERM=") || strings.HasPrefix(upper, "COLORTERM=") || (workDir != "" && strings.HasPrefix(upper, "PWD=")) {
 			continue
 		}
+		if childHTTP != "" && strings.HasPrefix(upper, "HTTP_PROXY=") {
+			continue
+		}
+		if childHTTPS != "" && strings.HasPrefix(upper, "HTTPS_PROXY=") {
+			continue
+		}
+		if childNoProxy != "" && strings.HasPrefix(upper, "NO_PROXY=") {
+			continue
+		}
 		out = append(out, kv)
+	}
+	if childHTTP != "" {
+		out = append(out, "HTTP_PROXY="+childHTTP, "http_proxy="+childHTTP)
+	}
+	if childHTTPS != "" {
+		out = append(out, "HTTPS_PROXY="+childHTTPS, "https_proxy="+childHTTPS)
+	}
+	if childNoProxy != "" {
+		out = append(out, "NO_PROXY="+childNoProxy, "no_proxy="+childNoProxy)
 	}
 	out = append(out, "TERM=xterm-256color", "COLORTERM=truecolor")
 	if workDir != "" {

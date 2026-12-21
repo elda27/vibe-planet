@@ -1,6 +1,7 @@
 package main
 
 import (
+	"net/http"
 	"strings"
 	"testing"
 )
@@ -47,4 +48,45 @@ func TestCLIPathAndQueryEscapingPreventsInjection(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestCLIHTTPClientProxyPolicyDefaultsToDirectAndHonorsExplicitConfig(t *testing.T) {
+	t.Setenv("HTTPS_PROXY", "http://corp-env-proxy.local:8080")
+	req, _ := http.NewRequest(http.MethodGet, "https://vibe-planet.corp.example/api/v1/tasks", nil)
+
+	// 1. Default: direct (non-proxy) even when host HTTPS_PROXY is set
+	hc1, err := buildCLIHTTPClient()
+	if err != nil {
+		t.Fatalf("buildCLIHTTPClient default: %v", err)
+	}
+	tr1 := hc1.Transport.(*http.Transport)
+	if p, err := tr1.Proxy(req); err != nil || p != nil {
+		t.Fatalf("expected CLI default direct (nil proxy), got %v (err=%v)", p, err)
+	}
+
+	// 2. VP_CLI_PROXY_MODE=env honors HTTPS_PROXY
+	t.Setenv("VP_CLI_PROXY_MODE", "env")
+	hc2, err := buildCLIHTTPClient()
+	if err != nil {
+		t.Fatalf("buildCLIHTTPClient env: %v", err)
+	}
+	tr2 := hc2.Transport.(*http.Transport)
+	if p, err := tr2.Proxy(req); err != nil || p == nil || p.Host != "corp-env-proxy.local:8080" {
+		t.Fatalf("expected CLI env proxy, got %v (err=%v)", p, err)
+	}
+
+	// 3. Explicit VP_CLI_PROXY_URL + Basic auth
+	t.Setenv("VP_CLI_PROXY_MODE", "custom")
+	t.Setenv("VP_CLI_PROXY_URL", "http://cli-proxy.corp.local:3128")
+	t.Setenv("VP_CLI_PROXY_USERNAME", "cliuser")
+	t.Setenv("VP_CLI_PROXY_PASSWORD", "clipass")
+	hc3, err := buildCLIHTTPClient()
+	if err != nil {
+		t.Fatalf("buildCLIHTTPClient custom: %v", err)
+	}
+	tr3 := hc3.Transport.(*http.Transport)
+	p3, err := tr3.Proxy(req)
+	if err != nil || p3 == nil || p3.Host != "cli-proxy.corp.local:3128" || p3.User == nil || p3.User.Username() != "cliuser" {
+		t.Fatalf("unexpected CLI custom proxy: %v (err=%v)", p3, err)
+	}
 }
