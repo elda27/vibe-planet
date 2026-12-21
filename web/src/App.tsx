@@ -9,6 +9,7 @@ import {
   PanelLeft,
   Settings,
   ShieldCheck,
+  Sparkles,
   Terminal,
 } from 'lucide-react';
 import {
@@ -42,6 +43,7 @@ import { LoginPage } from './pages/LoginPage';
 import { ProjectsPage } from './pages/ProjectsPage';
 import { SettingsPage, SettingsTab, VALID_SETTINGS_TABS } from './pages/SettingsPage';
 import { ShellLaunchRequest, ShellPage } from './pages/ShellPage';
+import { WorkspaceAutopilotPage } from './pages/WorkspaceAutopilotPage';
 import {
   NotificationViewTarget,
   collectSessionIdsFromUnreadConversations,
@@ -69,7 +71,7 @@ import {
   saveUnreadConversations,
 } from './utils/unreadConversations';
 
-type View = 'chat' | 'shell' | 'kanban' | 'projects' | 'agents' | 'settings';
+type View = 'chat' | 'workspace' | 'shell' | 'kanban' | 'projects' | 'agents' | 'settings';
 
 interface RouteState {
   view: View;
@@ -90,7 +92,7 @@ function sameChatSelection(a: ChatSelection, b: ChatSelection): boolean {
   return false;
 }
 
-const VALID_VIEWS = new Set<View>(['chat', 'shell', 'kanban', 'projects', 'agents', 'settings']);
+const VALID_VIEWS = new Set<View>(['chat', 'workspace', 'shell', 'kanban', 'projects', 'agents', 'settings']);
 
 function parseRouteHash(hash: string): RouteState {
   const cleaned = (hash || '').replace(/^#\/?/, '');
@@ -585,9 +587,9 @@ export function App() {
     return () => window.removeEventListener('popstate', onPopState);
   }, [setAppBarVisibleImmediate, pushPaletteHistoryEntry, navigateTo]);
 
-  // Auto-hide App Bar on scroll down / reveal on scroll up for non-chat/shell pages (window scroll)
+  // Auto-hide App Bar on scroll down / reveal on scroll up for non-chat/shell/workspace pages (window scroll)
   useEffect(() => {
-    if (view === 'chat' || view === 'shell') return;
+    if (view === 'chat' || view === 'shell' || view === 'workspace') return;
     const tracker = new ScrollDirectionTracker({ minScrollableDistance: 80 });
     const readMetrics = () => ({
       scrollTop: window.scrollY,
@@ -1361,6 +1363,10 @@ export function App() {
               setTasks((prev) => prev.map((t) => (t.id === updatedTask.id ? updatedTask : t)));
               setSelectedTask((cur) => (cur?.id === updatedTask.id ? updatedTask : cur));
             }
+            if (msg.type === 'kanban_workspace.updated' && msg.payload?.id) {
+              const updatedKw = msg.payload as KanbanWorkspace;
+              setKanbanWorkspaces((prev) => prev.map((w) => (w.id === updatedKw.id ? updatedKw : w)));
+            }
             scheduleDataSync();
           } else if (msg.type === 'notification.created' && msg.payload?.id) {
             const created = msg.payload as NotificationRecord;
@@ -1700,7 +1706,7 @@ export function App() {
   const unreadConversationsCount = countUnreadConversations(unreadConversations, sessions, localSessions);
   const totalConversations = sessions.length + localSessions.length;
 
-  const isFixedViewportView = view === 'chat' || view === 'shell';
+  const isFixedViewportView = view === 'chat' || view === 'shell' || view === 'workspace';
   const isChatHistoryVisible = view === 'chat' && isHistorySidebarOpen;
   const showAppBar = (appBarVisible || isOverlayDrawerOpen) && !(view === 'shell' && shellFullscreen);
 
@@ -1794,6 +1800,7 @@ export function App() {
             {(
               [
                 ['chat', runningSessionsCount > 0 ? `Chat (${runningSessionsCount})` : 'Chat', MessageSquare],
+                ['workspace', 'Workspace', Sparkles],
                 ['shell', 'Shell', Terminal],
                 ['kanban', 'Kanban', FolderKanban],
                 ['projects', `Projects (${projects.length})`, FolderGit2],
@@ -1802,6 +1809,7 @@ export function App() {
             ).map(([id, label, Icon]) => (
               <button
                 key={id}
+                data-testid={`nav-${id}`}
                 onClick={() => navigateTo(id, id === 'chat' ? chatSelection : null)}
                 title={
                   id === 'agents' && updatableAgentsCount > 0
@@ -1954,6 +1962,29 @@ export function App() {
             onMarkAllRead={handleMarkAllRead}
           />
         </main>
+      ) : view === 'workspace' ? (
+        <main className="flex-1 flex flex-col min-h-0 overflow-hidden">
+          <WorkspaceAutopilotPage
+            projects={projects}
+            agents={agents}
+            tasks={tasks}
+            sessions={sessions}
+            kanbanWorkspaces={kanbanWorkspaces}
+            selectedWorkspaceId={selectedKanbanWorkspaceId}
+            onSelectWorkspace={setSelectedKanbanWorkspaceId}
+            onKanbanWorkspacesChange={setKanbanWorkspaces}
+            onRefresh={loadData}
+            onOpenKanban={(wsId, task) => {
+              setSelectedKanbanWorkspaceId(wsId);
+              if (task) setSelectedTask(task);
+              navigateTo('kanban', null);
+            }}
+            onOpenChatSession={(sid) => navigateTo('chat', { source: 'managed', id: sid })}
+            onOpenModelSettings={() => navigateTo('settings', null, false, 'models')}
+            liveEvents={liveEvents}
+            syncGeneration={syncGeneration}
+          />
+        </main>
       ) : view !== 'shell' ? (
         <main className="flex-1 max-w-[1600px] w-full mx-auto p-3 sm:p-4 md:p-6">
           {view === 'kanban' && (
@@ -1973,6 +2004,10 @@ export function App() {
               onSelectTask={setSelectedTask}
               onViewingSessionChange={setActiveKanbanSessionId}
               onRefresh={loadData}
+              onOpenWorkspaceChat={(wsId) => {
+                setSelectedKanbanWorkspaceId(wsId);
+                navigateTo('workspace', null);
+              }}
               onOpenModelSettings={() => navigateTo('settings', null, false, 'models')}
               liveEvents={liveEvents}
               syncGeneration={syncGeneration}

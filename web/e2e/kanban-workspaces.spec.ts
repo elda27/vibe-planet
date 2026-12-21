@@ -425,6 +425,7 @@ test.describe('Kanban Workspaces, CEL Filtering, Editing & Parent Issue Grouping
     await page.getByTestId('kanban-new-workspace-btn').click();
     await expect(page.getByTestId('kanban-workspace-modal')).toBeVisible();
     await page.getByTestId('workspace-name-input').fill('Backend Sprint');
+    await page.getByTestId('workspace-advanced-settings-toggle').click();
     await page.getByTestId('workspace-template-dev_flow').click();
     if (!(await page.getByTestId('workspace-cel-input').isVisible())) {
       await page.getByTestId('workspace-toggle-board-cel').click();
@@ -994,6 +995,7 @@ test.describe('Kanban Workspaces, CEL Filtering, Editing & Parent Issue Grouping
     await page.goto('/#kanban');
     await page.getByTestId('kanban-new-workspace-btn').click();
     await expect(page.getByTestId('kanban-workspace-modal')).toBeVisible();
+    await page.getByTestId('workspace-advanced-settings-toggle').click();
 
     // 1. Verify CEL docs link exists and points to /docs/cel.html (and loads 200)
     const docsLink = page.getByTestId('cel-docs-link');
@@ -1241,6 +1243,7 @@ test.describe('Kanban Workspaces, CEL Filtering, Editing & Parent Issue Grouping
     await page.getByTestId('kanban-new-workspace-btn').click();
     await expect(page.getByTestId('kanban-workspace-modal')).toBeVisible();
     await page.getByTestId('workspace-name-input').fill('Infra Ops Control');
+    await page.getByTestId('workspace-advanced-settings-toggle').click();
     await page.getByTestId('workspace-template-infra_ops').click();
 
     // Verify Infra Ops template populates the 5 unified columns (needs_attention, todo, in_progress, in_review, done)
@@ -1388,6 +1391,7 @@ test.describe('Kanban Workspaces, CEL Filtering, Editing & Parent Issue Grouping
     await expect(page.getByTestId('kanban-workspace-modal')).toBeVisible();
 
     await page.getByTestId('workspace-name-input').fill('Auto Review Board');
+    await page.getByTestId('workspace-advanced-settings-toggle').click();
 
     // Expand Hooks panel for the in_review column and add Auto Review preset
     await page.getByTestId('workspace-col-hooks-toggle-in_review').click();

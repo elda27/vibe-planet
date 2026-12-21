@@ -182,6 +182,7 @@ test.describe('Kanban Infra Ops 5-column flow, Workspace Labels & Skill Auto-Com
     await page.goto('/#kanban');
     await page.getByTestId('kanban-new-workspace-btn').click();
     await expect(page.getByTestId('kanban-workspace-modal')).toBeVisible();
+    await page.getByTestId('workspace-advanced-settings-toggle').click();
 
     // 1. Select Infra Ops template -> 5 columns (abnormal separate + unified human review)
     await page.getByTestId('workspace-template-infra_ops').click();
@@ -229,6 +230,7 @@ test.describe('Kanban Infra Ops 5-column flow, Workspace Labels & Skill Auto-Com
     // 6. Re-open Workspace Edit modal -> verify synced repo status & manual re-sync button
     await page.getByTestId('kanban-more-menu-btn').click();
     await page.getByTestId('kanban-edit-workspace-btn').click();
+    await page.getByTestId('workspace-advanced-settings-toggle').click();
     await expect(page.getByTestId('workspace-sync-status-proj-infra')).toContainText('synced');
     await expect(page.getByTestId('workspace-sync-status-proj-infra')).toContainText('11223344');
     await page.getByTestId('workspace-sync-now-btn').click();
@@ -469,5 +471,149 @@ test.describe('Kanban Infra Ops 5-column flow, Workspace Labels & Skill Auto-Com
     expect(createdTasks[0].project_id).toBe('proj-app');
     expect(createdTasks[0].parent_task_id).toBe('t-failed-rb');
     expect(createdTasks[0].labels).toContain('route:rollback');
+  });
+
+  test('provides visible sync mode label with info tip and accessible switch to opt out of skill placement', async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+
+    const savedWorkspaces: any[] = [];
+    const createdPayloads: any[] = [];
+
+    await page.route('**/api/v1/auth/config', (route) =>
+      route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(mockAuthConfig) })
+    );
+    await page.route('**/api/v1/auth/me', (route) =>
+      route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ user: mockUser, has_password: true }) })
+    );
+    await page.routeWebSocket('**/api/v1/ws**', () => {});
+    await page.route('**/api/v1/projects/remotes', (route) =>
+      route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ remotes: {} }) })
+    );
+    await page.route('**/api/v1/projects', (route) =>
+      route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ projects: [infraProject, appProject] }) })
+    );
+    await page.route('**/api/v1/agents/*/models**', (route) =>
+      route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ provider: 'claude', models: [] }) })
+    );
+    await page.route('**/api/v1/agents', (route) =>
+      route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ agents: [mockAgent], releases: [] }) })
+    );
+    await page.route('**/api/v1/workspaces', (route) =>
+      route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ workspaces: [] }) })
+    );
+    await page.route('**/api/v1/sessions', (route) =>
+      route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ sessions: [] }) })
+    );
+    await page.route('**/api/v1/local-history**', (route) =>
+      route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ sessions: [], errors: [] }) })
+    );
+    await page.route('**/api/v1/notifications**', (route) =>
+      route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ notifications: [], unread_count: 0 }) })
+    );
+    await page.route('**/api/v1/tasks', (route) =>
+      route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ tasks: [] }) })
+    );
+    await page.route('**/api/v1/kanban/workspaces', async (route) => {
+      if (route.request().method() === 'POST') {
+        const body = route.request().postDataJSON();
+        createdPayloads.push(body);
+        const created = {
+          id: 'kw-no-skill-1',
+          project_id: '',
+          project_ids: body.project_ids || [],
+          project_cel: body.project_cel || '',
+          name: body.name,
+          description: body.description || '',
+          github_repo: body.github_repo || '',
+          filter_cel: body.filter_cel || '',
+          group_by_parent: Boolean(body.group_by_parent),
+          default_sort: body.default_sort || '',
+          columns: body.columns || [],
+          label_catalog: body.label_catalog || [],
+          skill_config: body.skill_config || {},
+          sync_state: {},
+          position: 0,
+          created_at: '2026-12-21T04:00:00Z',
+          updated_at: '2026-12-21T04:00:00Z',
+        };
+        savedWorkspaces.push(created);
+        await route.fulfill({ status: 201, contentType: 'application/json', body: JSON.stringify(created) });
+        return;
+      }
+      await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ workspaces: savedWorkspaces }) });
+    });
+
+    await page.goto('/#kanban');
+    await page.getByTestId('kanban-new-workspace-btn').click();
+    await expect(page.getByTestId('kanban-workspace-modal')).toBeVisible();
+    await page.getByTestId('workspace-advanced-settings-toggle').click();
+
+    // 1. Skill placement switch is accessible (role="switch") and initially ON
+    const skillSwitch = page.getByTestId('workspace-skill-enabled-switch');
+    await expect(skillSwitch).toBeVisible();
+    await expect(skillSwitch).toHaveAttribute('role', 'switch');
+    await expect(skillSwitch).toHaveAttribute('aria-checked', 'true');
+
+    // Skill placement info tip toggles open and closed
+    const skillInfoBtn = page.getByTestId('workspace-skill-enabled-info-btn');
+    await expect(skillInfoBtn).toHaveAttribute('aria-expanded', 'false');
+    await expect(page.getByTestId('workspace-skill-enabled-info-tip')).toHaveCount(0);
+    await skillInfoBtn.click();
+    await expect(skillInfoBtn).toHaveAttribute('aria-expanded', 'true');
+    await expect(page.getByTestId('workspace-skill-enabled-info-tip')).toBeVisible();
+    await expect(page.getByTestId('workspace-skill-enabled-info-tip')).toContainText('.agents/skills/');
+    await skillInfoBtn.click();
+    await expect(page.getByTestId('workspace-skill-enabled-info-tip')).toHaveCount(0);
+
+    // 2. Sync mode dropdown has a visible associated label and an information tip explaining the modes
+    await expect(page.getByTestId('workspace-skill-sync-mode-label')).toBeVisible();
+    await expect(page.getByLabel('スキル同期の反映方式', { exact: true })).toHaveValue('commit');
+
+    const syncModeInfoBtn = page.getByTestId('workspace-skill-sync-mode-info-btn');
+    await expect(syncModeInfoBtn).toHaveAttribute('aria-expanded', 'false');
+    await expect(page.getByTestId('workspace-skill-sync-mode-info-tip')).toHaveCount(0);
+    await syncModeInfoBtn.click();
+    await expect(syncModeInfoBtn).toHaveAttribute('aria-expanded', 'true');
+    const syncModeTip = page.getByTestId('workspace-skill-sync-mode-info-tip');
+    await expect(syncModeTip).toBeVisible();
+    await expect(syncModeTip).toContainText('ローカルコミットのみ');
+    await expect(syncModeTip).toContainText('コミット & Push');
+    await expect(syncModeTip).toContainText('専用ブランチへ Push & PR 作成');
+    await expect(syncModeTip).toContainText('Push は行いません');
+    await syncModeInfoBtn.click();
+    await expect(page.getByTestId('workspace-skill-sync-mode-info-tip')).toHaveCount(0);
+
+    // 3. Toggling the skill placement switch OFF hides repo skill configuration and preserves OFF across template change
+    await skillSwitch.click();
+    await expect(skillSwitch).toHaveAttribute('aria-checked', 'false');
+    await expect(page.getByTestId('workspace-skill-slug-input')).toHaveCount(0);
+    await expect(page.getByTestId('workspace-skill-sync-mode-select')).toHaveCount(0);
+    await expect(page.getByTestId('workspace-skill-auto-commit-checkbox')).toHaveCount(0);
+
+    await page.getByTestId('workspace-template-infra_ops').click();
+    await expect(skillSwitch).toHaveAttribute('aria-checked', 'false');
+
+    // 4. Save workspace with skill placement OFF -> persists skill_config.enabled = false
+    await page.getByTestId('workspace-name-input').fill('Board Only Ops');
+    await page.getByTestId('workspace-project-checkbox-proj-infra').check();
+    await page.getByTestId('workspace-save-btn').click();
+    await expect(page.getByTestId('kanban-workspace-modal')).toHaveCount(0);
+
+    expect(createdPayloads.length).toBe(1);
+    expect(createdPayloads[0].skill_config.enabled).toBe(false);
+
+    // 5. Re-open edit modal -> switch remains OFF, and toggling it ON reveals skill settings again
+    await page.getByTestId('kanban-more-menu-btn').click();
+    await page.getByTestId('kanban-edit-workspace-btn').click();
+    await expect(page.getByTestId('kanban-workspace-modal')).toBeVisible();
+    await page.getByTestId('workspace-advanced-settings-toggle').click();
+    await expect(page.getByTestId('workspace-skill-enabled-switch')).toHaveAttribute('aria-checked', 'false');
+    await expect(page.getByTestId('workspace-skill-sync-mode-select')).toHaveCount(0);
+
+    await page.getByTestId('workspace-skill-enabled-switch').click();
+    await expect(page.getByTestId('workspace-skill-enabled-switch')).toHaveAttribute('aria-checked', 'true');
+    await expect(page.getByTestId('workspace-skill-sync-mode-select')).toBeVisible();
   });
 });

@@ -5,14 +5,17 @@ import {
   ArrowUp,
   BookOpen,
   Bot,
+  CalendarClock,
   Check,
   ChevronDown,
   ChevronRight,
+  Clock,
   Code2,
   ExternalLink,
   FileCode2,
   FolderKanban,
   GitBranch,
+  Info,
   Plus,
   RefreshCw,
   RotateCcw,
@@ -32,9 +35,11 @@ import {
   KanbanColumnHook,
   KanbanColumnHookAction,
   KanbanLabelDef,
+  KanbanScheduleTask,
   KanbanSkillConfig,
   KanbanSortMode,
   KanbanWorkspace,
+  KanbanWorkspaceModelChoice,
   KanbanWorkspaceSyncResponse,
   KanbanWorkspaceSyncState,
   Project,
@@ -43,6 +48,8 @@ import {
   Task,
   apiFetch,
 } from '../api/client';
+import { ModelComboboxInput } from './ModelComboboxInput';
+import { WorkspaceModelPicker } from './WorkspaceModelPicker';
 import {
   buildProjectCELFromSelections,
   compileProjectCEL,
@@ -55,10 +62,19 @@ import {
   suggestProjectCELPresets,
 } from '../utils/cel';
 import {
+  DEFAULT_SCHEDULE_TIMEZONE,
+  SCHEDULE_CRON_PRESETS,
+  SCHEDULE_TIMEZONE_OPTIONS,
+  buildCustomScheduleTask,
   buildManagedSkillName,
   defaultTemplateLabelCatalog,
+  defaultTemplateSchedules,
   defaultTemplateSkillConfig,
+  describeCronExpression,
+  inferWorkspaceScheduleProfile,
   labelBadgeClass,
+  scheduleCategoryLabel,
+  validateCronExpression,
 } from '../utils/kanbanPresets';
 import { PROJECT_IMPORT_SOURCES, PROJECT_PROVIDERS, filterProjects } from '../utils/projects';
 import { KanbanCelBuilder } from './KanbanCelBuilder';
@@ -495,6 +511,7 @@ interface Props {
   initialProjectCEL?: string;
   initialFilterCEL?: string;
   initialGroupByParent?: boolean;
+  simpleDefaults?: boolean;
   busy?: boolean;
   onClose: () => void;
   onSave: (payload: {
@@ -511,9 +528,12 @@ interface Props {
     columns: KanbanColumnConfig[];
     label_catalog: KanbanLabelDef[];
     skill_config: KanbanSkillConfig;
+    schedules: KanbanScheduleTask[];
+    allowed_models: KanbanWorkspaceModelChoice[];
   }) => Promise<void>;
   onWorkspaceSynced?: (updated: KanbanWorkspace) => void;
   onDelete?: (id: string) => Promise<void>;
+  onOpenModelSettings?: () => void;
 }
 
 export function KanbanWorkspaceModal({
@@ -525,11 +545,13 @@ export function KanbanWorkspaceModal({
   initialProjectCEL = '',
   initialFilterCEL = '',
   initialGroupByParent = false,
+  simpleDefaults = false,
   busy = false,
   onClose,
   onSave,
   onWorkspaceSynced,
   onDelete,
+  onOpenModelSettings,
 }: Props) {
   const [name, setName] = useState('');
   const [description, setDescription] = useState('');
@@ -553,10 +575,18 @@ export function KanbanWorkspaceModal({
   const [newLabelDesc, setNewLabelDesc] = useState('');
   const [newLabelExclusive, setNewLabelExclusive] = useState(true);
   const [skillConfig, setSkillConfig] = useState<KanbanSkillConfig>(() => defaultTemplateSkillConfig('agent_automation'));
+  const [schedules, setSchedules] = useState<KanbanScheduleTask[]>(() =>
+    simpleDefaults ? [] : defaultTemplateSchedules('agent_automation', true)
+  );
+  const [allowedModels, setAllowedModels] = useState<KanbanWorkspaceModelChoice[]>([]);
+  const [showAdvancedSettings, setShowAdvancedSettings] = useState(false);
+  const [expandedScheduleId, setExpandedScheduleId] = useState<string | null>(null);
   const [syncState, setSyncState] = useState<KanbanWorkspaceSyncState>({});
   const [syncingSkills, setSyncingSkills] = useState(false);
   const [syncError, setSyncError] = useState('');
   const [syncGitHubToken, setSyncGitHubToken] = useState('');
+  const [showSkillEnabledInfo, setShowSkillEnabledInfo] = useState(false);
+  const [showSyncModeInfo, setShowSyncModeInfo] = useState(false);
   const [activeTemplateId, setActiveTemplateId] = useState<WorkspaceTemplate['id'] | ''>('agent_automation');
   const [activeColHelperKey, setActiveColHelperKey] = useState<string | null>(null);
   const [expandedHooksKey, setExpandedHooksKey] = useState<string | null>(null);
@@ -626,6 +656,14 @@ export function KanbanWorkspaceModal({
           : [],
       });
       setSyncState(workspace.sync_state || {});
+      setAllowedModels(Array.isArray(workspace.allowed_models) ? workspace.allowed_models.map((m) => ({ ...m })) : []);
+      if (workspace.schedules_seeded || (Array.isArray(workspace.schedules) && workspace.schedules.length > 0)) {
+        setSchedules((workspace.schedules || []).map((s) => ({ ...s })));
+      } else {
+        // Legacy unseeded existing workspace: pre-populate profile default tasks as OFF
+        const inferred = inferWorkspaceScheduleProfile(workspace);
+        setSchedules(defaultTemplateSchedules(inferred, false));
+      }
       setActiveTemplateId('');
       setColumns(
         resolveWorkspaceColumns(workspace.columns).map((c) => ({
@@ -650,12 +688,15 @@ export function KanbanWorkspaceModal({
       setDefaultSort('position');
       setLabelCatalog(defaultTemplateLabelCatalog('agent_automation'));
       setSkillConfig(defaultTemplateSkillConfig('agent_automation'));
+      setSchedules(simpleDefaults ? [] : defaultTemplateSchedules('agent_automation', true));
+      setAllowedModels([]);
       setSyncState({});
       setActiveTemplateId('agent_automation');
       setColumns(templateToEditableRows('agent_automation'));
     }
     setActiveColHelperKey(null);
     setExpandedHooksKey(null);
+    setExpandedScheduleId(null);
     setShowBoardCelHelper(false);
     setProjectSearch('');
     setProjectAgentFilter('');
@@ -668,7 +709,14 @@ export function KanbanWorkspaceModal({
     setNewLabelDesc('');
     setSyncError('');
     setSyncGitHubToken('');
-  }, [open, workspace, initialProjectCEL, initialFilterCEL, initialGroupByParent]);
+    setShowSkillEnabledInfo(false);
+    setShowSyncModeInfo(false);
+  }, [open, workspace, initialProjectCEL, initialFilterCEL, initialGroupByParent, simpleDefaults]);
+
+  useEffect(() => {
+    if (!open) return;
+    setShowAdvancedSettings(false);
+  }, [open, workspace?.id]);
 
   const compiledProject = useMemo(() => compileProjectCEL(projectCEL), [projectCEL]);
   const compiledBoardCEL = useMemo(() => compileTaskCEL(filterCEL), [filterCEL]);
@@ -703,6 +751,20 @@ export function KanbanWorkspaceModal({
   const hasColumnIdError = useMemo(
     () => columnIdErrors.some((e) => Boolean(e)),
     [columnIdErrors]
+  );
+
+  const scheduleErrors = useMemo(
+    () =>
+      schedules.map((s) => ({
+        cron: validateCronExpression(s.cron_expr),
+        prompt: !(s.prompt || '').trim() ? 'プロンプトは必須です' : null,
+      })),
+    [schedules]
+  );
+
+  const hasScheduleError = useMemo(
+    () => scheduleErrors.some((e) => Boolean(e.cron) || Boolean(e.prompt)),
+    [scheduleErrors]
   );
 
   const agentNameById = useMemo(() => {
@@ -940,13 +1002,54 @@ export function KanbanWorkspaceModal({
       const defaults = defaultTemplateSkillConfig(templateId);
       return {
         ...defaults,
+        enabled: prev.enabled,
         skill_slug: prev.skill_slug || '',
         auto_commit: prev.auto_commit,
         sync_mode: prev.sync_mode || defaults.sync_mode,
         sync_github_labels: prev.sync_github_labels,
       };
     });
+    // New workspace gets core template defaults ON; applying template to an existing workspace defaults OFF
+    setSchedules(defaultTemplateSchedules(templateId, !workspace));
+    setExpandedScheduleId(null);
     setActiveColHelperKey(null);
+  };
+
+  const updateScheduleAt = (idx: number, patch: Partial<KanbanScheduleTask>) => {
+    setSchedules((prev) => prev.map((s, i) => (i === idx ? { ...s, ...patch } : s)));
+  };
+
+  const removeScheduleAt = (idx: number) => {
+    const target = schedules[idx];
+    setSchedules((prev) => prev.filter((_, i) => i !== idx));
+    if (expandedScheduleId === target?.id) {
+      setExpandedScheduleId(null);
+    }
+  };
+
+  const handleAddCustomSchedule = () => {
+    const next = buildCustomScheduleTask(schedules);
+    setSchedules((prev) => [...prev, next]);
+    setExpandedScheduleId(next.id);
+  };
+
+  const handleRestoreDefaultSchedules = () => {
+    const profile =
+      activeTemplateId ||
+      inferWorkspaceScheduleProfile({
+        name,
+        description,
+        filter_cel: filterCEL,
+        columns,
+        label_catalog: labelCatalog,
+        skill_config: skillConfig,
+      });
+    const defaults = defaultTemplateSchedules(profile, false);
+    const existingIds = new Set(schedules.map((s) => s.id.toLowerCase()));
+    const missing = defaults.filter((d) => !existingIds.has(d.id.toLowerCase()));
+    if (missing.length > 0) {
+      setSchedules((prev) => [...prev, ...missing]);
+    }
   };
 
   const toggleCatalogLabel = (labelName: string) => {
@@ -1122,6 +1225,7 @@ export function KanbanWorkspaceModal({
       compiledProject.error ||
       hasColumnCELError ||
       hasColumnIdError ||
+      hasScheduleError ||
       columns.length === 0
     ) {
       return;
@@ -1165,6 +1269,25 @@ export function KanbanWorkspaceModal({
         skill_slug: (skillConfig.skill_slug || '').trim(),
         custom_instructions: (skillConfig.custom_instructions || '').trim(),
       },
+      schedules: schedules.map((s) => ({
+        ...s,
+        name: s.name.trim() || s.id,
+        description: (s.description || '').trim(),
+        cron_expr: s.cron_expr.trim(),
+        timezone: (s.timezone || DEFAULT_SCHEDULE_TIMEZONE).trim(),
+        execution_mode: s.execution_mode || 'workspace',
+        provider: (s.provider || '').trim(),
+        model: (s.model || '').trim(),
+        agent_id: (s.agent_id || '').trim(),
+        project_id: (s.project_id || '').trim(),
+        prompt: (s.prompt || '').trim(),
+      })),
+      allowed_models: allowedModels.map((m) => ({
+        provider: (m.provider || '').trim(),
+        model: (m.model || '').trim(),
+        reasoning_effort: (m.reasoning_effort || '').trim(),
+        label: (m.label || '').trim(),
+      })),
     });
   };
 
@@ -1182,10 +1305,10 @@ export function KanbanWorkspaceModal({
         <div className="flex items-center justify-between gap-2">
           <div>
             <h3 className="text-base font-semibold text-white">
-              {workspace ? 'Kanban Workspace を編集' : '新規 Kanban Workspace を作成'}
+              {workspace ? 'Workspace を編集' : '新規 Workspace を作成'}
             </h3>
             <p className="text-[11px] text-slate-400 mt-0.5">
-              エージェント自動化・インフラ運用・開発フローなど用途に合わせた状態管理ボードを構成します
+              名前・対象プロジェクト・使わせるモデルを選ぶだけで開始できます。細かい自動化はチャットで AI に指示してください
             </p>
           </div>
           <button type="button" onClick={onClose} className="p-1 rounded hover:bg-slate-800 text-slate-400">
@@ -1537,6 +1660,36 @@ export function KanbanWorkspaceModal({
           </div>
         </div>
 
+        {/* Allowed Registered Harnesses & Models (Multi-select) */}
+        <div className="p-3 rounded-xl bg-slate-950/70 border border-slate-800">
+          <WorkspaceModelPicker
+            agents={agents}
+            value={allowedModels}
+            onChange={setAllowedModels}
+            onOpenModelSettings={onOpenModelSettings}
+          />
+        </div>
+
+        {/* Collapsible Advanced Settings (CEL, Columns, Hooks, Labels, Skill Sync, Manual Schedules) */}
+        <div className="pt-2 border-t border-slate-800 space-y-3">
+          <button
+            type="button"
+            data-testid="workspace-advanced-settings-toggle"
+            aria-expanded={showAdvancedSettings}
+            onClick={() => setShowAdvancedSettings((v) => !v)}
+            className="w-full flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-slate-950/60 hover:bg-slate-950 border border-slate-800 text-xs text-slate-300 hover:text-white transition"
+          >
+            <span className="inline-flex items-center gap-1.5 font-medium">
+              {showAdvancedSettings ? <ChevronDown className="w-4 h-4 text-indigo-400" /> : <ChevronRight className="w-4 h-4 text-slate-400" />}
+              <span>高度な設定（手動で詳細調整）</span>
+            </span>
+            <span className="text-[11px] text-slate-500">
+              CEL・カラム・フック・ラベル・スキル同期・Cron
+            </span>
+          </button>
+
+          {showAdvancedSettings && (
+            <div className="space-y-4">
         {/* Auto-resolved Repositories from each project's default git remote */}
         <div
           data-testid="workspace-auto-remotes"
@@ -2052,13 +2205,20 @@ export function KanbanWorkspaceModal({
                                         <label className="block text-[10px] text-slate-400 mb-0.5">
                                           Model（任意）
                                         </label>
-                                        <input
+                                        <ModelComboboxInput
+                                          inputTestId="hook-model-input"
+                                          ariaLabel="Hook モデル入力"
+                                          provider={hook.provider || ''}
+                                          agentId={
+                                            hook.agent_id ||
+                                            agents.find((a) => a.status === 'online')?.id
+                                          }
                                           value={hook.model || ''}
-                                          onChange={(e) =>
-                                            updateHookInColumn(idx, hIdx, { model: e.target.value })
+                                          onChange={(nextModel) =>
+                                            updateHookInColumn(idx, hIdx, { model: nextModel })
                                           }
                                           placeholder="例: gpt-5.3-codex / sonnet"
-                                          className="w-full bg-slate-950 border border-slate-700 rounded px-2 py-1 text-xs font-mono text-slate-200"
+                                          className="w-full bg-slate-950 border border-slate-700 rounded px-2 py-1 text-xs font-mono text-slate-200 focus:outline-none focus:border-indigo-500"
                                         />
                                       </div>
                                     </div>
@@ -2355,20 +2515,96 @@ export function KanbanWorkspaceModal({
           data-testid="workspace-skill-config-section"
           className="space-y-2.5 pt-3 border-t border-slate-800"
         >
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <label className="inline-flex items-center gap-2 text-xs font-medium text-slate-200 cursor-pointer">
-              <input
-                type="checkbox"
-                data-testid="workspace-skill-enabled-checkbox"
-                checked={Boolean(skillConfig.enabled)}
-                onChange={(e) =>
-                  setSkillConfig((prev) => ({ ...prev, enabled: e.target.checked }))
-                }
-                className="rounded border-slate-600 text-indigo-500"
-              />
-              <FileCode2 className="w-3.5 h-3.5 text-emerald-400" />
-              <span>配下リポジトリへ Workspace 専用スキルを導入・管理する</span>
-            </label>
+          <div className="p-3 rounded-xl bg-slate-950/70 border border-slate-800 space-y-2">
+            <div className="flex items-start justify-between gap-3">
+              <div className="min-w-0 flex-1">
+                <div className="flex items-center gap-1.5 flex-wrap">
+                  <FileCode2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                  <span
+                    id="workspace-skill-enabled-label"
+                    className="text-xs font-medium text-slate-100"
+                  >
+                    配下リポジトリへ Workspace 専用スキルを配置する
+                  </span>
+                  <button
+                    type="button"
+                    data-testid="workspace-skill-enabled-info-btn"
+                    aria-label="Workspace 専用スキル配置の説明"
+                    aria-expanded={showSkillEnabledInfo}
+                    aria-controls="workspace-skill-enabled-info-tip"
+                    onClick={() => setShowSkillEnabledInfo((v) => !v)}
+                    className={`inline-flex items-center justify-center p-0.5 rounded-full transition-colors ${
+                      showSkillEnabledInfo
+                        ? 'text-indigo-300 bg-indigo-500/20'
+                        : 'text-slate-400 hover:text-indigo-300 hover:bg-slate-800'
+                    }`}
+                    title="スキル配置の説明を表示"
+                  >
+                    <Info className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+                <p className="text-[11px] text-slate-400 mt-0.5 break-all">
+                  {skillConfig.enabled
+                    ? `ON: ${skillPreview.relPath} を生成・同期対象にします`
+                    : 'OFF: 配下リポジトリへスキルは配置せず、ボードとラベル設定のみ利用します'}
+                </p>
+              </div>
+              <div className="flex items-center gap-2 shrink-0 pt-0.5">
+                <span
+                  className={`text-[10px] font-mono font-semibold ${
+                    skillConfig.enabled ? 'text-emerald-300' : 'text-slate-500'
+                  }`}
+                >
+                  {skillConfig.enabled ? 'ON' : 'OFF'}
+                </span>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={Boolean(skillConfig.enabled)}
+                  aria-labelledby="workspace-skill-enabled-label"
+                  data-testid="workspace-skill-enabled-switch"
+                  onClick={() => {
+                    const nextEnabled = !skillConfig.enabled;
+                    setSkillConfig((prev) => ({ ...prev, enabled: nextEnabled }));
+                    if (!nextEnabled) {
+                      setShowSyncModeInfo(false);
+                    }
+                  }}
+                  className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full border transition-colors ${
+                    skillConfig.enabled
+                      ? 'bg-emerald-500 border-emerald-400'
+                      : 'bg-slate-800 border-slate-700'
+                  }`}
+                >
+                  <span
+                    className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow transition-transform ${
+                      skillConfig.enabled ? 'translate-x-4' : 'translate-x-0.5'
+                    }`}
+                  />
+                </button>
+              </div>
+            </div>
+
+            {showSkillEnabledInfo && (
+              <div
+                id="workspace-skill-enabled-info-tip"
+                data-testid="workspace-skill-enabled-info-tip"
+                role="note"
+                className="p-2.5 rounded-lg bg-slate-900/95 border border-indigo-500/35 text-[11px] text-slate-300 space-y-1 leading-relaxed"
+              >
+                <p>
+                  Workspace の運用ルール・ラベル規約・MCP 操作手順をまとめたスキルファイル（
+                  <code className="font-mono text-[10px] text-emerald-300 break-all">
+                    .agents/skills/vp-kanban-&lt;slug&gt;/SKILL.md
+                  </code>
+                  ）を配下リポジトリへ配置するかどうかを切り替えます。
+                </p>
+                <p className="text-slate-400">
+                  リポジトリにスキルファイルを置かず、カンバンボードとラベル管理だけ使いたい場合は{' '}
+                  <strong className="text-slate-200">OFF</strong> にしてください。
+                </p>
+              </div>
+            )}
           </div>
 
           {skillConfig.enabled && (
@@ -2474,34 +2710,98 @@ export function KanbanWorkspaceModal({
               </div>
 
               {/* Auto-Commit & GitHub Labels Sync Controls */}
-              <div className="space-y-2 pt-2 border-t border-slate-800/80">
-                <div className="flex flex-wrap items-center gap-3">
-                  <label className="inline-flex items-center gap-1.5 text-xs text-slate-200 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      data-testid="workspace-skill-auto-commit-checkbox"
-                      checked={Boolean(skillConfig.auto_commit)}
-                      onChange={(e) =>
-                        setSkillConfig((prev) => ({ ...prev, auto_commit: e.target.checked }))
-                      }
-                      className="rounded border-slate-600 text-indigo-500"
-                    />
-                    <span>保存時に配下リポジトリへ自動コミット（隔離 Worktree 経由）</span>
-                  </label>
-
-                  <select
-                    aria-label="同期反映方式"
-                    data-testid="workspace-skill-sync-mode-select"
-                    value={skillConfig.sync_mode || 'commit'}
+              <div className="space-y-2.5 pt-2 border-t border-slate-800/80">
+                <label className="inline-flex items-center gap-1.5 text-xs text-slate-200 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    data-testid="workspace-skill-auto-commit-checkbox"
+                    checked={Boolean(skillConfig.auto_commit)}
                     onChange={(e) =>
-                      setSkillConfig((prev) => ({ ...prev, sync_mode: e.target.value }))
+                      setSkillConfig((prev) => ({ ...prev, auto_commit: e.target.checked }))
                     }
-                    className="bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 text-xs text-slate-200"
-                  >
-                    <option value="commit">ローカルコミットのみ (default branch)</option>
-                    <option value="commit_and_push">コミット & Push (default branch)</option>
-                    <option value="branch_pr">専用ブランチへ Push & PR 作成</option>
-                  </select>
+                    className="rounded border-slate-600 text-indigo-500"
+                  />
+                  <span>保存時に配下リポジトリへ自動コミット（隔離 Worktree 経由）</span>
+                </label>
+
+                <div className="space-y-1.5">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <div className="inline-flex items-center gap-1">
+                      <label
+                        htmlFor="workspace-skill-sync-mode-select"
+                        data-testid="workspace-skill-sync-mode-label"
+                        className="text-[11px] font-medium text-slate-300"
+                      >
+                        スキル同期の反映方式
+                      </label>
+                      <button
+                        type="button"
+                        data-testid="workspace-skill-sync-mode-info-btn"
+                        aria-label="スキル同期の反映方式の説明"
+                        aria-expanded={showSyncModeInfo}
+                        aria-controls="workspace-skill-sync-mode-info-tip"
+                        onClick={() => setShowSyncModeInfo((v) => !v)}
+                        className={`inline-flex items-center justify-center p-0.5 rounded-full transition-colors ${
+                          showSyncModeInfo
+                            ? 'text-indigo-300 bg-indigo-500/20'
+                            : 'text-slate-400 hover:text-indigo-300 hover:bg-slate-800'
+                        }`}
+                        title="同期反映方式の説明を表示"
+                      >
+                        <Info className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+
+                    <select
+                      id="workspace-skill-sync-mode-select"
+                      data-testid="workspace-skill-sync-mode-select"
+                      value={skillConfig.sync_mode || 'commit'}
+                      onChange={(e) =>
+                        setSkillConfig((prev) => ({ ...prev, sync_mode: e.target.value }))
+                      }
+                      className="bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 text-xs text-slate-200 max-w-full"
+                    >
+                      <option value="commit">ローカルコミットのみ (default branch)</option>
+                      <option value="commit_and_push">コミット & Push (default branch)</option>
+                      <option value="branch_pr">専用ブランチへ Push & PR 作成</option>
+                    </select>
+                  </div>
+
+                  {showSyncModeInfo && (
+                    <div
+                      id="workspace-skill-sync-mode-info-tip"
+                      data-testid="workspace-skill-sync-mode-info-tip"
+                      role="note"
+                      className="p-2.5 rounded-lg bg-slate-900/95 border border-indigo-500/35 text-[11px] text-slate-300 space-y-1.5 leading-relaxed"
+                    >
+                      <p>
+                        配下リポジトリへ{' '}
+                        <code className="font-mono text-[10px] text-emerald-300 break-all">
+                          {skillPreview.relPath}
+                        </code>{' '}
+                        を同期するときの Git 反映方式です（一時隔離 Worktree 経由のため作業中ブランチの未コミット変更は壊しません）。
+                      </p>
+                      <ul className="list-disc pl-4 space-y-0.5 text-slate-300">
+                        <li>
+                          <strong className="text-slate-100">ローカルコミットのみ (default branch)</strong>: ローカルのデフォルトブランチへコミットのみ反映します（リモートへの Push は行いません）。
+                        </li>
+                        <li>
+                          <strong className="text-slate-100">コミット &amp; Push (default branch)</strong>: コミット後、デフォルトブランチへ{' '}
+                          <code className="font-mono text-[10px]">git push origin</code> まで実行します。
+                        </li>
+                        <li>
+                          <strong className="text-slate-100">専用ブランチへ Push &amp; PR 作成</strong>:{' '}
+                          <code className="font-mono text-[10px] break-all">
+                            chore/{skillPreview.skillName}
+                          </code>{' '}
+                          ブランチを作成して Push し、PR を作成します（保護ブランチ向け）。
+                        </li>
+                      </ul>
+                      <p className="text-[10px] text-slate-400">
+                        ※ 「保存時に配下リポジトリへ自動コミット」ON の保存時、または編集画面の「今すぐ配下リポへ同期」実行時に適用されます。
+                      </p>
+                    </div>
+                  )}
                 </div>
 
                 <div className="flex flex-wrap items-center gap-3">
@@ -2616,6 +2916,345 @@ export function KanbanWorkspaceModal({
           )}
         </div>
 
+        {/* Workspace Scheduled Tasks (Periodic Vulnerability Scan, Status Monitor & Custom Cron) */}
+        <div
+          data-testid="workspace-schedule-section"
+          className="space-y-2.5 pt-3 border-t border-slate-800"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <span className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-200">
+                <CalendarClock className="w-3.5 h-3.5 text-indigo-400" />
+                定期スケジュールタスク（脆弱性調査・ステータス監視・カスタム Cron）
+              </span>
+              <p className="text-[11px] text-slate-400">
+                サーバー側スケジューラが任意の Harness (claude / codex / agy / copilot / opencode / shell) で定期実行します。各タスクはスイッチで ON/OFF 切替できます
+              </p>
+            </div>
+            <div className="flex items-center gap-2">
+              <span className="text-[11px] font-mono text-slate-400">
+                {schedules.filter((s) => s.enabled).length} / {schedules.length} ON
+              </span>
+              <button
+                type="button"
+                onClick={handleRestoreDefaultSchedules}
+                className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[11px] text-slate-300"
+              >
+                <RotateCcw className="w-3 h-3" /> デフォルト補完
+              </button>
+              <button
+                type="button"
+                data-testid="workspace-add-custom-schedule-btn"
+                onClick={handleAddCustomSchedule}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-indigo-600/20 hover:bg-indigo-600/30 border border-indigo-500/40 text-[11px] text-indigo-200 font-medium"
+              >
+                <Plus className="w-3 h-3" /> スケジュール追加
+              </button>
+            </div>
+          </div>
+
+          {schedules.length === 0 ? (
+            <div className="p-3 rounded-xl bg-slate-950/60 border border-slate-800 text-[11px] text-slate-500">
+              定期スケジュールは未設定です。「デフォルト補完」または「スケジュール追加」から設定できます。
+            </div>
+          ) : (
+            <div className="space-y-2">
+              {schedules.map((sched, sIdx) => {
+                const sErr = scheduleErrors[sIdx] || { cron: null, prompt: null };
+                const isExpanded =
+                  expandedScheduleId === sched.id || Boolean(sErr.cron) || Boolean(sErr.prompt);
+                return (
+                  <div
+                    key={sched.id}
+                    data-testid={`workspace-schedule-row-${sched.id}`}
+                    className={`p-2.5 rounded-xl border space-y-2 transition ${
+                      sErr.cron || sErr.prompt
+                        ? 'bg-slate-950/80 border-rose-500/70'
+                        : sched.enabled
+                        ? 'bg-slate-950/80 border-indigo-500/45'
+                        : 'bg-slate-950/50 border-slate-800'
+                    }`}
+                  >
+                    <div className="flex flex-wrap items-center gap-2">
+                      {/* Accessible ON/OFF switch */}
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={sched.enabled}
+                        aria-label={`${sched.name} を${sched.enabled ? 'OFF' : 'ON'}にする`}
+                        data-testid={`workspace-schedule-toggle-${sched.id}`}
+                        onClick={() => updateScheduleAt(sIdx, { enabled: !sched.enabled })}
+                        className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full border transition-colors ${
+                          sched.enabled
+                            ? 'bg-emerald-500 border-emerald-400'
+                            : 'bg-slate-800 border-slate-700'
+                        }`}
+                      >
+                        <span
+                          className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow transition-transform ${
+                            sched.enabled ? 'translate-x-4' : 'translate-x-0.5'
+                          }`}
+                        />
+                      </button>
+
+                      <input
+                        data-testid="schedule-name-input"
+                        value={sched.name}
+                        onChange={(e) => updateScheduleAt(sIdx, { name: e.target.value })}
+                        placeholder="スケジュール名"
+                        className="flex-1 min-w-[140px] bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 text-xs text-white"
+                      />
+
+                      {sched.is_default && (
+                        <span className="text-[10px] px-1.5 py-0.5 rounded bg-indigo-500/15 border border-indigo-500/35 text-indigo-300 shrink-0">
+                          デフォルト
+                        </span>
+                      )}
+                      <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-900 border border-slate-800 text-slate-400 shrink-0">
+                        {scheduleCategoryLabel(sched.category)}
+                      </span>
+
+                      <span className="inline-flex items-center gap-1 text-[10px] font-mono text-slate-300 px-1.5 py-0.5 rounded bg-slate-900 border border-slate-800 shrink-0">
+                        <Clock className="w-2.5 h-2.5 text-indigo-400" />
+                        {describeCronExpression(sched.cron_expr)}
+                      </span>
+
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setExpandedScheduleId((prev) => (prev === sched.id ? null : sched.id))
+                        }
+                        className="inline-flex items-center gap-0.5 px-2 py-1 rounded bg-slate-900 hover:bg-slate-800 border border-slate-700 text-[11px] text-slate-300 shrink-0"
+                      >
+                        {isExpanded ? <ChevronDown className="w-3 h-3" /> : <ChevronRight className="w-3 h-3" />}
+                        設定
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => removeScheduleAt(sIdx)}
+                        className="p-1 rounded text-slate-400 hover:text-rose-400 hover:bg-rose-950/60 shrink-0"
+                        title="このスケジュールを削除"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+
+                    {sched.description && !isExpanded && (
+                      <div className="text-[11px] text-slate-400 pl-11 truncate">{sched.description}</div>
+                    )}
+
+                    {isExpanded && (
+                      <div className="space-y-2 pt-2 border-t border-slate-800/80">
+                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                          <div>
+                            <label className="block text-[10px] text-slate-400 mb-0.5">
+                              Cron 式 (分 時 日 月 曜日) *
+                            </label>
+                            <input
+                              data-testid="schedule-cron-input"
+                              value={sched.cron_expr}
+                              onChange={(e) => updateScheduleAt(sIdx, { cron_expr: e.target.value })}
+                              placeholder="0 9 * * *"
+                              className={`w-full bg-slate-900 border rounded px-2 py-1 text-xs font-mono text-slate-100 ${
+                                sErr.cron ? 'border-rose-500' : 'border-slate-700'
+                              }`}
+                            />
+                            {sErr.cron && (
+                              <div data-testid="schedule-cron-error" className="text-[10px] text-rose-400 mt-0.5">
+                                {sErr.cron}
+                              </div>
+                            )}
+                          </div>
+                          <div>
+                            <label className="block text-[10px] text-slate-400 mb-0.5">
+                              プリセットから選択
+                            </label>
+                            <select
+                              value={
+                                SCHEDULE_CRON_PRESETS.some((p) => p.cron === sched.cron_expr.trim())
+                                  ? sched.cron_expr.trim()
+                                  : ''
+                              }
+                              onChange={(e) => {
+                                if (e.target.value) {
+                                  updateScheduleAt(sIdx, { cron_expr: e.target.value });
+                                }
+                              }}
+                              className="w-full bg-slate-900 border border-slate-700 rounded px-2 py-1 text-xs text-slate-200"
+                            >
+                              <option value="">カスタム Cron</option>
+                              {SCHEDULE_CRON_PRESETS.map((p) => (
+                                <option key={p.cron} value={p.cron}>
+                                  {p.label} ({p.cron})
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+                          <div>
+                            <label className="block text-[10px] text-slate-400 mb-0.5">
+                              タイムゾーン
+                            </label>
+                            <select
+                              value={sched.timezone || DEFAULT_SCHEDULE_TIMEZONE}
+                              onChange={(e) => updateScheduleAt(sIdx, { timezone: e.target.value })}
+                              className="w-full bg-slate-900 border border-slate-700 rounded px-2 py-1 text-xs font-mono text-slate-200"
+                            >
+                              {SCHEDULE_TIMEZONE_OPTIONS.map((tz) => (
+                                <option key={tz.id} value={tz.id}>
+                                  {tz.label}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+                        </div>
+
+                        <div className="grid grid-cols-1 sm:grid-cols-4 gap-2">
+                          <div>
+                            <label className="block text-[10px] text-slate-400 mb-0.5">
+                              実行単位
+                            </label>
+                            <select
+                              value={sched.execution_mode || 'workspace'}
+                              onChange={(e) => updateScheduleAt(sIdx, { execution_mode: e.target.value })}
+                              className="w-full bg-slate-900 border border-slate-700 rounded px-2 py-1 text-xs text-slate-200"
+                            >
+                              <option value="workspace">Workspace全体 (1回)</option>
+                              <option value="per_project">対象プロジェクト毎</option>
+                            </select>
+                          </div>
+                          <div>
+                            <label className="block text-[10px] text-slate-400 mb-0.5">
+                              Harness / Provider
+                            </label>
+                            <select
+                              data-testid="schedule-provider-select"
+                              value={sched.provider || ''}
+                              onChange={(e) => updateScheduleAt(sIdx, { provider: e.target.value })}
+                              className="w-full bg-slate-900 border border-slate-700 rounded px-2 py-1 text-xs text-slate-200"
+                            >
+                              <option value="">自動 (プロジェクト既定)</option>
+                              <option value="claude">claude</option>
+                              <option value="codex">codex</option>
+                              <option value="agy">agy (Antigravity)</option>
+                              <option value="opencode">opencode</option>
+                              <option value="copilot">copilot</option>
+                              <option value="shell">shell</option>
+                            </select>
+                          </div>
+                          <div>
+                            <label className="block text-[10px] text-slate-400 mb-0.5">
+                              実行 Agent（任意）
+                            </label>
+                            <select
+                              value={sched.agent_id || ''}
+                              onChange={(e) => updateScheduleAt(sIdx, { agent_id: e.target.value })}
+                              className="w-full bg-slate-900 border border-slate-700 rounded px-2 py-1 text-xs text-slate-200"
+                            >
+                              <option value="">Auto（オンライン優先）</option>
+                              {agents
+                                .filter((a) => a.status !== 'revoked')
+                                .map((a) => (
+                                  <option key={a.id} value={a.id}>
+                                    {a.name}
+                                  </option>
+                                ))}
+                            </select>
+                          </div>
+                          <div>
+                            <label className="block text-[10px] text-slate-400 mb-0.5">
+                              Model（任意）
+                            </label>
+                            <ModelComboboxInput
+                              inputTestId="schedule-model-input"
+                              ariaLabel="スケジュール モデル入力"
+                              provider={sched.provider || ''}
+                              agentId={
+                                sched.agent_id ||
+                                agents.find((a) => a.status === 'online')?.id
+                              }
+                              value={sched.model || ''}
+                              onChange={(nextModel) => updateScheduleAt(sIdx, { model: nextModel })}
+                              placeholder="例: sonnet / gpt-5.3-codex"
+                              className="w-full bg-slate-900 border border-slate-700 rounded px-2 py-1 text-xs font-mono text-slate-200 focus:outline-none focus:border-indigo-500"
+                            />
+                          </div>
+                        </div>
+
+                        <div>
+                          <label className="block text-[10px] text-slate-400 mb-0.5">
+                            説明（任意）
+                          </label>
+                          <input
+                            value={sched.description || ''}
+                            onChange={(e) => updateScheduleAt(sIdx, { description: e.target.value })}
+                            placeholder="この定期タスクの目的"
+                            className="w-full bg-slate-900 border border-slate-700 rounded px-2 py-1 text-xs text-slate-200"
+                          />
+                        </div>
+
+                        <div>
+                          <label className="block text-[10px] text-slate-400 mb-0.5">
+                            実行プロンプト *（変数: {'{{workspace.name}}'}, {'{{workspace.id}}'}, {'{{project.name}}'}, {'{{project.repo_path}}'}, {'{{now}}'}）
+                          </label>
+                          <textarea
+                            rows={3}
+                            data-testid="schedule-prompt-input"
+                            value={sched.prompt}
+                            onChange={(e) => updateScheduleAt(sIdx, { prompt: e.target.value })}
+                            className={`w-full bg-slate-900 border rounded px-2.5 py-1.5 text-xs text-slate-100 font-mono ${
+                              sErr.prompt ? 'border-rose-500' : 'border-slate-700'
+                            }`}
+                          />
+                          {sErr.prompt && (
+                            <div className="text-[10px] text-rose-400 mt-0.5">{sErr.prompt}</div>
+                          )}
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-3 text-[11px] text-slate-400">
+                          <label className="inline-flex items-center gap-1 cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={Boolean(sched.create_worktree)}
+                              onChange={(e) => updateScheduleAt(sIdx, { create_worktree: e.target.checked })}
+                            />
+                            隔離 Worktree を作成
+                          </label>
+                          <label className="inline-flex items-center gap-1 cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={Boolean(sched.require_permission)}
+                              onChange={(e) =>
+                                updateScheduleAt(sIdx, { require_permission: e.target.checked })
+                              }
+                            />
+                            承認ゲート必須
+                          </label>
+                          <label className="inline-flex items-center gap-1 ml-auto">
+                            <span>クールダウン(秒)</span>
+                            <input
+                              type="number"
+                              min={0}
+                              max={86400}
+                              value={sched.cooldown_sec ?? 600}
+                              onChange={(e) =>
+                                updateScheduleAt(sIdx, {
+                                  cooldown_sec: Math.max(0, parseInt(e.target.value || '0', 10) || 0),
+                                })
+                              }
+                              className="w-16 bg-slate-900 border border-slate-700 rounded px-1.5 py-0.5 text-xs font-mono text-slate-200"
+                            />
+                          </label>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+
         {/* Default Sort, Parent grouping & Optional board-wide CEL filter */}
         <div className="space-y-2.5 pt-2 border-t border-slate-800">
           <div className="flex flex-wrap items-center justify-between gap-3">
@@ -2685,6 +3324,9 @@ export function KanbanWorkspaceModal({
             )}
           </div>
         </div>
+            </div>
+          )}
+        </div>
 
         <div className="flex items-center justify-between pt-3 border-t border-slate-800">
           {workspace && onDelete ? (
@@ -2713,6 +3355,7 @@ export function KanbanWorkspaceModal({
                 Boolean(compiledProject.error) ||
                 hasColumnCELError ||
                 hasColumnIdError ||
+                hasScheduleError ||
                 columns.length === 0 ||
                 !name.trim()
               }

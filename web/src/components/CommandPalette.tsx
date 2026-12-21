@@ -62,6 +62,7 @@ export function CommandPalette({
   const q = query.trim().toLowerCase();
   const navItems = [
     { id: 'chat', label: 'Chat & Conversation History (Paseo)', icon: MessageSquare },
+    { id: 'workspace', label: 'Workspace — AI Autopilot Chat & Automations', icon: Sparkles },
     { id: 'shell', label: 'Shell — Interactive Mobile-Friendly Terminal', icon: Terminal },
     { id: 'kanban', label: 'Kanban Board & Tasks', icon: FolderKanban },
     { id: 'projects', label: 'Projects — Repositories & Defaults', icon: FolderGit2 },

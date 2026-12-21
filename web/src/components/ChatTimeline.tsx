@@ -15,6 +15,7 @@ import {
   Paperclip,
   Send,
   ShieldAlert,
+  Sparkles,
   Terminal,
   User as UserIcon,
   Wrench,
@@ -78,6 +79,13 @@ type RenderBlock =
   | { type: 'activity_group'; key: string; items: SingleEntry[] };
 
 const ACTIVITY_KINDS = new Set(['thinking', 'tool_call', 'tool_result', 'system']);
+
+const WORKSPACE_ACTIONS_FENCE_RE = /```\s*(?:vp-workspace-actions|vp-actions)\s*\r?\n[\s\S]*?\r?\n```/g;
+
+function stripWorkspaceActionsBlock(text?: string): string {
+  if (!text) return '';
+  return text.replace(WORKSPACE_ACTIONS_FENCE_RE, '').trim();
+}
 
 function formatClock(ts?: string): string {
   if (!ts) return '';
@@ -663,6 +671,11 @@ export function ChatTimeline({
           }
 
           if (item.kind === 'assistant_message') {
+            const cleanedText = stripWorkspaceActionsBlock(item.text);
+            if (!cleanedText && item.text && WORKSPACE_ACTIONS_FENCE_RE.test(item.text)) {
+              return null;
+            }
+            const displayText = cleanedText || item.text || '';
             const hasExplicitAuth = blocks.some(
               (b) => b.type === 'message' && b.entry.kind === 'auth_required'
             );
@@ -670,7 +683,7 @@ export function ChatTimeline({
               !hasExplicitAuth &&
               Boolean(onRequestLogin) &&
               Boolean(provider) &&
-              isProviderAuthErrorText(provider, item.text);
+              isProviderAuthErrorText(provider, displayText);
 
             return (
               <div key={item.key} className="space-y-2">
@@ -688,7 +701,7 @@ export function ChatTimeline({
                       </span>
                       <button
                         type="button"
-                        onClick={() => handleCopy(item.key, item.text || '')}
+                        onClick={() => handleCopy(item.key, displayText)}
                         className="sm:opacity-0 sm:group-hover:opacity-100 transition inline-flex items-center gap-1 text-[11px] text-slate-400 hover:text-slate-200"
                         title="Copy response"
                       >
@@ -705,10 +718,10 @@ export function ChatTimeline({
                     </div>
                     {provider === 'shell' ? (
                       <div className="whitespace-pre-wrap break-words leading-relaxed font-mono text-xs text-slate-100">
-                        {item.text}
+                        {displayText}
                       </div>
                     ) : (
-                      <MarkdownContent content={item.text || ''} />
+                      <MarkdownContent content={displayText} />
                     )}
                   </div>
                 </div>
@@ -878,6 +891,51 @@ export function ChatTimeline({
                       )}
                     </div>
                   )}
+                </div>
+              </div>
+            );
+          }
+
+          if (item.kind === 'workspace_actions') {
+            const results = Array.isArray(item.payload?.results)
+              ? (item.payload.results as Array<{ type?: string; status?: string; summary?: string; detail?: string }>)
+              : [];
+            if (results.length === 0) return null;
+            return (
+              <div key={item.key} className="pl-0 sm:pl-9">
+                <div
+                  data-testid="workspace-actions-card"
+                  className="p-3 rounded-xl bg-indigo-500/10 border border-indigo-500/35 space-y-2 text-xs"
+                >
+                  <div className="flex items-center gap-1.5 text-indigo-200 font-semibold">
+                    <Sparkles className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
+                    <span>自動化設定を反映しました</span>
+                  </div>
+                  <div className="space-y-1.5">
+                    {results.map((r, idx) => {
+                      const status = r.status || 'applied';
+                      return (
+                        <div
+                          key={idx}
+                          className="flex items-start gap-2 px-2.5 py-1.5 rounded-lg bg-slate-950/70 border border-slate-800/80"
+                        >
+                          {status === 'applied' ? (
+                            <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0 mt-0.5" />
+                          ) : status === 'rejected' ? (
+                            <ShieldAlert className="w-3.5 h-3.5 text-amber-400 shrink-0 mt-0.5" />
+                          ) : (
+                            <XCircle className="w-3.5 h-3.5 text-rose-400 shrink-0 mt-0.5" />
+                          )}
+                          <div className="min-w-0 flex-1">
+                            <div className="text-slate-100 break-words">{r.summary || r.type}</div>
+                            {r.detail && (
+                              <div className="text-[11px] text-slate-400 break-words mt-0.5">{r.detail}</div>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
                 </div>
               </div>
             );

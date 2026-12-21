@@ -221,6 +221,8 @@ export interface Workspace {
 export interface AgentSession {
   id: string;
   workspace_id?: string;
+  kanban_workspace_id?: string;
+  session_role?: string;
   agent_id: string;
   task_id?: string;
   work_dir?: string;
@@ -495,6 +497,78 @@ export interface KanbanWorkspaceSyncResponse {
   sync_state: KanbanWorkspaceSyncState;
 }
 
+export type KanbanScheduleCategory = 'vulnerability' | 'status_monitor' | 'ops_health' | 'custom' | string;
+export type KanbanScheduleExecutionMode = 'workspace' | 'per_project' | string;
+
+export interface KanbanScheduleTask {
+  id: string;
+  name: string;
+  description?: string;
+  category?: KanbanScheduleCategory;
+  enabled: boolean;
+  is_default?: boolean;
+  cron_expr: string;
+  timezone?: string;
+  execution_mode?: KanbanScheduleExecutionMode;
+  provider?: string;
+  model?: string;
+  reasoning_effort?: string;
+  agent_id?: string;
+  project_id?: string;
+  prompt: string;
+  require_permission?: boolean;
+  create_worktree?: boolean;
+  cooldown_sec?: number;
+}
+
+export interface KanbanScheduleRun {
+  id: string;
+  workspace_id: string;
+  workspace_name: string;
+  schedule_id: string;
+  schedule_name: string;
+  project_id?: string;
+  project_name?: string;
+  trigger: 'cron' | 'manual' | string;
+  scheduled_for?: string;
+  status: 'running' | 'succeeded' | 'failed' | 'skipped' | string;
+  session_id?: string;
+  agent_id?: string;
+  provider?: string;
+  summary?: string;
+  error_message?: string;
+  created_at: string;
+  finished_at?: string;
+}
+
+export interface KanbanScheduleToggleResponse {
+  workspace: KanbanWorkspace;
+  schedule: KanbanScheduleTask;
+}
+
+export interface KanbanScheduleRunResponse {
+  runs: KanbanScheduleRun[];
+}
+
+export interface KanbanWorkspaceModelChoice {
+  provider: string;
+  model?: string;
+  reasoning_effort?: string;
+  label?: string;
+}
+
+export interface WorkspaceActionResult {
+  type: string;
+  status: 'applied' | 'rejected' | 'error' | string;
+  summary: string;
+  detail?: string;
+}
+
+export interface WorkspaceChatResponse {
+  session: AgentSession;
+  workspace: KanbanWorkspace;
+}
+
 export interface KanbanWorkspace {
   id: string;
   project_id?: string;
@@ -511,6 +585,10 @@ export interface KanbanWorkspace {
   label_catalog?: KanbanLabelDef[];
   skill_config?: KanbanSkillConfig;
   sync_state?: KanbanWorkspaceSyncState;
+  schedules?: KanbanScheduleTask[];
+  schedules_seeded?: boolean;
+  allowed_models?: KanbanWorkspaceModelChoice[];
+  chat_session_id?: string;
   position: number;
   created_at: string;
   updated_at: string;

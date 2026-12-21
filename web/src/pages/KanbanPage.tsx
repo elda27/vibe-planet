@@ -4,6 +4,7 @@ import {
   AlertTriangle,
   ArrowUpDown,
   BookOpen,
+  CalendarClock,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
@@ -44,9 +45,11 @@ import {
   KanbanColumnConfig,
   KanbanHookRun,
   KanbanLabelDef,
+  KanbanScheduleTask,
   KanbanSkillConfig,
   KanbanSortMode,
   KanbanWorkspace,
+  KanbanWorkspaceModelChoice,
   LiveEvent,
   Project,
   Task,
@@ -59,6 +62,7 @@ import {
 import { GitHubSyncModal } from '../components/GitHubSyncModal';
 import { ImportProjectsModal } from '../components/ImportProjectsModal';
 import { KanbanCelBuilder } from '../components/KanbanCelBuilder';
+import { KanbanScheduleDrawer } from '../components/KanbanScheduleDrawer';
 import {
   CEL_DOCS_URL,
   DEFAULT_KANBAN_COLUMNS,
@@ -102,6 +106,7 @@ interface Props {
   onSelectTask: (t: Task | null) => void;
   onViewingSessionChange?: (sessionId: string) => void;
   onRefresh: () => void;
+  onOpenWorkspaceChat?: (workspaceId: string) => void;
   onOpenModelSettings?: () => void;
   liveEvents: LiveEvent[];
   syncGeneration?: number;
@@ -151,6 +156,7 @@ export function KanbanPage({
   onSelectTask,
   onViewingSessionChange,
   onRefresh,
+  onOpenWorkspaceChat,
   onOpenModelSettings,
   liveEvents,
   syncGeneration,
@@ -190,6 +196,7 @@ export function KanbanPage({
   const [collapsedParentGroups, setCollapsedParentGroups] = useState<Record<string, boolean>>({});
   const [showWorkspaceModal, setShowWorkspaceModal] = useState(false);
   const [editingWorkspace, setEditingWorkspace] = useState<KanbanWorkspace | null>(null);
+  const [showScheduleDrawer, setShowScheduleDrawer] = useState(false);
   const [showGitHubSync, setShowGitHubSync] = useState(false);
   const [notice, setNotice] = useState('');
 
@@ -630,6 +637,8 @@ export function KanbanPage({
     columns: KanbanColumnConfig[];
     label_catalog?: KanbanLabelDef[];
     skill_config?: KanbanSkillConfig;
+    schedules?: KanbanScheduleTask[];
+    allowed_models?: KanbanWorkspaceModelChoice[];
   }) => {
     setBusy(true);
     setError('');
@@ -705,6 +714,8 @@ export function KanbanPage({
       columns: activeKanbanWorkspace.columns || [],
       label_catalog: activeKanbanWorkspace.label_catalog || [],
       skill_config: activeKanbanWorkspace.skill_config,
+      schedules: activeKanbanWorkspace.schedules,
+      allowed_models: activeKanbanWorkspace.allowed_models,
     });
     setNotice(`Workspace「${activeKanbanWorkspace.name}」の設定を保存しました`);
   };
@@ -1257,20 +1268,35 @@ export function KanbanPage({
                 className="absolute right-0 mt-1.5 w-52 rounded-xl bg-slate-900 border border-slate-700/90 shadow-xl shadow-black/50 py-1.5 z-40 text-xs"
               >
                 {activeKanbanWorkspace && (
-                  <button
-                    type="button"
-                    role="menuitem"
-                    data-testid="kanban-edit-workspace-btn"
-                    onClick={() => {
-                      setShowMoreMenu(false);
-                      setEditingWorkspace(activeKanbanWorkspace);
-                      setShowWorkspaceModal(true);
-                    }}
-                    className="w-full flex items-center gap-2 px-3 py-2 text-left text-slate-200 hover:bg-slate-800 transition"
-                  >
-                    <SlidersHorizontal className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
-                    <span>Workspace編集</span>
-                  </button>
+                  <>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      data-testid="kanban-edit-workspace-btn"
+                      onClick={() => {
+                        setShowMoreMenu(false);
+                        setEditingWorkspace(activeKanbanWorkspace);
+                        setShowWorkspaceModal(true);
+                      }}
+                      className="w-full flex items-center gap-2 px-3 py-2 text-left text-slate-200 hover:bg-slate-800 transition"
+                    >
+                      <SlidersHorizontal className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
+                      <span>Workspace編集</span>
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      data-testid="kanban-menu-schedules-btn"
+                      onClick={() => {
+                        setShowMoreMenu(false);
+                        setShowScheduleDrawer(true);
+                      }}
+                      className="w-full flex items-center gap-2 px-3 py-2 text-left text-slate-200 hover:bg-slate-800 transition"
+                    >
+                      <CalendarClock className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                      <span>定期スケジュール管理</span>
+                    </button>
+                  </>
                 )}
                 <button
                   type="button"
@@ -1366,6 +1392,43 @@ export function KanbanPage({
             </span>
           ) : null}
         </button>
+
+        {activeKanbanWorkspace && onOpenWorkspaceChat && (
+          <button
+            type="button"
+            data-testid="kanban-open-workspace-chat-btn"
+            onClick={() => onOpenWorkspaceChat(activeKanbanWorkspace.id)}
+            title="Workspace チャットで AI に自動化を指示"
+            className="shrink-0 inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs border bg-indigo-600/15 hover:bg-indigo-600/25 border-indigo-500/40 text-indigo-200 transition"
+          >
+            <Sparkles className="w-3.5 h-3.5 shrink-0 text-indigo-400" />
+            <span className="hidden sm:inline">Workspace で指示</span>
+          </button>
+        )}
+
+        {activeKanbanWorkspace && (() => {
+          const wsSchedules = activeKanbanWorkspace.schedules || [];
+          const activeSchedCount = wsSchedules.filter((s) => s.enabled).length;
+          return (
+            <button
+              type="button"
+              data-testid="kanban-schedules-btn"
+              onClick={() => setShowScheduleDrawer(true)}
+              title="定期スケジュールの ON/OFF 切替・実行履歴"
+              className={`shrink-0 inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs border transition ${
+                activeSchedCount > 0
+                  ? 'bg-emerald-500/10 border-emerald-500/40 text-emerald-200 hover:bg-emerald-500/20'
+                  : 'bg-slate-900/90 border-slate-800 text-slate-300 hover:bg-slate-800 hover:text-white'
+              }`}
+            >
+              <CalendarClock className="w-3.5 h-3.5 shrink-0" />
+              <span className="hidden sm:inline">スケジュール</span>
+              <span className="text-[10px] px-1.5 rounded-full bg-black/25 font-mono">
+                {activeSchedCount}/{wsSchedules.length}
+              </span>
+            </button>
+          );
+        })()}
 
         <div className="flex-1 hidden sm:block" />
 
@@ -3093,6 +3156,22 @@ export function KanbanPage({
           onRefresh();
         }}
         onDelete={handleDeleteWorkspace}
+        onOpenModelSettings={onOpenModelSettings}
+      />
+
+      {/* KANBAN WORKSPACE SCHEDULE DRAWER */}
+      <KanbanScheduleDrawer
+        open={showScheduleDrawer && Boolean(activeKanbanWorkspace)}
+        workspace={activeKanbanWorkspace}
+        liveEvents={liveEvents}
+        onClose={() => setShowScheduleDrawer(false)}
+        onWorkspaceUpdated={(updated) => {
+          onKanbanWorkspacesChange?.((prev) => prev.map((w) => (w.id === updated.id ? updated : w)));
+        }}
+        onEditWorkspace={(ws) => {
+          setEditingWorkspace(ws);
+          setShowWorkspaceModal(true);
+        }}
       />
 
       {/* GITHUB ISSUE SYNC MODAL */}
