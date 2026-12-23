@@ -15,7 +15,7 @@ import (
 
 const (
 	maxReadFileSize  = 1024 * 1024 // 1 MiB
-	maxBrowseEntries = 200
+	maxBrowseEntries = 1000
 )
 
 func expandTildePath(p string) string {
@@ -268,7 +268,7 @@ func (d *Daemon) ListFiles(p hub.ListFilesParams) ([]hub.FileEntry, error) {
 	}
 
 	entries := []hub.FileEntry{}
-	maxEntries := 600
+	maxEntries := 5000
 	err = filepath.WalkDir(target, func(path string, de fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return nil
@@ -289,7 +289,7 @@ func (d *Daemon) ListFiles(p hub.ListFilesParams) ([]hub.FileEntry, error) {
 			}
 			return nil
 		}
-		if de.IsDir() && (name == "node_modules" || name == ".next" || name == "dist" || name == "target") {
+		if de.IsDir() && (name == "node_modules" || name == ".next" || name == "dist" || name == "target" || name == ".venv" || name == "__pycache__" || name == ".cache") {
 			return filepath.SkipDir
 		}
 		if len(entries) >= maxEntries {

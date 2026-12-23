@@ -60,10 +60,7 @@ func (d *Daemon) CreateWorktree(ctx context.Context, p hub.CreateWorktreeParams)
 		return hub.CreateWorktreeResult{}, fmt.Errorf("invalid branch name: %q", branch)
 	}
 	baseBranch := strings.TrimSpace(p.BaseBranch)
-	if baseBranch == "" {
-		baseBranch = "main"
-	}
-	if !isSafeBranchRef(baseBranch) {
+	if baseBranch != "" && !isSafeBranchRef(baseBranch) {
 		return hub.CreateWorktreeResult{}, fmt.Errorf("invalid base branch name: %q", baseBranch)
 	}
 
@@ -77,14 +74,36 @@ func (d *Daemon) CreateWorktree(ctx context.Context, p hub.CreateWorktreeParams)
 	}
 
 	repoDir := strings.TrimSpace(p.RepoPath)
+	managedScratchRepo := false
 	if repoDir != "" {
-		validated, err := ValidateAllowedRoot(repoDir, d.getAllowedRoots(), worktreesDir)
+		validated, err := d.validateWorktreePath(repoDir)
 		if err != nil {
 			return hub.CreateWorktreeResult{}, err
 		}
-		repoDir = validated
-		if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		info, err := os.Stat(validated)
+		if err != nil {
+			if os.IsNotExist(err) {
+				return hub.CreateWorktreeResult{}, fmt.Errorf("repository directory does not exist on this agent: %s", validated)
+			}
 			return hub.CreateWorktreeResult{}, err
+		}
+		if !info.IsDir() {
+			return hub.CreateWorktreeResult{}, fmt.Errorf("repository path is not a directory: %s", validated)
+		}
+		repoRoot, isRepo, err := d.resolveGitRepoRoot(ctx, validated)
+		if err != nil {
+			return hub.CreateWorktreeResult{}, err
+		}
+		if !isRepo {
+			return hub.CreateWorktreeResult{}, fmt.Errorf("repository directory is not a git repository: %s", validated)
+		}
+		repoDir = repoRoot
+		if rawList, lerr := runGit(ctx, repoRoot, "worktree", "list", "--porcelain"); lerr == nil {
+			if parsed := parseGitWorktreePorcelain(rawList); len(parsed) > 0 && parsed[0].Path != "" {
+				if validMain, verr := d.validateWorktreePath(parsed[0].Path); verr == nil {
+					repoDir = validMain
+				}
+			}
 		}
 	} else if p.RepoURL != "" {
 		if !strings.HasPrefix(p.RepoURL, "https://") && !strings.HasPrefix(p.RepoURL, "http://127.0.0.1") && !strings.HasPrefix(p.RepoURL, "http://localhost") {
@@ -103,26 +122,38 @@ func (d *Daemon) CreateWorktree(ctx context.Context, p hub.CreateWorktreeParams)
 			_, _ = runGit(ctx, repoDir, "fetch", "--all", "--prune")
 		}
 	} else {
-		// Create a clean managed repo inside stateDir/repos/<workspaceID>
+		// Create a clean managed scratch repo inside stateDir/repos/<workspaceID>
+		managedScratchRepo = true
 		repoDir = filepath.Join(reposDir, "project-"+shortID)
 		if err := os.MkdirAll(repoDir, 0o755); err != nil {
 			return hub.CreateWorktreeResult{}, err
 		}
 	}
 
-	// Ensure repoDir is initialized as a git repository with at least one commit
-	if _, err := os.Stat(filepath.Join(repoDir, ".git")); os.IsNotExist(err) {
-		if _, err := runGit(ctx, repoDir, "init", "-b", baseBranch); err != nil {
-			return hub.CreateWorktreeResult{}, err
+	if baseBranch == "" {
+		if !managedScratchRepo {
+			baseBranch = detectDefaultBranch(ctx, repoDir)
+		} else {
+			baseBranch = "main"
 		}
-		_, _ = runGit(ctx, repoDir, "config", "user.name", "Vibe Planet Agent")
-		_, _ = runGit(ctx, repoDir, "config", "user.email", "agent@vibe-planet.local")
-		readme := filepath.Join(repoDir, "README.md")
-		if _, err := os.Stat(readme); os.IsNotExist(err) {
-			_ = os.WriteFile(readme, []byte("# Workspace\n\nInitialized by Vibe Planet Agent.\n"), 0o644)
+	}
+
+	// Only initialize managed scratch repos when they have no .git directory yet.
+	// Never auto-initialize user-specified RepoPath directories.
+	if managedScratchRepo {
+		if _, err := os.Stat(filepath.Join(repoDir, ".git")); os.IsNotExist(err) {
+			if _, err := runGit(ctx, repoDir, "init", "-b", baseBranch); err != nil {
+				return hub.CreateWorktreeResult{}, err
+			}
+			_, _ = runGit(ctx, repoDir, "config", "user.name", "Vibe Planet Agent")
+			_, _ = runGit(ctx, repoDir, "config", "user.email", "agent@vibe-planet.local")
+			readme := filepath.Join(repoDir, "README.md")
+			if _, err := os.Stat(readme); os.IsNotExist(err) {
+				_ = os.WriteFile(readme, []byte("# Workspace\n\nInitialized by Vibe Planet Agent.\n"), 0o644)
+			}
+			_, _ = runGit(ctx, repoDir, "add", "-A")
+			_, _ = runGit(ctx, repoDir, "commit", "-m", "Initial workspace commit", "--allow-empty")
 		}
-		_, _ = runGit(ctx, repoDir, "add", "-A")
-		_, _ = runGit(ctx, repoDir, "commit", "-m", "Initial workspace commit", "--allow-empty")
 	}
 
 	wtPath, _, err := d.resolveWorktreeTargetPath(ctx, repoDir, wsID, p.LocationMode, p.CustomBaseDir)
@@ -145,8 +176,8 @@ func (d *Daemon) CreateWorktree(ctx context.Context, p hub.CreateWorktreeParams)
 	}
 
 	// Create isolated git worktree on a new branch (or checkout existing branch if already exists)
-	if _, err := runGit(ctx, repoDir, "worktree", "add", "-b", branch, wtPath, startRef); err != nil {
-		if _, err2 := runGit(ctx, repoDir, "worktree", "add", wtPath, branch); err2 != nil {
+	if _, err := runGit(ctx, repoDir, "worktree", "add", "-b", branch, "--", wtPath, startRef); err != nil {
+		if _, err2 := runGit(ctx, repoDir, "worktree", "add", "--", wtPath, branch); err2 != nil {
 			return hub.CreateWorktreeResult{}, fmt.Errorf("create worktree failed: %w (fallback: %v)", err, err2)
 		}
 	}

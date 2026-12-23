@@ -2,6 +2,7 @@ package agent
 
 import (
 	"encoding/base64"
+	"os"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -48,6 +49,37 @@ func TestResolveSessionWorkDirForShell(t *testing.T) {
 	// Protected agent stateDir is rejected even if attempted
 	if _, err := d.resolveSessionWorkDir(stateDir); err == nil {
 		t.Fatal("expected protected stateDir to be rejected")
+	}
+
+	// Managed Git worktree inside stateDir/worktrees is allowed for shell access
+	managedWorktree := filepath.Join(stateDir, "worktrees", "repo-feat-shell")
+	if err := os.MkdirAll(managedWorktree, 0o755); err != nil {
+		t.Fatalf("mkdir managed worktree: %v", err)
+	}
+	gotManagedWT, err := d.resolveSessionWorkDir(managedWorktree)
+	if err != nil {
+		t.Fatalf("resolveSessionWorkDir managed worktree failed: %v", err)
+	}
+	wantManagedWT, _ := filepath.EvalSymlinks(managedWorktree)
+	if gotManagedWT != wantManagedWT {
+		t.Fatalf("got managed worktree %q, want %q", gotManagedWT, wantManagedWT)
+	}
+
+	// Non-existent subdirectory INSIDE allowed_roots falls back safely to the existing allowed root
+	// instead of crashing subprocess startup with chdir: no such file or directory.
+	missingInside := filepath.Join(allowed, "deleted-repo")
+	gotFallback, err := d.resolveSessionWorkDir(missingInside)
+	if err != nil {
+		t.Fatalf("resolveSessionWorkDir missing inside allowed_root failed: %v", err)
+	}
+	if gotFallback != wantAllowed {
+		t.Fatalf("expected fallback to %q when authorized subdir is missing, got %q", wantAllowed, gotFallback)
+	}
+
+	// Non-existent path OUTSIDE allowed_roots is still rejected (never falls back across sandbox boundary)
+	missingOutside := filepath.Join(outside, "nope")
+	if _, err := d.resolveSessionWorkDir(missingOutside); err == nil {
+		t.Fatal("expected missing path outside allowed_roots to be rejected")
 	}
 }
 

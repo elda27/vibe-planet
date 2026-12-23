@@ -454,3 +454,300 @@ func TestCopilotLocalHistoryDiscoveryAndParsing(t *testing.T) {
 		t.Fatalf("unexpected copilot detail: model=%q events=%d", detail.Session.Model, len(detail.Events))
 	}
 }
+
+func TestParseCopilotWorkspaceYAMLEscapesAndScalars(t *testing.T) {
+	cases := []struct {
+		name        string
+		yaml        string
+		wantCWD     string
+		wantBranch  string
+		wantSummary string
+	}{
+		{
+			name:        "double-quoted unicode escapes (Japanese)",
+			yaml:        "cwd: \"/home/dev/repo\"\nbranch: \"main\"\nsummary: \"\\u30C6\\u30B9\\u30C8\\u4F1A\\u8A71\"\n",
+			wantCWD:     "/home/dev/repo",
+			wantBranch:  "main",
+			wantSummary: "テスト会話",
+		},
+		{
+			name:        "double-quoted surrogate pair and 8-digit unicode escape",
+			yaml:        "summary: \"\\uD83D\\uDE80 \\u30EA\\u30EA\\u30FC\\u30B9 \\U0001F389\"\n",
+			wantSummary: "🚀 リリース 🎉",
+		},
+		{
+			name:        "double-quoted standard escapes and Windows path",
+			yaml:        "cwd: \"C:\\\\Users\\\\elda\\\\workspace\\\\vibe-planet\"\nbranch: \"feat/copilot\" # active branch\nsummary: \"Fix \\\"chat\\\" title\\nSecond line\"\n",
+			wantCWD:     `C:\Users\elda\workspace\vibe-planet`,
+			wantBranch:  "feat/copilot",
+			wantSummary: "Fix \"chat\" title\nSecond line",
+		},
+		{
+			name:        "double-quoted hex escapes (UTF-8 sequence and ANSI ESC)",
+			yaml:        "summary: \"\\x1b[32m\\xe3\\x83\\x86\\xe3\\x82\\xb9\\xe3\\x83\\x88\\x1b[0m\"\n",
+			wantSummary: "\x1b[32mテスト\x1b[0m",
+		},
+		{
+			name:        "double-quoted multiline with backslash continuation",
+			yaml:        "summary: \"Copilot \\u3067\\\n  \\u30C1\\u30E3\\u30C3\\u30C8\\u958B\\u59CB\"\n",
+			wantSummary: "Copilot でチャット開始",
+		},
+		{
+			name:        "double-quoted multiline folded newline",
+			yaml:        "summary: \"First line\n  second line\"\n",
+			wantSummary: "First line second line",
+		},
+		{
+			name:        "single-quoted escaped apostrophe and literal Windows path",
+			yaml:        "cwd: 'C:\\Users\\elda\\repo'\nsummary: 'Fix ''copilot'' title'\n",
+			wantCWD:     `C:\Users\elda\repo`,
+			wantSummary: "Fix 'copilot' title",
+		},
+		{
+			name:        "literal block scalar strip",
+			yaml:        "cwd: /repo\nsummary: |-\n  Copilot チャット修正\n  詳細メモ\ncreated_at: 2026-12-21T00:00:00Z\n",
+			wantCWD:     "/repo",
+			wantSummary: "Copilot チャット修正\n詳細メモ",
+		},
+		{
+			name:        "folded block scalar strip",
+			yaml:        "summary: >-\n  Copilot チャットの\n  タイトル修正\nbranch: main\n",
+			wantBranch:  "main",
+			wantSummary: "Copilot チャットの タイトル修正",
+		},
+		{
+			name:        "block scalar with explicit indent and comment",
+			yaml:        "summary: |2- # auto generated\n  First line\n  Second line\n",
+			wantSummary: "First line\nSecond line",
+		},
+		{
+			name:        "empty block scalar does not return indicator",
+			yaml:        "summary: |-\ncreated_at: 2026-12-21T00:00:00Z\n",
+			wantSummary: "",
+		},
+		{
+			name:        "yaml null and tilde values treated as empty",
+			yaml:        "cwd: null\nbranch: ~\nsummary: null\n",
+			wantCWD:     "",
+			wantBranch:  "",
+			wantSummary: "",
+		},
+		{
+			name:        "nested indented name does not override top-level summary",
+			yaml:        "metadata:\n  name: nested-internal-name\n  title: nested-title\nsummary: Real top-level summary\n",
+			wantSummary: "Real top-level summary",
+		},
+		{
+			name:        "top-level user name preferred over auto summary",
+			yaml:        "summary: Auto summary\nname: Custom Session Name\n",
+			wantSummary: "Custom Session Name",
+		},
+		{
+			name:        "next-line indented quoted scalar",
+			yaml:        "summary:\n  \"\\u65E5\\u672C\\u8A9E\\u30BF\\u30A4\\u30C8\\u30EB\"\n",
+			wantSummary: "日本語タイトル",
+		},
+		{
+			name:        "UTF-8 BOM and CRLF",
+			yaml:        "\xef\xbb\xbfcwd: /work/app\r\nbranch: develop\r\nsummary: \"\\u3042\\u3044\\u3046\"\r\n",
+			wantCWD:     "/work/app",
+			wantBranch:  "develop",
+			wantSummary: "あいう",
+		},
+		{
+			name:        "unquoted Windows path preserves backslashes",
+			yaml:        "cwd: C:\\Users\\new\\test\nsummary: fix: keep colon in plain scalar\n",
+			wantCWD:     `C:\Users\new\test`,
+			wantSummary: "fix: keep colon in plain scalar",
+		},
+		{
+			name:        "ANSI-only name does not shadow valid summary",
+			yaml:        "name: \"\\x1b[0m\"\nsummary: \"\\u6B63\\u5E38\\u30BF\\u30A4\\u30C8\\u30EB\"\n",
+			wantSummary: "正常タイトル",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := filepath.Join(t.TempDir(), "workspace.yaml")
+			if err := os.WriteFile(p, []byte(tc.yaml), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			gotCWD, gotBranch, gotSummary := parseCopilotWorkspaceYAML(p)
+			if gotCWD != tc.wantCWD || gotBranch != tc.wantBranch || gotSummary != tc.wantSummary {
+				t.Fatalf("parseCopilotWorkspaceYAML() = (cwd=%q, branch=%q, summary=%q), want (cwd=%q, branch=%q, summary=%q)",
+					gotCWD, gotBranch, gotSummary, tc.wantCWD, tc.wantBranch, tc.wantSummary)
+			}
+		})
+	}
+}
+
+func TestCleanHistoryTitleStripsEscapes(t *testing.T) {
+	cases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{
+			name: "ANSI CSI color codes",
+			in:   "\x1b[36mCopilot チャット\x1b[0m",
+			want: "Copilot チャット",
+		},
+		{
+			name: "ANSI OSC BEL sequence",
+			in:   "\x1b]0;Copilot CLI\x07バグ調査を依頼",
+			want: "バグ調査を依頼",
+		},
+		{
+			name: "ANSI OSC ST sequence",
+			in:   "\x1b]8;;https://example.com\x1b\\リンク確認\x1b]8;;\x1b\\",
+			want: "リンク確認",
+		},
+		{
+			name: "ANSI charset and erase sequences",
+			in:   "\x1b(Bタイトル\x1b[2Kテスト",
+			want: "タイトルテスト",
+		},
+		{
+			name: "only ANSI escapes becomes empty",
+			in:   "\x1b[32m\x1b[0m   ",
+			want: "",
+		},
+		{
+			name: "control chars and tabs normalized",
+			in:   "Fix\tchat\x00title\r\nsecond line",
+			want: "Fix chat title",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := cleanHistoryTitle(tc.in); got != tc.want {
+				t.Fatalf("cleanHistoryTitle(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestCopilotLocalHistoryEscapedSummaryAndFallback(t *testing.T) {
+	home := t.TempDir()
+	now := time.Now().UTC()
+
+	// Session 1: Unicode-escaped Japanese summary + ANSI escapes in workspace.yaml
+	s1ID := "12345678-aaaa-bbbb-cccc-000000000011"
+	s1Dir := filepath.Join(home, ".copilot", "session-state", s1ID)
+	if err := os.MkdirAll(s1Dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	s1YAML := "cwd: \"C:\\\\Users\\\\dev\\\\proj\"\nbranch: main\nsummary: \"\\u001b[36m\\u30C1\\u30E3\\u30C3\\u30C8\\u30BF\\u30A4\\u30C8\\u30EB\\u4FEE\\u6B63\\u001b[0m\"\n"
+	if err := os.WriteFile(filepath.Join(s1Dir, "workspace.yaml"), []byte(s1YAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s1Events := strings.Join([]string{
+		`{"type":"session.start","timestamp":"2026-12-21T10:00:00Z","data":{"sessionId":"12345678-aaaa-bbbb-cccc-000000000011"}}`,
+		`{"type":"user.message","timestamp":"2026-12-21T10:00:01Z","data":{"content":"タイトルを直して"}}`,
+	}, "\n") + "\n"
+	s1Path := filepath.Join(s1Dir, "events.jsonl")
+	if err := os.WriteFile(s1Path, []byte(s1Events), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chtimes(s1Path, now, now)
+
+	// Session 2: Empty block scalar in workspace.yaml -> must fall back to session.title_changed / user.message array content
+	s2ID := "12345678-aaaa-bbbb-cccc-000000000012"
+	s2Dir := filepath.Join(home, ".copilot", "session-state", s2ID)
+	if err := os.MkdirAll(s2Dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	s2YAML := "cwd: /home/dev/proj\nsummary: |-\ncreated_at: 2026-12-21T09:00:00Z\n"
+	if err := os.WriteFile(filepath.Join(s2Dir, "workspace.yaml"), []byte(s2YAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s2Events := strings.Join([]string{
+		`{"type":"session.start","timestamp":"2026-12-21T09:00:00Z","data":{"sessionId":"12345678-aaaa-bbbb-cccc-000000000012"}}`,
+		`{"type":"user.message","timestamp":"2026-12-21T09:00:01Z","data":{"content":[{"type":"text","text":"Copilot の配列メッセージ"}]}}`,
+		`{"type":"assistant.message","timestamp":"2026-12-21T09:00:05Z","data":{"content":"確認しました"}}`,
+	}, "\n") + "\n"
+	s2Path := filepath.Join(s2Dir, "events.jsonl")
+	if err := os.WriteFile(s2Path, []byte(s2Events), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chtimes(s2Path, now.Add(-time.Minute), now.Add(-time.Minute))
+
+	// Session 3: Empty summary and assistant-only event must never get "events" filename as title
+	s3ID := "12345678-aaaa-bbbb-cccc-000000000013"
+	s3Dir := filepath.Join(home, ".copilot", "session-state", s3ID)
+	if err := os.MkdirAll(s3Dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(s3Dir, "workspace.yaml"), []byte("cwd: /home/dev/proj\nsummary: null\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s3Events := `{"type":"assistant.message","timestamp":"2026-12-21T08:00:01Z","data":{"content":"Hello"}}` + "\n"
+	s3Path := filepath.Join(s3Dir, "events.jsonl")
+	if err := os.WriteFile(s3Path, []byte(s3Events), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chtimes(s3Path, now.Add(-2*time.Minute), now.Add(-2*time.Minute))
+
+	// Session 4: No workspace.yaml summary -> uses session.title_changed (stripped of ANSI escapes)
+	s4ID := "12345678-aaaa-bbbb-cccc-000000000014"
+	s4Dir := filepath.Join(home, ".copilot", "session-state", s4ID)
+	if err := os.MkdirAll(s4Dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(s4Dir, "workspace.yaml"), []byte("cwd: /home/dev/proj\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s4Events := strings.Join([]string{
+		`{"type":"session.start","timestamp":"2026-12-21T07:00:00Z","data":{"sessionId":"12345678-aaaa-bbbb-cccc-000000000014"}}`,
+		`{"type":"user.message","timestamp":"2026-12-21T07:00:01Z","data":{"content":"最初のプロンプト"}}`,
+		`{"type":"session.title_changed","timestamp":"2026-12-21T07:00:02Z","data":{"title":"\u001b[32m自動生成タイトル\u001b[0m"}}`,
+	}, "\n") + "\n"
+	s4Path := filepath.Join(s4Dir, "events.jsonl")
+	if err := os.WriteFile(s4Path, []byte(s4Events), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chtimes(s4Path, now.Add(-3*time.Minute), now.Add(-3*time.Minute))
+
+	sessions, err := listLocalHistoryFromHome(home, hub.ListLocalHistoryParams{Provider: "copilot", Limit: 10})
+	if err != nil {
+		t.Fatalf("listLocalHistoryFromHome failed: %v", err)
+	}
+	if len(sessions) != 4 {
+		t.Fatalf("expected 4 copilot sessions, got %d: %+v", len(sessions), sessions)
+	}
+
+	byExt := make(map[string]hub.LocalHistorySession, len(sessions))
+	for _, s := range sessions {
+		byExt[s.ExternalSessionID] = s
+	}
+
+	if got := byExt[s1ID]; got.Title != "チャットタイトル修正" || got.CWD != `C:\Users\dev\proj` {
+		t.Fatalf("unexpected s1 summary: title=%q cwd=%q", got.Title, got.CWD)
+	}
+	if got := byExt[s2ID]; got.Title != "Copilot の配列メッセージ" || got.MessageCount != 2 {
+		t.Fatalf("unexpected s2 summary: title=%q count=%d", got.Title, got.MessageCount)
+	}
+	if got := byExt[s3ID]; got.Title == "events" {
+		t.Fatalf("copilot fallback title must not be raw filename 'events', got %q", got.Title)
+	}
+	if got := byExt[s4ID]; got.Title != "自動生成タイトル" {
+		t.Fatalf("expected s4 title from session.title_changed, got %q", got.Title)
+	}
+
+	d1, err := getLocalHistoryFromHome(home, hub.GetLocalHistoryParams{SessionID: byExt[s1ID].ID})
+	if err != nil {
+		t.Fatalf("getLocalHistoryFromHome s1 failed: %v", err)
+	}
+	if d1.Session.Title != "チャットタイトル修正" {
+		t.Fatalf("unexpected s1 detail title: %q", d1.Session.Title)
+	}
+	d2, err := getLocalHistoryFromHome(home, hub.GetLocalHistoryParams{SessionID: byExt[s2ID].ID})
+	if err != nil {
+		t.Fatalf("getLocalHistoryFromHome s2 failed: %v", err)
+	}
+	if d2.Session.Title != "Copilot の配列メッセージ" || len(d2.Events) != 2 {
+		t.Fatalf("unexpected s2 detail: title=%q events=%d", d2.Session.Title, len(d2.Events))
+	}
+}

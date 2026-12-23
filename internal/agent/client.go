@@ -1022,7 +1022,14 @@ func (d *Daemon) saveSessionAttachments(sessionID string, atts []hub.SessionAtta
 func (d *Daemon) resolveSessionWorkDir(requested string) (string, error) {
 	req := strings.TrimSpace(requested)
 	if req != "" {
-		return d.validateWorktreePath(req)
+		validated, err := d.validateWorktreePath(req)
+		if err != nil {
+			return "", err
+		}
+		if fi, serr := os.Stat(validated); serr == nil && fi.IsDir() {
+			return validated, nil
+		}
+		slog.Warn("requested session work_dir does not exist; falling back to authorized root", "requested", validated)
 	}
 	for _, root := range d.getAllowedRoots() {
 		root = strings.TrimSpace(root)

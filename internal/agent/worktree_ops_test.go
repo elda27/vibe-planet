@@ -386,3 +386,89 @@ func TestGitWorktreeSecurityHardening(t *testing.T) {
 		t.Fatal("expected removing directory outside allowed_roots to be rejected")
 	}
 }
+
+func TestCreateWorktreeRefusesMissingOrNonGitRepoPath(t *testing.T) {
+	repoDir, d := initTestGitRepo(t)
+	allowedRoot := filepath.Dir(repoDir)
+	ctx := context.Background()
+
+	// 1. Non-existent RepoPath inside allowed_roots must fail WITHOUT creating the dir or fake README.md
+	missingRepo := filepath.Join(allowedRoot, "k8s-admin-missing")
+	if _, err := d.CreateWorktree(ctx, hub.CreateWorktreeParams{
+		WorkspaceID: "ws-missing1",
+		RepoPath:    missingRepo,
+		Branch:      "task/missing1",
+		BaseBranch:  "main",
+	}); err == nil {
+		t.Fatal("expected CreateWorktree to fail when RepoPath does not exist")
+	}
+	if _, statErr := os.Stat(missingRepo); !os.IsNotExist(statErr) {
+		t.Fatalf("CreateWorktree must NOT create missing RepoPath directory %s (statErr=%v)", missingRepo, statErr)
+	}
+
+	// 2. Existing non-git directory must fail WITHOUT initializing .git or writing README.md
+	plainDir := filepath.Join(allowedRoot, "plain-folder")
+	if err := os.MkdirAll(plainDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(plainDir, "notes.txt"), []byte("hello\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.CreateWorktree(ctx, hub.CreateWorktreeParams{
+		WorkspaceID: "ws-nongit01",
+		RepoPath:    plainDir,
+		Branch:      "task/nongit01",
+		BaseBranch:  "main",
+	}); err == nil {
+		t.Fatal("expected CreateWorktree to fail when RepoPath is not a git repository")
+	}
+	if _, statErr := os.Stat(filepath.Join(plainDir, ".git")); !os.IsNotExist(statErr) {
+		t.Fatalf("CreateWorktree must NOT run git init inside non-git directory %s", plainDir)
+	}
+	if _, statErr := os.Stat(filepath.Join(plainDir, "README.md")); !os.IsNotExist(statErr) {
+		t.Fatalf("CreateWorktree must NOT create README.md inside non-git directory %s", plainDir)
+	}
+
+	// 3. Subdirectory of an existing git repo should anchor to the parent git repo, NOT git-init the subdir
+	subDir := filepath.Join(repoDir, "subpkg")
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	resSub, err := d.CreateWorktree(ctx, hub.CreateWorktreeParams{
+		WorkspaceID: "ws-subdir01",
+		RepoPath:    subDir,
+		Branch:      "task/subdir01",
+		BaseBranch:  "main",
+	})
+	if err != nil {
+		t.Fatalf("CreateWorktree on repo subdirectory failed: %v", err)
+	}
+	if _, statErr := os.Stat(filepath.Join(subDir, ".git")); !os.IsNotExist(statErr) {
+		t.Fatalf("CreateWorktree must NOT create nested .git inside subdirectory %s", subDir)
+	}
+	if _, statErr := os.Stat(filepath.Join(resSub.WorktreePath, "README.md")); statErr != nil {
+		t.Fatalf("expected worktree to contain original repo files: %v", statErr)
+	}
+	_ = d.RemoveWorktree(ctx, hub.RemoveWorktreeParams{
+		WorkspaceID:  "ws-subdir01",
+		RepoPath:     repoDir,
+		WorktreePath: resSub.WorktreePath,
+	})
+
+	// 4. Empty RepoPath and empty RepoURL still creates a managed scratch repo inside stateDir
+	resScratch, err := d.CreateWorktree(ctx, hub.CreateWorktreeParams{
+		WorkspaceID: "ws-scratch1",
+		Branch:      "task/scratch1",
+		BaseBranch:  "main",
+	})
+	if err != nil {
+		t.Fatalf("CreateWorktree for managed scratch repo failed: %v", err)
+	}
+	if _, statErr := os.Stat(filepath.Join(resScratch.WorktreePath, "README.md")); statErr != nil {
+		t.Fatalf("expected managed scratch worktree README.md to exist: %v", statErr)
+	}
+	_ = d.RemoveWorktree(ctx, hub.RemoveWorktreeParams{
+		WorkspaceID:  "ws-scratch1",
+		WorktreePath: resScratch.WorktreePath,
+	})
+}

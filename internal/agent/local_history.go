@@ -10,10 +10,15 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf16"
+	"unicode/utf8"
 
 	"github.com/elda27/vibe-planet/internal/hub"
 )
@@ -439,10 +444,54 @@ func summarizeHistoryFile(home string, c discoveredHistoryFile, codexIndex map[s
 	if detail.Session.MessageCount == 0 && detail.Session.Title == "" {
 		return hub.LocalHistorySession{}, "", false
 	}
-	if detail.Session.Title == "" {
+	if detail.Session.Title == "" && c.provider != "copilot" && c.provider != "agy" {
 		detail.Session.Title = strings.TrimSuffix(filepath.Base(c.absPath), filepath.Ext(c.absPath))
 	}
 	return detail.Session, threadKey, true
+}
+
+var (
+	// OSC sequences: ESC ] ... (BEL | ESC \)
+	ansiOSCRe = regexp.MustCompile(`\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?`)
+	// DCS / SOS / PM / APC strings: ESC [PX^_] ... ESC \
+	ansiDCSRe = regexp.MustCompile(`\x1b[PX^_][^\x1b]*(?:\x1b\\)?`)
+	// CSI sequences: ESC [ or 8-bit CSI (U+009B) ... final byte @-~
+	ansiCSIRe = regexp.MustCompile(`(?:\x1b\[|\x{009b})[0-9:;<=>?]*[ -/]*[@-~]`)
+	// Charset / 2-byte / 3-byte ESC sequences
+	ansiESCRe = regexp.MustCompile(`\x1b(?:[()#%*+\-./][0-9A-Za-z]|[@-Z\\-_])`)
+)
+
+func stripANSIEscapes(s string) string {
+	if !strings.ContainsAny(s, "\x1b\u009b") {
+		return s
+	}
+	s = ansiOSCRe.ReplaceAllString(s, "")
+	s = ansiDCSRe.ReplaceAllString(s, "")
+	s = ansiCSIRe.ReplaceAllString(s, "")
+	s = ansiESCRe.ReplaceAllString(s, "")
+	s = strings.ReplaceAll(s, "\x1b", "")
+	return s
+}
+
+func sanitizeTitleLine(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	lastSpace := false
+	for _, r := range s {
+		if r == '\t' || r == '\u00a0' || r == '\x00' {
+			if !lastSpace {
+				b.WriteByte(' ')
+				lastSpace = true
+			}
+			continue
+		}
+		if unicode.IsControl(r) {
+			continue
+		}
+		b.WriteRune(r)
+		lastSpace = r == ' '
+	}
+	return strings.TrimSpace(b.String())
 }
 
 func displaySourcePath(home, absPath string) string {
@@ -453,6 +502,9 @@ func displaySourcePath(home, absPath string) string {
 }
 
 func cleanHistoryTitle(s string) string {
+	s = stripANSIEscapes(s)
+	s = strings.ReplaceAll(s, "\r\n", "\n")
+	s = strings.ReplaceAll(s, "\r", "\n")
 	s = strings.TrimSpace(s)
 	if s == "" {
 		return ""
@@ -481,18 +533,22 @@ func cleanHistoryTitle(s string) string {
 		s = rest
 	}
 	// Take first non-empty line
+	firstLine := ""
 	for _, line := range strings.Split(s, "\n") {
-		line = strings.TrimSpace(line)
+		line = sanitizeTitleLine(line)
 		if line != "" {
-			s = line
+			firstLine = line
 			break
 		}
 	}
-	runes := []rune(s)
+	if firstLine == "" {
+		return ""
+	}
+	runes := []rune(firstLine)
 	if len(runes) > 96 {
 		return string(runes[:96]) + "…"
 	}
-	return s
+	return firstLine
 }
 
 func isCodexSystemWrapperText(s string) bool {
@@ -1477,11 +1533,11 @@ func parseOpenCodeHistoryFile(home string, c discoveredHistoryFile, summaryOnly 
 		ID:                "opencode:" + c.relPath,
 		ExternalSessionID: doc.ID,
 		Provider:          "opencode",
-		Title:      cleanHistoryTitle(doc.Title),
-		CWD:        doc.Directory,
-		SourcePath: displaySourcePath(home, c.absPath),
-		CreatedAt:  modTS,
-		UpdatedAt:  modTS,
+		Title:             cleanHistoryTitle(doc.Title),
+		CWD:               doc.Directory,
+		SourcePath:        displaySourcePath(home, c.absPath),
+		CreatedAt:         modTS,
+		UpdatedAt:         modTS,
 	}
 	if doc.Time.Created > 0 {
 		sess.CreatedAt = time.UnixMilli(doc.Time.Created).UTC().Format(time.RFC3339)
@@ -1899,12 +1955,12 @@ func parseAntigravityHistoryFile(home string, c discoveredHistoryFile, summaryOn
 		ID:                "agy:" + c.relPath,
 		ExternalSessionID: convID,
 		Provider:          "agy",
-		Title:      annTitle,
-		CWD:        resolvedCWD,
-		Branch:     summaryMeta.Branch,
-		SourcePath: displaySourcePath(home, c.absPath),
-		CreatedAt:  modTS,
-		UpdatedAt:  modTS,
+		Title:             annTitle,
+		CWD:               resolvedCWD,
+		Branch:            summaryMeta.Branch,
+		SourcePath:        displaySourcePath(home, c.absPath),
+		CreatedAt:         modTS,
+		UpdatedAt:         modTS,
 	}
 
 	var (
@@ -2042,33 +2098,538 @@ func parseCopilotWorkspaceYAML(path string) (cwd, branch, summary string) {
 	if err != nil {
 		return "", "", ""
 	}
-	for _, rawLine := range strings.Split(strings.ReplaceAll(string(data), "\r\n", "\n"), "\n") {
-		line := strings.TrimSpace(rawLine)
-		if line == "" || strings.HasPrefix(line, "#") {
+	return parseCopilotWorkspaceYAMLContent(string(data))
+}
+
+func isCopilotScalarKey(key string) bool {
+	switch key {
+	case "cwd", "branch", "summary", "name", "title":
+		return true
+	default:
+		return false
+	}
+}
+
+func parseCopilotWorkspaceYAMLContent(raw string) (cwd, branch, summary string) {
+	raw = strings.TrimPrefix(raw, "\xef\xbb\xbf")
+	raw = strings.ReplaceAll(raw, "\r\n", "\n")
+	raw = strings.ReplaceAll(raw, "\r", "\n")
+	lines := strings.Split(raw, "\n")
+
+	var nameVal, titleVal, summaryVal string
+	for i := 0; i < len(lines); i++ {
+		rawLine := lines[i]
+		if rawLine == "" || rawLine[0] == ' ' || rawLine[0] == '\t' {
 			continue
 		}
-		colon := strings.IndexByte(line, ':')
-		if colon <= 0 {
+		trimmed := strings.TrimSpace(rawLine)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") || trimmed == "---" || trimmed == "..." || strings.HasPrefix(trimmed, "- ") {
 			continue
 		}
-		key := strings.ToLower(strings.TrimSpace(line[:colon]))
-		val := strings.Trim(strings.TrimSpace(line[colon+1:]), `"'`)
+		key, rest, ok := splitYAMLTopLevelMapping(rawLine)
+		if !ok {
+			continue
+		}
+		val, nextIdx := parseYAMLTopLevelValue(lines, i, rest, isCopilotScalarKey(key))
+		i = nextIdx
+		if val == "" {
+			continue
+		}
 		switch key {
 		case "cwd":
-			if val != "" {
-				cwd = val
-			}
+			cwd = val
 		case "branch":
-			if val != "" {
-				branch = val
+			branch = val
+		case "name":
+			if nameVal == "" && strings.TrimSpace(stripANSIEscapes(val)) != "" {
+				nameVal = val
 			}
-		case "summary", "name", "title":
-			if summary == "" && val != "" {
-				summary = val
+		case "title":
+			if titleVal == "" && strings.TrimSpace(stripANSIEscapes(val)) != "" {
+				titleVal = val
+			}
+		case "summary":
+			if summaryVal == "" && strings.TrimSpace(stripANSIEscapes(val)) != "" {
+				summaryVal = val
 			}
 		}
 	}
+	summary = firstNonEmpty(nameVal, titleVal, summaryVal)
 	return cwd, branch, summary
+}
+
+func splitYAMLTopLevelMapping(line string) (key, rest string, ok bool) {
+	if line == "" {
+		return "", "", false
+	}
+	if line[0] == '"' || line[0] == '\'' {
+		quote := line[0]
+		end := -1
+		for i := 1; i < len(line); i++ {
+			if quote == '"' && line[i] == '\\' && i+1 < len(line) {
+				i++
+				continue
+			}
+			if line[i] == quote {
+				if quote == '\'' && i+1 < len(line) && line[i+1] == '\'' {
+					i++
+					continue
+				}
+				end = i
+				break
+			}
+		}
+		if end == -1 {
+			return "", "", false
+		}
+		after := strings.TrimLeft(line[end+1:], " \t")
+		if !strings.HasPrefix(after, ":") {
+			return "", "", false
+		}
+		if len(after) > 1 && after[1] != ' ' && after[1] != '\t' {
+			return "", "", false
+		}
+		key = strings.ToLower(strings.TrimSpace(line[1:end]))
+		rest = strings.TrimLeft(after[1:], " \t")
+		return key, rest, key != ""
+	}
+
+	for i := 0; i < len(line); i++ {
+		if line[i] == ':' && (i+1 == len(line) || line[i+1] == ' ' || line[i+1] == '\t') {
+			key = strings.ToLower(strings.TrimSpace(line[:i]))
+			rest = strings.TrimLeft(line[i+1:], " \t")
+			return key, rest, key != ""
+		}
+	}
+	return "", "", false
+}
+
+func isYAMLNullLiteral(v string) bool {
+	switch v {
+	case "", "~", "null", "Null", "NULL":
+		return true
+	default:
+		return false
+	}
+}
+
+func parseYAMLBlockHeader(rest string) (folded bool, chomp byte, explicitIndent int, ok bool) {
+	if len(rest) == 0 || (rest[0] != '|' && rest[0] != '>') {
+		return false, 0, 0, false
+	}
+	header := rest[1:]
+	if idx := strings.IndexAny(header, " \t"); idx != -1 {
+		after := strings.TrimLeft(header[idx:], " \t")
+		if after != "" && !strings.HasPrefix(after, "#") {
+			return false, 0, 0, false
+		}
+		header = header[:idx]
+	}
+	for i := 0; i < len(header); i++ {
+		c := header[i]
+		switch {
+		case (c == '-' || c == '+') && chomp == 0:
+			chomp = c
+		case c >= '1' && c <= '9' && explicitIndent == 0:
+			explicitIndent = int(c - '0')
+		default:
+			return false, 0, 0, false
+		}
+	}
+	return rest[0] == '>', chomp, explicitIndent, true
+}
+
+func parseYAMLTopLevelValue(lines []string, lineIdx int, rest string, allowNextLineScalar bool) (string, int) {
+	if rest == "" || strings.HasPrefix(rest, "#") {
+		if !allowNextLineScalar {
+			return "", lineIdx
+		}
+		for j := lineIdx + 1; j < len(lines); j++ {
+			l := lines[j]
+			trimmed := strings.TrimSpace(l)
+			if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+				continue
+			}
+			if l[0] != ' ' && l[0] != '\t' {
+				return "", lineIdx
+			}
+			if strings.HasPrefix(trimmed, "- ") {
+				return "", lineIdx
+			}
+			if trimmed[0] != '"' && trimmed[0] != '\'' {
+				if _, _, isMap := splitYAMLTopLevelMapping(trimmed); isMap {
+					return "", lineIdx
+				}
+			}
+			return parseYAMLTopLevelValue(lines, j, trimmed, false)
+		}
+		return "", lineIdx
+	}
+
+	if folded, chomp, explicitIndent, ok := parseYAMLBlockHeader(rest); ok {
+		return parseYAMLBlockScalar(lines, lineIdx, folded, chomp, explicitIndent)
+	}
+	if rest[0] == '"' {
+		return parseYAMLDoubleQuoted(lines, lineIdx, rest)
+	}
+	if rest[0] == '\'' {
+		return parseYAMLSingleQuoted(lines, lineIdx, rest)
+	}
+
+	// Plain (unquoted) scalar, with optional indented continuation lines
+	val := strings.TrimSpace(rest)
+	if isYAMLNullLiteral(val) {
+		return "", lineIdx
+	}
+	endIdx := lineIdx
+	for j := lineIdx + 1; j < len(lines); j++ {
+		l := lines[j]
+		if len(l) == 0 || (l[0] != ' ' && l[0] != '\t') {
+			break
+		}
+		cont := strings.TrimSpace(l)
+		if cont == "" || strings.HasPrefix(cont, "#") {
+			break
+		}
+		val += " " + cont
+		endIdx = j
+	}
+	return val, endIdx
+}
+
+func parseYAMLBlockScalar(lines []string, lineIdx int, folded bool, chomp byte, explicitIndent int) (string, int) {
+	type blkLine struct {
+		raw    string
+		spaces int
+		empty  bool
+	}
+	var collected []blkLine
+	endIdx := lineIdx
+	lastNonEmpty := -1
+	detectedIndent := explicitIndent
+
+	for j := lineIdx + 1; j < len(lines); j++ {
+		l := lines[j]
+		spaces := 0
+		for spaces < len(l) && l[spaces] == ' ' {
+			spaces++
+		}
+		empty := strings.TrimSpace(l) == ""
+		if !empty && spaces == 0 {
+			break
+		}
+		if !empty && detectedIndent == 0 {
+			detectedIndent = spaces
+		}
+		collected = append(collected, blkLine{raw: l, spaces: spaces, empty: empty})
+		endIdx = j
+		if !empty {
+			lastNonEmpty = len(collected) - 1
+		}
+	}
+	if lastNonEmpty == -1 {
+		return "", endIdx
+	}
+
+	limit := lastNonEmpty + 1
+	if chomp == '+' {
+		limit = len(collected)
+	}
+	stripped := make([]string, limit)
+	for i := 0; i < limit; i++ {
+		if collected[i].empty {
+			stripped[i] = ""
+			continue
+		}
+		cut := detectedIndent
+		if cut > collected[i].spaces {
+			cut = collected[i].spaces
+		}
+		stripped[i] = collected[i].raw[cut:]
+	}
+
+	var out string
+	if !folded {
+		out = strings.Join(stripped, "\n")
+	} else {
+		var b strings.Builder
+		prevNormal := false
+		prevMoreIndented := false
+		pendingEmpty := 0
+		for _, line := range stripped {
+			if line == "" {
+				pendingEmpty++
+				continue
+			}
+			moreIndented := line[0] == ' ' || line[0] == '\t'
+			if b.Len() > 0 {
+				if pendingEmpty > 0 {
+					for k := 0; k < pendingEmpty; k++ {
+						b.WriteByte('\n')
+					}
+				} else if prevNormal && !moreIndented && !prevMoreIndented {
+					b.WriteByte(' ')
+				} else {
+					b.WriteByte('\n')
+				}
+			} else if pendingEmpty > 0 {
+				for k := 0; k < pendingEmpty; k++ {
+					b.WriteByte('\n')
+				}
+			}
+			b.WriteString(line)
+			pendingEmpty = 0
+			prevNormal = !moreIndented
+			prevMoreIndented = moreIndented
+		}
+		if chomp == '+' && pendingEmpty > 0 {
+			for k := 0; k < pendingEmpty; k++ {
+				b.WriteByte('\n')
+			}
+		}
+		out = b.String()
+	}
+
+	if chomp != '+' {
+		out = strings.TrimRight(out, "\n")
+	}
+	return out, endIdx
+}
+
+func parseHexByte(s string) (byte, bool) {
+	if len(s) != 2 {
+		return 0, false
+	}
+	v, err := strconv.ParseUint(s, 16, 8)
+	if err != nil {
+		return 0, false
+	}
+	return byte(v), true
+}
+
+func parseYAMLDoubleQuoted(lines []string, lineIdx int, rest string) (string, int) {
+	var buf strings.Builder
+	curIdx := lineIdx
+	s := rest
+	pos := 1 // skip opening '"'
+
+	for {
+		if pos >= len(s) {
+			// Multiline double-quoted string: fold newline(s) and strip indentation on next line
+			curIdx++
+			emptyLines := 0
+			for curIdx < len(lines) && strings.Trim(lines[curIdx], " \t") == "" {
+				emptyLines++
+				curIdx++
+			}
+			if curIdx >= len(lines) {
+				return buf.String(), len(lines) - 1
+			}
+			if emptyLines == 0 {
+				buf.WriteByte(' ')
+			} else {
+				for k := 0; k < emptyLines; k++ {
+					buf.WriteByte('\n')
+				}
+			}
+			s = lines[curIdx]
+			pos = 0
+			for pos < len(s) && (s[pos] == ' ' || s[pos] == '\t') {
+				pos++
+			}
+			continue
+		}
+
+		ch := s[pos]
+		if ch == '"' {
+			return buf.String(), curIdx
+		}
+		if ch == '\\' {
+			if pos+1 >= len(s) {
+				// Escaped line break: join directly with next line after skipping leading indentation
+				curIdx++
+				if curIdx >= len(lines) {
+					return buf.String(), len(lines) - 1
+				}
+				s = lines[curIdx]
+				pos = 0
+				for pos < len(s) && (s[pos] == ' ' || s[pos] == '\t') {
+					pos++
+				}
+				continue
+			}
+			next := s[pos+1]
+			switch next {
+			case '0':
+				buf.WriteByte(0)
+				pos += 2
+			case 'a':
+				buf.WriteByte('\a')
+				pos += 2
+			case 'b':
+				buf.WriteByte('\b')
+				pos += 2
+			case 't', '\t':
+				buf.WriteByte('\t')
+				pos += 2
+			case 'n':
+				buf.WriteByte('\n')
+				pos += 2
+			case 'v':
+				buf.WriteByte('\v')
+				pos += 2
+			case 'f':
+				buf.WriteByte('\f')
+				pos += 2
+			case 'r':
+				buf.WriteByte('\r')
+				pos += 2
+			case 'e':
+				buf.WriteByte(0x1b)
+				pos += 2
+			case ' ':
+				buf.WriteByte(' ')
+				pos += 2
+			case '"':
+				buf.WriteByte('"')
+				pos += 2
+			case '/':
+				buf.WriteByte('/')
+				pos += 2
+			case '\\':
+				buf.WriteByte('\\')
+				pos += 2
+			case 'N':
+				buf.WriteRune('\u0085')
+				pos += 2
+			case '_':
+				buf.WriteRune('\u00a0')
+				pos += 2
+			case 'L':
+				buf.WriteRune('\u2028')
+				pos += 2
+			case 'P':
+				buf.WriteRune('\u2029')
+				pos += 2
+			case 'x':
+				if pos+4 <= len(s) {
+					if b0, ok := parseHexByte(s[pos+2 : pos+4]); ok {
+						if b0 >= 0xC2 && b0 <= 0xF4 {
+							var rawBytes [4]byte
+							rawBytes[0] = b0
+							count := 1
+							for count < 4 && pos+count*4+4 <= len(s) && s[pos+count*4] == '\\' && s[pos+count*4+1] == 'x' {
+								bn, ok2 := parseHexByte(s[pos+count*4+2 : pos+count*4+4])
+								if !ok2 || (bn&0xC0) != 0x80 {
+									break
+								}
+								rawBytes[count] = bn
+								count++
+								if utf8.FullRune(rawBytes[:count]) {
+									break
+								}
+							}
+							if count >= 2 && utf8.FullRune(rawBytes[:count]) {
+								if r, size := utf8.DecodeRune(rawBytes[:count]); r != utf8.RuneError && size == count {
+									buf.WriteRune(r)
+									pos += count * 4
+									continue
+								}
+							}
+						}
+						buf.WriteRune(rune(b0))
+						pos += 4
+						continue
+					}
+				}
+				buf.WriteByte(ch)
+				pos++
+			case 'u':
+				if pos+6 <= len(s) {
+					if u1, err := strconv.ParseUint(s[pos+2:pos+6], 16, 32); err == nil {
+						r1 := rune(u1)
+						if utf16.IsSurrogate(r1) && pos+12 <= len(s) && s[pos+6] == '\\' && s[pos+7] == 'u' {
+							if u2, err2 := strconv.ParseUint(s[pos+8:pos+12], 16, 32); err2 == nil {
+								if combined := utf16.DecodeRune(r1, rune(u2)); combined != unicode.ReplacementChar {
+									buf.WriteRune(combined)
+									pos += 12
+									continue
+								}
+							}
+						}
+						buf.WriteRune(r1)
+						pos += 6
+						continue
+					}
+				}
+				buf.WriteByte(ch)
+				pos++
+			case 'U':
+				if pos+10 <= len(s) {
+					if u, err := strconv.ParseUint(s[pos+2:pos+10], 16, 32); err == nil && utf8.ValidRune(rune(u)) {
+						buf.WriteRune(rune(u))
+						pos += 10
+						continue
+					}
+				}
+				buf.WriteByte(ch)
+				pos++
+			default:
+				buf.WriteByte('\\')
+				buf.WriteByte(next)
+				pos += 2
+			}
+			continue
+		}
+		buf.WriteByte(ch)
+		pos++
+	}
+}
+
+func parseYAMLSingleQuoted(lines []string, lineIdx int, rest string) (string, int) {
+	var buf strings.Builder
+	curIdx := lineIdx
+	s := rest
+	pos := 1 // skip opening '\''
+
+	for {
+		if pos >= len(s) {
+			curIdx++
+			emptyLines := 0
+			for curIdx < len(lines) && strings.Trim(lines[curIdx], " \t") == "" {
+				emptyLines++
+				curIdx++
+			}
+			if curIdx >= len(lines) {
+				return buf.String(), len(lines) - 1
+			}
+			if emptyLines == 0 {
+				buf.WriteByte(' ')
+			} else {
+				for k := 0; k < emptyLines; k++ {
+					buf.WriteByte('\n')
+				}
+			}
+			s = lines[curIdx]
+			pos = 0
+			for pos < len(s) && (s[pos] == ' ' || s[pos] == '\t') {
+				pos++
+			}
+			continue
+		}
+
+		ch := s[pos]
+		if ch == '\'' {
+			if pos+1 < len(s) && s[pos+1] == '\'' {
+				buf.WriteByte('\'')
+				pos += 2
+				continue
+			}
+			return buf.String(), curIdx
+		}
+		buf.WriteByte(ch)
+		pos++
+	}
 }
 
 func parseCopilotHistoryFile(home string, c discoveredHistoryFile, summaryOnly bool) (hub.LocalHistoryDetail, string, error) {
@@ -2100,10 +2661,11 @@ func parseCopilotHistoryFile(home string, c discoveredHistoryFile, summaryOnly b
 	}
 
 	var (
-		events    []hub.LocalHistoryEvent
-		firstUser string
-		firstTS   string
-		lastTS    string
+		events     []hub.LocalHistoryEvent
+		eventTitle string
+		firstUser  string
+		firstTS    string
+		lastTS     string
 	)
 
 	scanStream := func(rd io.Reader, limit int64, collectEvents bool) {
@@ -2116,8 +2678,10 @@ func parseCopilotHistoryFile(home string, c discoveredHistoryFile, summaryOnly b
 					SelectedModel string          `json:"selectedModel"`
 					Model         string          `json:"model"`
 					CWD           string          `json:"cwd"`
-					Content       string          `json:"content"`
-					Message       string          `json:"message"`
+					Title         string          `json:"title"`
+					Summary       string          `json:"summary"`
+					Content       json.RawMessage `json:"content"`
+					Message       json.RawMessage `json:"message"`
 					ToolName      string          `json:"toolName"`
 					Arguments     json.RawMessage `json:"arguments"`
 					Result        json.RawMessage `json:"result"`
@@ -2144,8 +2708,12 @@ func parseCopilotHistoryFile(home string, c discoveredHistoryFile, summaryOnly b
 			}
 
 			switch rec.Type {
+			case "session.title_changed":
+				if t := cleanHistoryTitle(firstNonEmpty(rec.Data.Title, rec.Data.Summary)); t != "" {
+					eventTitle = t
+				}
 			case "user.message":
-				txt := strings.TrimSpace(firstNonEmpty(rec.Data.Content, rec.Data.Message))
+				txt := strings.TrimSpace(firstNonEmpty(extractFlexibleText(rec.Data.Content), extractFlexibleText(rec.Data.Message)))
 				if txt == "" {
 					return true
 				}
@@ -2161,7 +2729,7 @@ func parseCopilotHistoryFile(home string, c discoveredHistoryFile, summaryOnly b
 					})
 				}
 			case "assistant.message":
-				txt := strings.TrimSpace(firstNonEmpty(rec.Data.Content, rec.Data.Message))
+				txt := strings.TrimSpace(firstNonEmpty(extractFlexibleText(rec.Data.Content), extractFlexibleText(rec.Data.Message)))
 				if txt == "" {
 					return true
 				}
@@ -2216,6 +2784,9 @@ func parseCopilotHistoryFile(home string, c discoveredHistoryFile, summaryOnly b
 	if sess.MessageCount == 0 {
 		sess.Title = ""
 		return hub.LocalHistoryDetail{Session: sess}, "", nil
+	}
+	if sess.Title == "" && eventTitle != "" {
+		sess.Title = eventTitle
 	}
 	if sess.Title == "" && firstUser != "" {
 		sess.Title = firstUser

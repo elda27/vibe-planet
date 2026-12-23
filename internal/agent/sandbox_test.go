@@ -60,9 +60,7 @@ func TestSandboxPathContainment(t *testing.T) {
 }
 
 func TestWorktreeFilesAndGitLifecycle(t *testing.T) {
-	stateDir := t.TempDir()
-	repoDir := filepath.Join(t.TempDir(), "demo-repo")
-	d := NewDaemon(stateDir, []string{filepath.Dir(repoDir)})
+	repoDir, d := initTestGitRepo(t)
 
 	ctx := context.Background()
 	res, err := d.CreateWorktree(ctx, hub.CreateWorktreeParams{
