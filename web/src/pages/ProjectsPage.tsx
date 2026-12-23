@@ -52,12 +52,14 @@ import {
   ProjectSortMode,
   filterAndSortProjects,
   formatRepoURLDisplay,
+  isKanbanWorkspaceCompatibleWithAgent,
   parseImportSources,
   safeExternalRepoURL,
 } from '../utils/projects';
 
 interface Props {
   projects: Project[];
+  lastUsedAtById?: Map<string, number>;
   agents: Agent[];
   tasks: Task[];
   workspaces: Workspace[];
@@ -73,6 +75,7 @@ interface Props {
 
 export function ProjectsPage({
   projects,
+  lastUsedAtById,
   agents,
   tasks,
   workspaces,
@@ -96,7 +99,7 @@ export function ProjectsPage({
   const [hasSetupScriptOnly, setHasSetupScriptOnly] = useState(false);
   const [showProjectCel, setShowProjectCel] = useState(false);
   const [projectCEL, setProjectCEL] = useState('');
-  const [sortMode, setSortMode] = useState<ProjectSortMode>('updated');
+  const [sortMode, setSortMode] = useState<ProjectSortMode>('recent');
 
   const [formOpen, setFormOpen] = useState(false);
   const [editingProject, setEditingProject] = useState<Project | null>(null);
@@ -168,12 +171,21 @@ export function ProjectsPage({
     return map;
   }, [sessions, workspaces, tasks, projects]);
 
+  const visibleKanbanWorkspaces = useMemo(() => {
+    if (!agentFilter) return kanbanWorkspaces;
+    return kanbanWorkspaces.filter((kw) =>
+      isKanbanWorkspaceCompatibleWithAgent(resolveWorkspaceProjects(kw, projects, agents), agentFilter, {
+        strictAgentMatch: true,
+      })
+    );
+  }, [kanbanWorkspaces, projects, agents, agentFilter]);
+
   const workspaceAllowedProjectIds = useMemo(() => {
     if (!workspaceFilter) return null;
-    const kw = kanbanWorkspaces.find((w) => w.id === workspaceFilter);
+    const kw = visibleKanbanWorkspaces.find((w) => w.id === workspaceFilter);
     if (!kw) return null;
     return new Set(resolveWorkspaceProjects(kw, projects, agents).map((p) => p.id));
-  }, [workspaceFilter, kanbanWorkspaces, projects, agents]);
+  }, [workspaceFilter, visibleKanbanWorkspaces, projects, agents]);
 
   const compiledProjectCEL = useMemo(() => compileProjectCEL(projectCEL), [projectCEL]);
   const projectCelPresets = useMemo(() => suggestProjectCELPresets(projects), [projects]);
@@ -193,6 +205,7 @@ export function ProjectsPage({
       taskCounts,
       workspaceCounts,
       sort: sortMode,
+      lastUsedAtById,
     });
     if (!projectCEL.trim()) return base;
     if (compiledProjectCEL.error) return [];
@@ -201,6 +214,7 @@ export function ProjectsPage({
     );
   }, [
     projects,
+    lastUsedAtById,
     searchQuery,
     agentFilter,
     providerFilter,
@@ -433,7 +447,23 @@ export function ProjectsPage({
               data-testid="projects-agent-filter"
               aria-label="Filter by Agent"
               value={agentFilter}
-              onChange={(e) => setAgentFilter(e.target.value)}
+              onChange={(e) => {
+                const nextAgent = e.target.value;
+                setAgentFilter(nextAgent);
+                if (workspaceFilter && nextAgent) {
+                  const kw = kanbanWorkspaces.find((w) => w.id === workspaceFilter);
+                  if (
+                    kw &&
+                    !isKanbanWorkspaceCompatibleWithAgent(
+                      resolveWorkspaceProjects(kw, projects, agents),
+                      nextAgent,
+                      { strictAgentMatch: true }
+                    )
+                  ) {
+                    setWorkspaceFilter('');
+                  }
+                }
+              }}
               className="bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-slate-200"
             >
               <option value="">All Agents</option>
@@ -486,7 +516,7 @@ export function ProjectsPage({
                 className="bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-slate-200"
               >
                 <option value="">All Workspaces</option>
-                {kanbanWorkspaces.map((kw) => (
+                {visibleKanbanWorkspaces.map((kw) => (
                   <option key={kw.id} value={kw.id}>
                     Workspace: {kw.name}
                   </option>
@@ -501,6 +531,7 @@ export function ProjectsPage({
               onChange={(e) => setSortMode(e.target.value as ProjectSortMode)}
               className="bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-slate-200"
             >
+              <option value="recent">Sort: 使用履歴順</option>
               <option value="updated">Sort: Updated</option>
               <option value="name">Sort: Name (A-Z)</option>
               <option value="tasks">Sort: Tasks</option>

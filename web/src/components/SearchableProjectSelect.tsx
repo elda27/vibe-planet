@@ -7,6 +7,7 @@ import {
   matchesSearchTokens,
   splitSearchTokens,
 } from '../utils/projects';
+import { recordProjectUsage } from '../utils/projectUsage';
 
 export interface ProjectSelectOption {
   value: string;
@@ -105,6 +106,7 @@ interface Props {
   className?: string;
   selectClassName?: string;
   agents?: Agent[];
+  recordUsageOnSelect?: boolean;
 }
 
 export function SearchableProjectSelect({
@@ -125,6 +127,7 @@ export function SearchableProjectSelect({
   className = '',
   selectClassName = '',
   agents = [],
+  recordUsageOnSelect = true,
 }: Props) {
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState('');
@@ -213,8 +216,15 @@ export function SearchableProjectSelect({
     setOpen(true);
   };
 
-  const commitSelection = (nextVal: string) => {
+  const handleValueChange = (nextVal: string) => {
+    if (recordUsageOnSelect && nextVal) {
+      recordProjectUsage(nextVal);
+    }
     onChange(nextVal);
+  };
+
+  const commitSelection = (nextVal: string) => {
+    handleValueChange(nextVal);
     setQuery('');
     setAgentFilter('');
     setOpen(false);
@@ -372,7 +382,7 @@ export function SearchableProjectSelect({
           data-testid={selectTestId}
           required={required}
           value={value}
-          onChange={(e) => onChange(e.target.value)}
+          onChange={(e) => handleValueChange(e.target.value)}
           className={
             selectClassName ||
             'w-full bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-2 text-xs text-slate-200 focus:outline-none focus:border-indigo-500'
@@ -410,7 +420,7 @@ export function SearchableProjectSelect({
           data-testid={selectTestId}
           required={required}
           value={value}
-          onChange={(e) => onChange(e.target.value)}
+          onChange={(e) => handleValueChange(e.target.value)}
           className={
             selectClassName ||
             'flex-1 min-w-0 bg-transparent pl-2.5 pr-1.5 py-1.5 text-xs text-slate-200 focus:outline-none rounded-l-lg'

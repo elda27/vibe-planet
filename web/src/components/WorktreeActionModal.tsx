@@ -14,6 +14,7 @@ import {
   Plus,
   RefreshCw,
   Settings,
+  Terminal as TerminalIcon,
   Trash2,
   Upload,
   X,
@@ -46,6 +47,7 @@ interface Props {
   onWorktreeChanged?: () => void;
   onSelectWorktree?: (wt: GitWorktreeInfo) => void;
   onOpenWorktreeSettings?: () => void;
+  onOpenShell?: (wt: { path: string; branch?: string; is_main?: boolean }) => void;
 }
 
 const LOCATION_MODE_LABELS: Record<WorktreeLocationMode, string> = {
@@ -76,6 +78,7 @@ export function WorktreeActionModal({
   onWorktreeChanged,
   onSelectWorktree,
   onOpenWorktreeSettings,
+  onOpenShell,
 }: Props) {
   const [tab, setTab] = useState<WorktreeModalTab>(initialTab);
   const [listData, setListData] = useState<GitWorktreeListResult | null>(null);
@@ -428,6 +431,25 @@ export function WorktreeActionModal({
           </div>
 
           <div className="flex items-center gap-1.5 shrink-0">
+            {onOpenShell && workDir && (
+              <button
+                type="button"
+                data-testid="wt-modal-open-shell"
+                onClick={() => {
+                  onOpenShell({
+                    path: workDir,
+                    branch: currentBranch || undefined,
+                    is_main: isMainWorktree,
+                  });
+                  onClose();
+                }}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-indigo-600/25 border border-slate-700 hover:border-indigo-500/60 text-slate-200 hover:text-white text-xs transition"
+                title={`このディレクトリで Shell を開く (${workDir})`}
+              >
+                <TerminalIcon className="w-3.5 h-3.5 text-indigo-400" />
+                <span className="hidden sm:inline">Shell</span>
+              </button>
+            )}
             {onOpenWorktreeSettings && (
               <button
                 type="button"
@@ -1112,6 +1134,25 @@ export function WorktreeActionModal({
                         </div>
 
                         <div className="flex items-center gap-1.5 shrink-0">
+                          {onOpenShell && (
+                            <button
+                              type="button"
+                              data-testid={`wt-shell-${wt.branch || 'detached'}`}
+                              onClick={() => {
+                                onOpenShell({
+                                  path: wt.path,
+                                  branch: wt.branch,
+                                  is_main: wt.is_main,
+                                });
+                                onClose();
+                              }}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-indigo-600/25 border border-slate-700 hover:border-indigo-500/60 text-slate-200 hover:text-white text-xs transition"
+                              title={`この Worktree で Shell を開く (${wt.path})`}
+                            >
+                              <TerminalIcon className="w-3.5 h-3.5 text-indigo-400" />
+                              Shell
+                            </button>
+                          )}
                           {onSelectWorktree && !wt.is_current && (
                             <button
                               type="button"

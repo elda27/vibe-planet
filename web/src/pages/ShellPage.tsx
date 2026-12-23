@@ -29,6 +29,7 @@ export interface ShellLaunchRequest {
   workspaceId?: string;
   workDir?: string;
   label?: string;
+  terminalId?: string;
   nonce: number;
 }
 
@@ -123,6 +124,7 @@ export function ShellPage({
   const [viewportHeight, setViewportHeight] = useState<number | null>(null);
   const [softKeyboardOpen, setSoftKeyboardOpen] = useState(false);
   const autoOpenedRef = useRef(false);
+  const lastConsumedLaunchNonceRef = useRef<number>(0);
   const initialStoredIdsRef = useRef<string[]>(readStoredTabTerminalIds());
   const lastTerminalEventSeqRef = useRef<number>(0);
   const tabsRef = useRef<ShellTab[]>(tabs);
@@ -272,28 +274,48 @@ export function ShellPage({
   }, [fullscreen, visible]);
 
   const openAgentTab = useCallback(
-    (agentId: string, workDir?: string, labelOverride?: string) => {
+    (agentId: string, workDir?: string, labelOverride?: string, terminalId?: string) => {
+      if (terminalId) {
+        const existing = tabsRef.current.find((t) => t.terminalId === terminalId);
+        if (existing) {
+          setActiveTabId(existing.id);
+          return;
+        }
+      }
       const ag = agents.find((a) => a.id === agentId);
       const dir = (workDir || '').trim();
       const baseName = labelOverride || ag?.name || 'Agent';
-      const label = dir ? `${baseName}:${shortenPath(dir)}` : baseName;
+      const label = labelOverride || (dir ? `${baseName}:${shortenPath(dir)}` : baseName);
       const tab: ShellTab = {
         id: makeTabId(),
         kind: 'agent',
         agentId,
         workDir: dir || undefined,
+        terminalId: terminalId || undefined,
         label,
         subtitle: dir || ag?.allowed_roots?.[0] || ag?.hostname || '',
         status: 'connecting',
       };
-      setTabs((prev) => [...prev, tab]);
+      setTabs((prev) => {
+        if (terminalId && prev.some((t) => t.terminalId === terminalId)) {
+          return prev;
+        }
+        return [...prev, tab];
+      });
       setActiveTabId(tab.id);
     },
     [agents]
   );
 
   const openWorkspaceTab = useCallback(
-    (workspaceId: string) => {
+    (workspaceId: string, terminalId?: string, labelOverride?: string) => {
+      if (terminalId) {
+        const existing = tabsRef.current.find((t) => t.terminalId === terminalId);
+        if (existing) {
+          setActiveTabId(existing.id);
+          return;
+        }
+      }
       const ws = workspaces.find((w) => w.id === workspaceId);
       const ag = ws ? agents.find((a) => a.id === ws.agent_id) : undefined;
       const tab: ShellTab = {
@@ -301,27 +323,41 @@ export function ShellPage({
         kind: 'workspace',
         workspaceId,
         agentId: ws?.agent_id,
-        label: ws ? `${ws.branch || ws.name}` : 'Workspace',
+        workDir: ws?.worktree_path,
+        terminalId: terminalId || undefined,
+        label: labelOverride || (ws ? `${ws.branch || ws.name}` : 'Workspace'),
         subtitle: ws ? `${ag ? ag.name + ' • ' : ''}${ws.worktree_path}` : '',
         status: 'connecting',
       };
-      setTabs((prev) => [...prev, tab]);
+      setTabs((prev) => {
+        if (terminalId && prev.some((t) => t.terminalId === terminalId)) {
+          return prev;
+        }
+        return [...prev, tab];
+      });
       setActiveTabId(tab.id);
     },
     [workspaces, agents]
   );
 
-  // Consume external launch request (e.g. clicking "Shell" from AgentsPage or deep-link hash)
+  // Consume external launch request (e.g. clicking "Shell" from AgentsPage, ProjectsPage, ChatPage, or deep-link hash)
   useEffect(() => {
     if (!launchRequest) return;
+    if (launchRequest.nonce === lastConsumedLaunchNonceRef.current) return;
+    lastConsumedLaunchNonceRef.current = launchRequest.nonce;
     if (launchRequest.kind === 'workspace' && launchRequest.workspaceId) {
-      openWorkspaceTab(launchRequest.workspaceId);
+      openWorkspaceTab(launchRequest.workspaceId, launchRequest.terminalId, launchRequest.label);
       autoOpenedRef.current = true;
       onConsumeLaunchRequest?.();
       return;
     }
     if (launchRequest.kind === 'agent' && launchRequest.agentId) {
-      openAgentTab(launchRequest.agentId, launchRequest.workDir, launchRequest.label);
+      openAgentTab(
+        launchRequest.agentId,
+        launchRequest.workDir,
+        launchRequest.label,
+        launchRequest.terminalId
+      );
       autoOpenedRef.current = true;
       onConsumeLaunchRequest?.();
     }

@@ -1,4 +1,5 @@
 import { DiscoveredProject, Project } from '../api/client';
+import { sortProjectsByUsage } from './projectUsage';
 
 export interface ProjectProviderOption {
   id: string;
@@ -248,7 +249,7 @@ export function filterProjects(projects: Project[], opts: ProjectFilterOptions):
   });
 }
 
-export type ProjectSortMode = 'updated' | 'name' | 'tasks';
+export type ProjectSortMode = 'recent' | 'updated' | 'name' | 'tasks';
 
 export function filterAndSortProjects(
   projects: Project[],
@@ -258,9 +259,14 @@ export function filterAndSortProjects(
     providerFilter: string;
     sort: ProjectSortMode;
     taskCounts: Map<string, number>;
+    lastUsedAtById?: Map<string, number>;
   }
 ): Project[] {
   const filtered = filterProjects(projects, opts);
+
+  if (opts.sort === 'recent') {
+    return opts.lastUsedAtById ? sortProjectsByUsage(filtered, opts.lastUsedAtById) : [...filtered];
+  }
 
   return [...filtered].sort((a, b) => {
     if (opts.sort === 'name') {
@@ -320,4 +326,32 @@ export function filterDiscoveredProjects(
       .join(' ');
     return matchesSearchTokens(hay, tokens);
   });
+}
+
+export function isProjectCompatibleWithAgent(project: Project, agentId?: string): boolean {
+  if (!agentId) return true;
+  return !project.agent_id || project.agent_id === agentId;
+}
+
+export function filterProjectsForAgent(projects: Project[], agentId?: string): Project[] {
+  if (!agentId) return projects;
+  return projects.filter((p) => isProjectCompatibleWithAgent(p, agentId));
+}
+
+export function isKanbanWorkspaceCompatibleWithAgent(
+  resolvedProjects: Project[],
+  agentId?: string,
+  opts?: { strictAgentMatch?: boolean }
+): boolean {
+  if (!agentId) return true;
+  if (agentId === '__unassigned__') {
+    return resolvedProjects.some((p) => !p.agent_id);
+  }
+  if (resolvedProjects.length === 0) {
+    return !opts?.strictAgentMatch;
+  }
+  if (opts?.strictAgentMatch) {
+    return resolvedProjects.some((p) => p.agent_id === agentId);
+  }
+  return resolvedProjects.some((p) => isProjectCompatibleWithAgent(p, agentId));
 }
