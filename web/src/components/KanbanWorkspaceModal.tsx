@@ -753,20 +753,6 @@ export function KanbanWorkspaceModal({
     [columnIdErrors]
   );
 
-  const scheduleErrors = useMemo(
-    () =>
-      schedules.map((s) => ({
-        cron: validateCronExpression(s.cron_expr),
-        prompt: !(s.prompt || '').trim() ? 'プロンプトは必須です' : null,
-      })),
-    [schedules]
-  );
-
-  const hasScheduleError = useMemo(
-    () => scheduleErrors.some((e) => Boolean(e.cron) || Boolean(e.prompt)),
-    [scheduleErrors]
-  );
-
   const agentNameById = useMemo(() => {
     const map = new Map<string, string>();
     for (const a of agents) map.set(a.id, a.name);
@@ -778,6 +764,29 @@ export function KanbanWorkspaceModal({
     for (const p of projects) map.set(p.id, p);
     return map;
   }, [projects]);
+
+  const scheduleErrors = useMemo(
+    () =>
+      schedules.map((s) => {
+        const proj = s.project_id ? projectById.get(s.project_id) : undefined;
+        let agentMismatch: string | null = null;
+        if (proj?.agent_id && s.agent_id && proj.agent_id !== s.agent_id) {
+          const expectedName = agentNameById.get(proj.agent_id) || proj.agent_id;
+          agentMismatch = `プロジェクト「${proj.name}」の担当マシン (${expectedName}) と一致しません`;
+        }
+        return {
+          cron: validateCronExpression(s.cron_expr),
+          prompt: !(s.prompt || '').trim() ? 'プロンプトは必須です' : null,
+          agentMismatch,
+        };
+      }),
+    [schedules, projectById, agentNameById]
+  );
+
+  const hasScheduleError = useMemo(
+    () => scheduleErrors.some((e) => Boolean(e.cron) || Boolean(e.prompt) || Boolean(e.agentMismatch)),
+    [scheduleErrors]
+  );
 
   const selectedProjectIdSet = useMemo(() => new Set(selectedProjectIds), [selectedProjectIds]);
 
@@ -2960,15 +2969,32 @@ export function KanbanWorkspaceModal({
           ) : (
             <div className="space-y-2">
               {schedules.map((sched, sIdx) => {
-                const sErr = scheduleErrors[sIdx] || { cron: null, prompt: null };
+                const sErr = scheduleErrors[sIdx] || { cron: null, prompt: null, agentMismatch: null };
                 const isExpanded =
-                  expandedScheduleId === sched.id || Boolean(sErr.cron) || Boolean(sErr.prompt);
+                  expandedScheduleId === sched.id ||
+                  Boolean(sErr.cron) ||
+                  Boolean(sErr.prompt) ||
+                  Boolean(sErr.agentMismatch);
+                const selectedSchedProj = sched.project_id ? projectById.get(sched.project_id) : undefined;
+                const scheduleProjectChoices =
+                  selectedSchedProj && !targetProjects.some((p) => p.id === selectedSchedProj.id)
+                    ? [selectedSchedProj, ...targetProjects]
+                    : targetProjects;
+                const targetProjectCountByAgent = new Map<string, number>();
+                for (const tp of targetProjects) {
+                  if (tp.agent_id) {
+                    targetProjectCountByAgent.set(
+                      tp.agent_id,
+                      (targetProjectCountByAgent.get(tp.agent_id) || 0) + 1
+                    );
+                  }
+                }
                 return (
                   <div
                     key={sched.id}
                     data-testid={`workspace-schedule-row-${sched.id}`}
                     className={`p-2.5 rounded-xl border space-y-2 transition ${
-                      sErr.cron || sErr.prompt
+                      sErr.cron || sErr.prompt || sErr.agentMismatch
                         ? 'bg-slate-950/80 border-rose-500/70'
                         : sched.enabled
                         ? 'bg-slate-950/80 border-indigo-500/45'
@@ -3109,7 +3135,7 @@ export function KanbanWorkspaceModal({
                           </div>
                         </div>
 
-                        <div className="grid grid-cols-1 sm:grid-cols-4 gap-2">
+                        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2">
                           <div>
                             <label className="block text-[10px] text-slate-400 mb-0.5">
                               実行単位
@@ -3122,6 +3148,80 @@ export function KanbanWorkspaceModal({
                               <option value="workspace">Workspace全体 (1回)</option>
                               <option value="per_project">対象プロジェクト毎</option>
                             </select>
+                          </div>
+                          <div>
+                            <label className="block text-[10px] text-slate-400 mb-0.5">
+                              実行プロジェクト（任意）
+                            </label>
+                            <select
+                              data-testid="schedule-project-select"
+                              value={sched.project_id || ''}
+                              onChange={(e) => {
+                                const nextProjId = e.target.value;
+                                const nextProj = nextProjId ? projectById.get(nextProjId) : undefined;
+                                if (nextProj?.agent_id) {
+                                  updateScheduleAt(sIdx, {
+                                    project_id: nextProjId,
+                                    agent_id: nextProj.agent_id,
+                                  });
+                                } else {
+                                  updateScheduleAt(sIdx, { project_id: nextProjId });
+                                }
+                              }}
+                              className="w-full bg-slate-900 border border-slate-700 rounded px-2 py-1 text-xs text-slate-200"
+                            >
+                              <option value="">Workspace 対象全体</option>
+                              {scheduleProjectChoices.map((p) => {
+                                const agName = p.agent_id ? agentNameById.get(p.agent_id) : '';
+                                return (
+                                  <option key={p.id} value={p.id}>
+                                    {p.name}
+                                    {agName ? ` (${agName})` : ''}
+                                  </option>
+                                );
+                              })}
+                            </select>
+                          </div>
+                          <div>
+                            <label className="block text-[10px] text-slate-400 mb-0.5">
+                              実行 Agent / マシン
+                            </label>
+                            <select
+                              data-testid="schedule-agent-select"
+                              value={sched.agent_id || ''}
+                              onChange={(e) => updateScheduleAt(sIdx, { agent_id: e.target.value })}
+                              className={`w-full bg-slate-900 border rounded px-2 py-1 text-xs text-slate-200 ${
+                                sErr.agentMismatch ? 'border-rose-500' : 'border-slate-700'
+                              }`}
+                            >
+                              <option value="">
+                                {selectedSchedProj?.agent_id
+                                  ? `Auto (${agentNameById.get(selectedSchedProj.agent_id) || 'プロジェクト担当'})`
+                                  : sched.execution_mode === 'per_project'
+                                    ? 'Auto（各プロジェクトの担当マシン）'
+                                    : 'Auto（対象プロジェクトのオンラインマシン）'}
+                              </option>
+                              {agents
+                                .filter((a) => a.status !== 'revoked')
+                                .map((a) => {
+                                  const matchCount = targetProjectCountByAgent.get(a.id) || 0;
+                                  return (
+                                    <option key={a.id} value={a.id}>
+                                      {a.name}
+                                      {!selectedSchedProj && targetProjects.length > 0
+                                        ? matchCount > 0
+                                          ? ` (${matchCount}件の対象)`
+                                          : ' (対象なし)'
+                                        : ''}
+                                    </option>
+                                  );
+                                })}
+                            </select>
+                            {sErr.agentMismatch && (
+                              <div data-testid="schedule-agent-error" className="text-[10px] text-rose-400 mt-0.5">
+                                {sErr.agentMismatch}
+                              </div>
+                            )}
                           </div>
                           <div>
                             <label className="block text-[10px] text-slate-400 mb-0.5">
@@ -3144,25 +3244,6 @@ export function KanbanWorkspaceModal({
                           </div>
                           <div>
                             <label className="block text-[10px] text-slate-400 mb-0.5">
-                              実行 Agent（任意）
-                            </label>
-                            <select
-                              value={sched.agent_id || ''}
-                              onChange={(e) => updateScheduleAt(sIdx, { agent_id: e.target.value })}
-                              className="w-full bg-slate-900 border border-slate-700 rounded px-2 py-1 text-xs text-slate-200"
-                            >
-                              <option value="">Auto（オンライン優先）</option>
-                              {agents
-                                .filter((a) => a.status !== 'revoked')
-                                .map((a) => (
-                                  <option key={a.id} value={a.id}>
-                                    {a.name}
-                                  </option>
-                                ))}
-                            </select>
-                          </div>
-                          <div>
-                            <label className="block text-[10px] text-slate-400 mb-0.5">
                               Model（任意）
                             </label>
                             <ModelComboboxInput
@@ -3171,6 +3252,8 @@ export function KanbanWorkspaceModal({
                               provider={sched.provider || ''}
                               agentId={
                                 sched.agent_id ||
+                                selectedSchedProj?.agent_id ||
+                                targetProjects.find((p) => p.agent_id)?.agent_id ||
                                 agents.find((a) => a.status === 'online')?.id
                               }
                               value={sched.model || ''}

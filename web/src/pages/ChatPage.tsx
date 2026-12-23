@@ -3,6 +3,7 @@ import {
   Activity,
   AlertCircle,
   ArrowLeft,
+  Bot,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
@@ -38,6 +39,7 @@ import {
   Trash2,
   X,
   XCircle,
+  Zap,
 } from 'lucide-react';
 import {
   Agent,
@@ -47,6 +49,13 @@ import {
   FileEntry,
   GitWorktreeInfo,
   GitWorktreeListResult,
+  KanbanColumnConfig,
+  KanbanLabelDef,
+  KanbanScheduleTask,
+  KanbanSkillConfig,
+  KanbanSortMode,
+  KanbanWorkspace,
+  KanbanWorkspaceModelChoice,
   LiveEvent,
   LocalHistoryDetailResponse,
   LocalHistoryEvent,
@@ -57,13 +66,17 @@ import {
   SessionEvent,
   Task,
   Workspace,
+  WorkspaceChatResponse,
   WorktreeLocationMode,
   apiFetch,
 } from '../api/client';
+import { ChatFilesDrawer } from '../components/ChatFilesDrawer';
 import { ChatReviewPanel } from '../components/ChatReviewPanel';
+import { ChatShellDrawer, ChatShellTab } from '../components/ChatShellDrawer';
 import { ChatTimeline, TimelineItem } from '../components/ChatTimeline';
 import { ComposerAutocompletePopup, ComposerCommandHintBar } from '../components/ComposerAutocomplete';
 import { ImportProjectsModal } from '../components/ImportProjectsModal';
+import { KanbanWorkspaceModal } from '../components/KanbanWorkspaceModal';
 import { LocalPathPicker } from '../components/LocalPathPicker';
 import { ModelSelect, formatEffortLabel } from '../components/ModelSelect';
 import { ProviderQuotaBadge, ProviderQuotaDetails, invalidateAgentQuota, useProviderQuota } from '../components/ProviderQuota';
@@ -74,9 +87,21 @@ import {
   SearchableProjectSelect,
   buildProjectSelectOptions,
 } from '../components/SearchableProjectSelect';
+import { TerminalStatus } from '../components/TerminalPane';
 import { WorkDirAutocomplete, WorkDirSuggestion } from '../components/WorkDirAutocomplete';
+import { choiceKey, formatModelChoiceLabel } from '../components/WorkspaceModelPicker';
+import { WorkspaceSidePanel } from '../components/WorkspaceSidePanel';
 import { WorkspaceStudio } from '../components/WorkspaceStudio';
 import { WorktreeActionModal, WorktreeModalTab } from '../components/WorktreeActionModal';
+import { ShellLaunchRequest } from './ShellPage';
+import {
+  ChatShellTarget,
+  buildChatShellTargetKey,
+  resolveLocalSessionShellTarget,
+  resolveManagedSessionShellTarget,
+  resolveNewChatShellTarget,
+  resolveWorktreeShellTarget,
+} from '../utils/chatShell';
 import {
   HistoryViewMode,
   ProjectConversationGroup,
@@ -87,6 +112,13 @@ import {
   saveHistoryViewMode,
   shortDirPath,
 } from '../utils/chatHistory';
+import { parseTimestampMs } from '../utils/projectUsage';
+import { resolveWorkspaceProjects } from '../utils/cel';
+import {
+  filterProjectsForAgent,
+  isKanbanWorkspaceCompatibleWithAgent,
+  isProjectCompatibleWithAgent,
+} from '../utils/projects';
 import {
   LastChatSettings,
   getPermissionModes,
@@ -149,10 +181,26 @@ export interface ChatProjectLaunchRequest {
   nonce: number;
 }
 
+export interface ChatWorkspaceLaunchRequest {
+  workspaceId?: string;
+  nonce: number;
+}
+
+const WORKSPACE_STARTER_PROMPTS = [
+  '毎朝9時に依存関係の脆弱性を調べて、問題があればカンバンに起票して',
+  'タスクがレビュー待ちに入ったら自動でコードレビューを走らせて',
+  '1時間ごとに滞留や失敗しているタスクを監視してメモを更新して',
+];
+
 interface Props {
   projects: Project[];
+  projectLastUsedMap?: Map<string, number>;
   agents: Agent[];
   workspaces: Workspace[];
+  kanbanWorkspaces?: KanbanWorkspace[];
+  onKanbanWorkspacesChange?: (
+    updater: KanbanWorkspace[] | ((prev: KanbanWorkspace[]) => KanbanWorkspace[])
+  ) => void;
   tasks: Task[];
   sessions: AgentSession[];
   localSessions: LocalHistorySession[];
@@ -160,8 +208,12 @@ interface Props {
   localErrors: string[];
   selection: ChatSelection;
   onSelect: (sel: ChatSelection) => void;
+  subView?: 'chat' | 'diff' | 'terminal' | 'files';
+  onSubViewChange?: (sub: 'chat' | 'diff' | 'terminal' | 'files') => void;
   launchProject?: ChatProjectLaunchRequest | null;
   onConsumeLaunchProject?: () => void;
+  launchWorkspace?: ChatWorkspaceLaunchRequest | null;
+  onConsumeLaunchWorkspace?: () => void;
   sidebarOpen: boolean;
   sidebarDocked?: boolean;
   onSidebarOpenChange: (open: boolean) => void;
@@ -170,6 +222,8 @@ interface Props {
   onRefreshAll: () => void;
   onRefreshLocal: (silent?: boolean) => void;
   onOpenTask: (task: Task) => void;
+  onOpenKanban?: (workspaceId: string, task?: Task) => void;
+  onOpenShellTab?: (req: Omit<ShellLaunchRequest, 'nonce'>) => void;
   onNavigateAgents: () => void;
   onOpenReviewSettings?: () => void;
   onOpenWorktreeSettings?: () => void;
@@ -416,8 +470,11 @@ function readFileAsDraft(file: File): Promise<DraftAttachment> {
 
 export function ChatPage({
   projects,
+  projectLastUsedMap,
   agents,
   workspaces,
+  kanbanWorkspaces = [],
+  onKanbanWorkspacesChange,
   tasks,
   sessions,
   localSessions,
@@ -425,8 +482,12 @@ export function ChatPage({
   localErrors,
   selection,
   onSelect,
+  subView,
+  onSubViewChange,
   launchProject,
   onConsumeLaunchProject,
+  launchWorkspace,
+  onConsumeLaunchWorkspace,
   sidebarOpen,
   sidebarDocked = false,
   onSidebarOpenChange,
@@ -435,6 +496,8 @@ export function ChatPage({
   onRefreshAll,
   onRefreshLocal,
   onOpenTask,
+  onOpenKanban,
+  onOpenShellTab,
   onNavigateAgents,
   onOpenReviewSettings,
   onOpenWorktreeSettings,
@@ -458,7 +521,15 @@ export function ChatPage({
   }, []);
 
   // Managed session active view state
-  const [managedSubView, setManagedSubView] = useState<'chat' | 'diff' | 'terminal' | 'files'>('chat');
+  const [localManagedSubView, setLocalManagedSubView] = useState<'chat' | 'diff' | 'terminal' | 'files'>('chat');
+  const managedSubView = subView ?? localManagedSubView;
+  const setManagedSubView = useCallback(
+    (next: 'chat' | 'diff' | 'terminal' | 'files') => {
+      setLocalManagedSubView(next);
+      onSubViewChange?.(next);
+    },
+    [onSubViewChange]
+  );
   const [managedEvents, setManagedEvents] = useState<SessionEvent[]>([]);
   const [managedEventsLoading, setManagedEventsLoading] = useState(false);
   const [reviewRefreshSignal, setReviewRefreshSignal] = useState(0);
@@ -499,6 +570,14 @@ export function ChatPage({
   const [attachments, setAttachments] = useState<DraftAttachment[]>([]);
   const [dragOver, setDragOver] = useState(false);
   const [selectedProjectId, setSelectedProjectId] = useState<string>(() => initialLastSettings?.projectId || '');
+  const [selectedKanbanWorkspaceId, setSelectedKanbanWorkspaceId] = useState<string>('');
+  const [workspacePanelDesktopOpen, setWorkspacePanelDesktopOpen] = useState(true);
+  const [workspacePanelMobileOpen, setWorkspacePanelMobileOpen] = useState(false);
+  const [selectedWorkspaceModelKey, setSelectedWorkspaceModelKey] = useState('');
+  const [showWorkspaceModal, setShowWorkspaceModal] = useState(false);
+  const [editingKanbanWorkspace, setEditingKanbanWorkspace] = useState<KanbanWorkspace | null>(null);
+  const [workspaceModalBusy, setWorkspaceModalBusy] = useState(false);
+  const isDesktopWorkspacePanel = useMediaQuery('(min-width: 1024px)');
   const [selectedAgentId, setSelectedAgentId] = useState<string>(() => initialLastSettings?.agentId || '');
   const [workDir, setWorkDir] = useState<string>(() => initialLastSettings?.workDir || '');
   const [chatExecMode, setChatExecMode] = useState<'local' | 'worktree'>('local');
@@ -518,6 +597,12 @@ export function ChatPage({
     initialTab: WorktreeModalTab;
     defaultTitle?: string;
   } | null>(null);
+  const [chatShellTabs, setChatShellTabs] = useState<ChatShellTab[]>([]);
+  const [activeChatShellTabId, setActiveChatShellTabId] = useState<string>('');
+  const [chatShellOpen, setChatShellOpen] = useState(false);
+  const [chatFilesOpen, setChatFilesOpen] = useState(false);
+  const chatShellTabsRef = useRef<ChatShellTab[]>(chatShellTabs);
+  chatShellTabsRef.current = chatShellTabs;
   const [provider, setProvider] = useState<string>(() => initialLastSettings?.provider || 'agy');
   const [providerTouched, setProviderTouched] = useState<boolean>(() => Boolean(initialLastSettings?.provider));
   const [model, setModel] = useState<string>(() => initialLastSettings?.model || '');
@@ -556,6 +641,7 @@ export function ChatPage({
   const mobileSettingsRef = useRef<HTMLDivElement | null>(null);
   const isMobileViewport = useIsMobileViewport();
   const isCoarsePointer = useIsCoarsePointer();
+  const isDesktopRightShell = useMediaQuery('(min-width: 1024px)');
   const isDesktopEnterToSend = !isMobileViewport && !isCoarsePointer;
   const [mobileSettingsOpen, setMobileSettingsOpen] = useState(false);
   const newChatScrollRef = useRef<HTMLDivElement | null>(null);
@@ -633,8 +719,10 @@ export function ChatPage({
   // Discover existing git worktrees & branches for the selected repository on New Chat screen
   const effectiveNewChatRepoProbe = workDir.trim() || targetAgent?.allowed_roots?.[0] || '';
   useEffect(() => {
+    setRepoWorktreesData(null);
+    setSelectedExistingWorktreePath('');
+    setNewWtBaseBranch('');
     if (selection !== null || !targetAgent || targetAgent.status !== 'online' || !effectiveNewChatRepoProbe) {
-      setRepoWorktreesData(null);
       return;
     }
     let cancelled = false;
@@ -646,7 +734,9 @@ export function ChatPage({
         if (cancelled) return;
         setRepoWorktreesData(res);
         if (res.is_git_repo) {
-          setNewWtBaseBranch((prev) => prev || res.default_branch || 'main');
+          setNewWtBaseBranch((prev) =>
+            prev && res.branches?.includes(prev) ? prev : res.default_branch || 'main'
+          );
           setSelectedExistingWorktreePath((prev) => {
             if (prev && res.worktrees.some((w) => w.path === prev)) return prev;
             const nonMain = res.worktrees.find((w) => !w.is_main);
@@ -690,7 +780,7 @@ export function ChatPage({
     [targetAgent, repoWorktreesData?.repo_root, effectiveNewChatRepoProbe]
   );
 
-  // Build quick working-directory suggestions (projects + recent session folders for the target agent)
+  // Build quick working-directory suggestions (narrowed by remote -> project -> workspace)
   const recentWorkDirs = useMemo<WorkDirSuggestion[]>(() => {
     const out: WorkDirSuggestion[] = [];
     const seen = new Set<string>();
@@ -701,9 +791,49 @@ export function ChatPage({
       out.push({ path: p, label, kind });
     };
 
+    const selectedProject = selectedProjectId ? projectMap.get(selectedProjectId) || null : null;
+    if (selectedProject) {
+      const cleanRepo = (selectedProject.repo_path || '').trim().replace(/\/+$/, '');
+      const projectWorkspaceIds = new Set<string>();
+      add(cleanRepo, selectedProject.name, 'project');
+      for (const w of workspaces) {
+        if (w.project_id !== selectedProject.id) continue;
+        if (targetAgent && w.agent_id && w.agent_id !== targetAgent.id) continue;
+        projectWorkspaceIds.add(w.id);
+        add(w.worktree_path, w.branch || w.name, 'project');
+      }
+      if (repoWorktreesData?.is_git_repo) {
+        for (const wt of repoWorktreesData.worktrees || []) {
+          add(wt.path, wt.branch || undefined, 'project');
+        }
+      }
+      const isUnderProject = (dir?: string) => {
+        const clean = (dir || '').trim().replace(/\/+$/, '');
+        if (!clean || !cleanRepo) return false;
+        return clean === cleanRepo || clean.startsWith(`${cleanRepo}/`);
+      };
+      for (const s of sessions) {
+        if (targetAgent && s.agent_id !== targetAgent.id) continue;
+        if ((s.workspace_id && projectWorkspaceIds.has(s.workspace_id)) || isUnderProject(s.work_dir)) {
+          add(s.work_dir, undefined, 'recent');
+        }
+      }
+      for (const ls of localSessions) {
+        if (targetAgent && ls.agent_id !== targetAgent.id) continue;
+        if (isUnderProject(ls.cwd)) {
+          add(ls.cwd, undefined, 'recent');
+        }
+      }
+      return out;
+    }
+
     for (const proj of projects) {
-      if (targetAgent && proj.agent_id && proj.agent_id !== targetAgent.id) continue;
+      if (targetAgent && !isProjectCompatibleWithAgent(proj, targetAgent.id)) continue;
       add(proj.repo_path, proj.name, 'project');
+    }
+    for (const w of workspaces) {
+      if (targetAgent && w.agent_id && w.agent_id !== targetAgent.id) continue;
+      add(w.worktree_path, w.branch || w.name, 'project');
     }
     for (const s of sessions) {
       if (targetAgent && s.agent_id !== targetAgent.id) continue;
@@ -714,7 +844,7 @@ export function ChatPage({
       add(ls.cwd, undefined, 'recent');
     }
     return out;
-  }, [projects, sessions, localSessions, targetAgent]);
+  }, [projects, projectMap, selectedProjectId, workspaces, repoWorktreesData, sessions, localSessions, targetAgent]);
 
   // Auto-select the best installed provider on the target online agent unless user picked one
   useEffect(() => {
@@ -736,10 +866,18 @@ export function ChatPage({
   useEffect(() => {
     const savedProjectId = lastChatSettingsRef.current?.projectId;
     if (!savedProjectId || selectedProjectId !== savedProjectId || projects.length === 0) return;
-    if (!projects.some((p) => p.id === savedProjectId)) {
+    const proj = projects.find((p) => p.id === savedProjectId);
+    if (!proj) {
       setSelectedProjectId('');
+      return;
     }
-  }, [projects, selectedProjectId]);
+    if (selectedAgentId && !isProjectCompatibleWithAgent(proj, selectedAgentId)) {
+      setSelectedProjectId('');
+      if (proj.repo_path && workDir.trim() === proj.repo_path.trim()) {
+        setWorkDir('');
+      }
+    }
+  }, [projects, selectedProjectId, selectedAgentId, workDir]);
 
   // Close overlay drawer on Escape (keep docked desktop sidebar open)
   useEffect(() => {
@@ -905,8 +1043,11 @@ export function ChatPage({
 
   const historyProjectOptions = useMemo<ProjectSelectOption[]>(() => {
     const groups = groupConversationsByProject(allUnifiedItems);
+    const projectOrderIdx = new Map<string, number>();
+    projects.forEach((p, idx) => projectOrderIdx.set(p.id, idx));
+
     const seen = new Set<string>();
-    const opts: ProjectSelectOption[] = [];
+    const entries: Array<{ option: ProjectSelectOption; sortTs: number; orderIdx: number }> = [];
 
     for (const g of groups) {
       seen.add(g.key);
@@ -915,23 +1056,32 @@ export function ChatPage({
       const agentName =
         (agentId ? agentMap.get(agentId)?.name : undefined) ||
         (g.agentNames.length === 1 ? g.agentNames[0] : undefined);
-      opts.push({
-        value: g.key,
-        label: g.name,
-        selectLabel: `${g.name} (${g.items.length})`,
-        subtitle: g.path ? shortDirPath(g.path) : undefined,
-        badge: `${g.items.length}`,
-        agentId,
-        agentName,
-        searchText: [
-          g.name,
-          g.path || '',
-          regProj?.repo_url || '',
-          regProj?.description || '',
-          ...g.agentNames,
-        ]
-          .filter(Boolean)
-          .join(' '),
+      const sortTs = Math.max(
+        parseTimestampMs(g.latestUpdatedAt),
+        g.projectId ? projectLastUsedMap?.get(g.projectId) || 0 : 0
+      );
+      const orderIdx = g.projectId && projectOrderIdx.has(g.projectId) ? projectOrderIdx.get(g.projectId)! : Number.MAX_SAFE_INTEGER;
+      entries.push({
+        sortTs,
+        orderIdx,
+        option: {
+          value: g.key,
+          label: g.name,
+          selectLabel: `${g.name} (${g.items.length})`,
+          subtitle: g.path ? shortDirPath(g.path) : undefined,
+          badge: `${g.items.length}`,
+          agentId,
+          agentName,
+          searchText: [
+            g.name,
+            g.path || '',
+            regProj?.repo_url || '',
+            regProj?.description || '',
+            ...g.agentNames,
+          ]
+            .filter(Boolean)
+            .join(' '),
+        },
       });
     }
 
@@ -940,27 +1090,58 @@ export function ChatPage({
       if (seen.has(key)) continue;
       seen.add(key);
       const agentName = p.agent_id ? agentMap.get(p.agent_id)?.name : undefined;
-      opts.push({
-        value: key,
-        label: p.name,
-        selectLabel: `${p.name} (0)`,
-        subtitle: p.repo_path ? shortDirPath(p.repo_path) : undefined,
-        badge: '0',
-        agentId: p.agent_id || '',
-        agentName,
-        searchText: [p.name, p.repo_path || '', p.repo_url || '', p.description || '', agentName || '']
-          .filter(Boolean)
-          .join(' '),
+      entries.push({
+        sortTs: projectLastUsedMap?.get(p.id) || 0,
+        orderIdx: projectOrderIdx.get(p.id) ?? Number.MAX_SAFE_INTEGER,
+        option: {
+          value: key,
+          label: p.name,
+          selectLabel: `${p.name} (0)`,
+          subtitle: p.repo_path ? shortDirPath(p.repo_path) : undefined,
+          badge: '0',
+          agentId: p.agent_id || '',
+          agentName,
+          searchText: [p.name, p.repo_path || '', p.repo_url || '', p.description || '', agentName || '']
+            .filter(Boolean)
+            .join(' '),
+        },
       });
     }
 
-    return opts;
-  }, [allUnifiedItems, projects, projectMap, agentMap]);
+    entries.sort((a, b) => {
+      if (a.sortTs !== b.sortTs) return b.sortTs - a.sortTs;
+      if (a.orderIdx !== b.orderIdx) return a.orderIdx - b.orderIdx;
+      return a.option.label.localeCompare(b.option.label);
+    });
 
-  const newChatProjectOptions = useMemo(
-    () => buildProjectSelectOptions(projects, { agents, labelPrefix: 'Project: ' }),
-    [projects, agents]
-  );
+    return entries.map((e) => e.option);
+  }, [allUnifiedItems, projects, projectMap, agentMap, projectLastUsedMap]);
+
+  const newChatProjectOptions = useMemo<ProjectSelectOption[]>(() => {
+    const compatibleWorkspaces = selectedAgentId
+      ? kanbanWorkspaces.filter((kw) =>
+          isKanbanWorkspaceCompatibleWithAgent(
+            resolveWorkspaceProjects(kw, projects, agents),
+            selectedAgentId
+          )
+        )
+      : kanbanWorkspaces;
+    const compatibleProjects = filterProjectsForAgent(projects, selectedAgentId);
+    const wsOpts: ProjectSelectOption[] = compatibleWorkspaces.map((kw) => ({
+      value: `ws:${kw.id}`,
+      label: kw.name,
+      selectLabel: `Workspace: ${kw.name}`,
+      subtitle: kw.description || undefined,
+      badge: 'Workspace',
+      group: 'Workspace（自律運用）',
+      searchText: [kw.name, kw.description || '', 'workspace'].filter(Boolean).join(' '),
+    }));
+    const projOpts = buildProjectSelectOptions(compatibleProjects, {
+      agents: selectedAgentId ? agents.filter((a) => a.id === selectedAgentId) : agents,
+      labelPrefix: 'Project: ',
+    }).map((opt) => (wsOpts.length > 0 ? { ...opt, group: 'プロジェクト' } : opt));
+    return [...wsOpts, ...projOpts];
+  }, [kanbanWorkspaces, projects, agents, selectedAgentId]);
 
   const projectFilteredItems = useMemo<UnifiedItem[]>(() => {
     if (!historyProjectFilter) return allUnifiedItems;
@@ -1019,6 +1200,47 @@ export function ChatPage({
   const activeLinkedTask = activeManagedSession?.task_id
     ? taskMap.get(activeManagedSession.task_id) || null
     : null;
+  const activeKanbanWorkspace = useMemo<KanbanWorkspace | null>(() => {
+    if (selection?.source === 'managed') {
+      const kwId = activeManagedSession?.kanban_workspace_id;
+      return kwId ? kanbanWorkspaces.find((w) => w.id === kwId) || null : null;
+    }
+    if (!selection && selectedKanbanWorkspaceId) {
+      return kanbanWorkspaces.find((w) => w.id === selectedKanbanWorkspaceId) || null;
+    }
+    return null;
+  }, [selection, activeManagedSession?.kanban_workspace_id, selectedKanbanWorkspaceId, kanbanWorkspaces]);
+  const activeWorkspaceAllowedModels = activeKanbanWorkspace?.allowed_models || [];
+  const selectedWorkspaceModelChoice = useMemo(
+    () =>
+      activeWorkspaceAllowedModels.find((m) => choiceKey(m) === selectedWorkspaceModelKey) ||
+      activeWorkspaceAllowedModels[0] ||
+      null,
+    [activeWorkspaceAllowedModels, selectedWorkspaceModelKey]
+  );
+  const activeWorkspaceAutomationCount = useMemo(() => {
+    if (!activeKanbanWorkspace) return 0;
+    const schedOn = (activeKanbanWorkspace.schedules || []).filter((s) => s.enabled).length;
+    const hookOn = (activeKanbanWorkspace.columns || []).reduce(
+      (acc, col) => acc + (col.hooks || []).filter((h) => h.enabled).length,
+      0
+    );
+    return schedOn + hookOn;
+  }, [activeKanbanWorkspace]);
+  const isWorkspacePanelOpen =
+    Boolean(activeKanbanWorkspace) &&
+    (isDesktopWorkspacePanel ? workspacePanelDesktopOpen : workspacePanelMobileOpen);
+
+  useEffect(() => {
+    if (activeWorkspaceAllowedModels.length === 0) {
+      setSelectedWorkspaceModelKey('');
+      return;
+    }
+    const exists = activeWorkspaceAllowedModels.some((m) => choiceKey(m) === selectedWorkspaceModelKey);
+    if (!exists) {
+      setSelectedWorkspaceModelKey(choiceKey(activeWorkspaceAllowedModels[0]));
+    }
+  }, [activeKanbanWorkspace?.id, activeWorkspaceAllowedModels, selectedWorkspaceModelKey]);
 
   const selectionKey =
     selection?.source === 'managed'
@@ -1283,7 +1505,7 @@ export function ChatPage({
     modelTouchedKeyRef.current = '';
 
     if (selection?.source === 'managed') {
-      setManagedSubView('chat');
+      setLocalManagedSubView('chat');
       managedEventsSessionIdRef.current = selection.id;
       managedEventsRef.current = [];
       setManagedEvents([]);
@@ -1339,6 +1561,7 @@ export function ChatPage({
   useEffect(() => {
     if (!launchProject) return;
     const proj = launchProject.project;
+    setSelectedKanbanWorkspaceId('');
     setSelectedProjectId(proj.id);
     if (proj.repo_path) {
       setWorkDir(proj.repo_path);
@@ -1368,6 +1591,22 @@ export function ChatPage({
     onConsumeLaunchProject?.();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [launchProject?.nonce]);
+
+  // Apply explicit Workspace launch requests (e.g. from Kanban or legacy #workspace URLs)
+  useEffect(() => {
+    if (!launchWorkspace) return;
+    const targetId = launchWorkspace.workspaceId || kanbanWorkspaces[0]?.id || '';
+    if (targetId) {
+      setSelectedKanbanWorkspaceId(targetId);
+      setSelectedProjectId('');
+      setWorkspacePanelDesktopOpen(true);
+      onConsumeLaunchWorkspace?.();
+    } else if (kanbanWorkspaces.length === 0) {
+      // Wait until kanbanWorkspaces load if none yet, or consume if explicit empty
+      setSelectedKanbanWorkspaceId('');
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [launchWorkspace?.nonce, kanbanWorkspaces.length]);
 
   // Sync model & reasoning effort selector when managed/local session details arrive asynchronously (unless user already changed it)
   useEffect(() => {
@@ -1949,20 +2188,26 @@ export function ChatPage({
   }, [agents]);
 
   const buildCurrentQueueTarget = useCallback((): { targetKey: string; target: QueuedPromptTarget } => {
-    const effectiveModel = model.trim();
-    const effectiveEffort = reasoningEffort.trim();
+    const useWsChoice = Boolean(activeKanbanWorkspace && selectedWorkspaceModelChoice);
+    const effectiveProvider = useWsChoice ? selectedWorkspaceModelChoice!.provider : provider;
+    const effectiveModel = useWsChoice ? selectedWorkspaceModelChoice!.model || '' : model.trim();
+    const effectiveEffort = useWsChoice ? selectedWorkspaceModelChoice!.reasoning_effort || '' : reasoningEffort.trim();
     if (selection?.source === 'managed' && activeManagedSession) {
       const wsProject = activeWorkspace ? projectMap.get(activeWorkspace.project_id) : undefined;
+      const kwId = activeManagedSession.kanban_workspace_id || undefined;
+      const managedProv = kwId && useWsChoice ? effectiveProvider : activeManagedSession.provider;
       return {
         targetKey: `managed:${activeManagedSession.id}`,
         target: {
           source: 'managed',
           sessionId: activeManagedSession.id,
+          kanbanWorkspaceId: kwId,
+          newWorkspaceSession: false,
           agentId: activeManagedSession.agent_id,
           workDir: wsProject?.repo_path || activeManagedSession.work_dir || '',
-          provider: activeManagedSession.provider,
-          model: activeManagedSession.provider === 'shell' ? '' : effectiveModel,
-          reasoningEffort: activeManagedSession.provider === 'shell' ? '' : effectiveEffort,
+          provider: managedProv,
+          model: managedProv === 'shell' ? '' : effectiveModel,
+          reasoningEffort: managedProv === 'shell' ? '' : effectiveEffort,
           permissionMode,
         },
       };
@@ -1983,6 +2228,21 @@ export function ChatPage({
           provider: localProvider,
           model: localProvider === 'shell' ? '' : effectiveModel,
           reasoningEffort: localProvider === 'shell' ? '' : effectiveEffort,
+          permissionMode,
+        },
+      };
+    }
+    if (activeKanbanWorkspace) {
+      return {
+        targetKey: `workspace:${activeKanbanWorkspace.id}`,
+        target: {
+          source: 'new',
+          kanbanWorkspaceId: activeKanbanWorkspace.id,
+          newWorkspaceSession: true,
+          agentId: selectedAgentId,
+          provider: effectiveProvider,
+          model: effectiveProvider === 'shell' ? '' : effectiveModel,
+          reasoningEffort: effectiveProvider === 'shell' ? '' : effectiveEffort,
           permissionMode,
         },
       };
@@ -2015,6 +2275,8 @@ export function ChatPage({
     selection,
     activeManagedSession,
     activeWorkspace,
+    activeKanbanWorkspace,
+    selectedWorkspaceModelChoice,
     projectMap,
     localDetail,
     localContinueSessionId,
@@ -2076,6 +2338,60 @@ export function ChatPage({
       const effectiveMode = target.permissionMode === 'default' ? '' : target.permissionMode;
       const effectiveModel = target.provider === 'shell' ? '' : target.model.trim();
       const effectiveEffort = target.provider === 'shell' ? '' : target.reasoningEffort.trim();
+
+      if (target.kanbanWorkspaceId) {
+        const res = await apiFetch<WorkspaceChatResponse>(
+          `/api/v1/kanban/workspaces/${encodeURIComponent(target.kanbanWorkspaceId)}/chat`,
+          {
+            method: 'POST',
+            body: JSON.stringify({
+              prompt: text,
+              provider: target.provider || '',
+              model: effectiveModel,
+              reasoning_effort: effectiveEffort,
+              permission_mode: effectiveMode,
+              attachments: attPayload,
+              session_id: target.newWorkspaceSession ? '' : target.sessionId || '',
+              new_session: Boolean(target.newWorkspaceSession),
+            }),
+          }
+        );
+        if (res.workspace) {
+          onKanbanWorkspacesChange?.((prev) =>
+            prev.map((w) => (w.id === res.workspace.id ? res.workspace : w))
+          );
+        }
+        const sid = res.session?.id || target.sessionId || '';
+        if (sid) {
+          lastSubmittedTurnRef.current[sid] = {
+            targetKey: `managed:${sid}`,
+            target: {
+              source: 'managed',
+              sessionId: sid,
+              kanbanWorkspaceId: target.kanbanWorkspaceId,
+              newWorkspaceSession: false,
+              agentId: res.session?.agent_id || target.agentId,
+              provider: res.session?.provider || target.provider,
+              model: effectiveModel,
+              reasoningEffort: effectiveEffort,
+              permissionMode: target.permissionMode,
+            },
+            prompt: text,
+            attachments: atts,
+            autoQueued: false,
+          };
+        }
+        modelTouchedKeyRef.current = '';
+        onRefreshAll();
+        if (sid) {
+          if (activeSelectionKeyRef.current === `managed:${sid}`) {
+            loadManagedEvents(sid, { silent: true, incremental: true });
+          } else {
+            onSelect({ source: 'managed', id: sid });
+          }
+        }
+        return { createdSession: res.session, sessionId: sid };
+      }
 
       if (target.source === 'new') {
         const payload: Record<string, any> = {
@@ -2274,6 +2590,7 @@ export function ChatPage({
       persistLastChatSettings,
       onRefreshAll,
       onSelect,
+      onKanbanWorkspacesChange,
       workspaceMap,
       projectMap,
       taskMap,
@@ -2733,6 +3050,75 @@ export function ChatPage({
     }
   };
 
+  const handleSaveKanbanWorkspaceModal = async (payload: {
+    id?: string;
+    name: string;
+    description: string;
+    project_id: string;
+    project_ids: string[];
+    project_cel: string;
+    github_repo: string;
+    filter_cel: string;
+    group_by_parent: boolean;
+    default_sort: KanbanSortMode;
+    columns: KanbanColumnConfig[];
+    label_catalog: KanbanLabelDef[];
+    skill_config: KanbanSkillConfig;
+    schedules: KanbanScheduleTask[];
+    allowed_models: KanbanWorkspaceModelChoice[];
+  }) => {
+    setWorkspaceModalBusy(true);
+    setErrMsg('');
+    try {
+      const saved = payload.id
+        ? await apiFetch<KanbanWorkspace>(`/api/v1/kanban/workspaces/${payload.id}`, {
+            method: 'PUT',
+            body: JSON.stringify(payload),
+          })
+        : await apiFetch<KanbanWorkspace>('/api/v1/kanban/workspaces', {
+            method: 'POST',
+            body: JSON.stringify(payload),
+          });
+      if (payload.id) {
+        onKanbanWorkspacesChange?.((prev) => prev.map((w) => (w.id === saved.id ? saved : w)));
+      } else {
+        onKanbanWorkspacesChange?.((prev) => [...prev.filter((w) => w.id !== saved.id), saved]);
+        setSelectedKanbanWorkspaceId(saved.id);
+        setSelectedProjectId('');
+        setWorkspacePanelDesktopOpen(true);
+        if (selection !== null) {
+          onSelect(null);
+        }
+      }
+      setShowWorkspaceModal(false);
+      setEditingKanbanWorkspace(null);
+      onRefreshAll();
+    } catch (e: any) {
+      setErrMsg(e?.message || 'Workspace の保存に失敗しました');
+    } finally {
+      setWorkspaceModalBusy(false);
+    }
+  };
+
+  const handleDeleteKanbanWorkspaceModal = async (id: string) => {
+    setWorkspaceModalBusy(true);
+    setErrMsg('');
+    try {
+      await apiFetch(`/api/v1/kanban/workspaces/${id}`, { method: 'DELETE' });
+      onKanbanWorkspacesChange?.((prev) => prev.filter((w) => w.id !== id));
+      if (selectedKanbanWorkspaceId === id) {
+        setSelectedKanbanWorkspaceId('');
+      }
+      setShowWorkspaceModal(false);
+      setEditingKanbanWorkspace(null);
+      onRefreshAll();
+    } catch (e: any) {
+      setErrMsg(e?.message || 'Workspace の削除に失敗しました');
+    } finally {
+      setWorkspaceModalBusy(false);
+    }
+  };
+
   useEffect(() => {
     if (!selection) {
       const el = newChatScrollRef.current;
@@ -3140,6 +3526,191 @@ export function ChatPage({
     [activeReviewEvents, activeReviewWorkDir]
   );
 
+  const selectedProjectObj = useMemo(
+    () => (selectedProjectId ? projectMap.get(selectedProjectId) || null : null),
+    [selectedProjectId, projectMap]
+  );
+
+  const newChatShellTarget = useMemo<ChatShellTarget | null>(
+    () =>
+      resolveNewChatShellTarget({
+        agent: targetAgent,
+        selectedProject: selectedProjectObj,
+        workDir,
+        chatExecMode,
+        worktreeAction,
+        selectedExistingWorktreePath,
+        repoWorktreesData,
+      }),
+    [
+      targetAgent,
+      selectedProjectObj,
+      workDir,
+      chatExecMode,
+      worktreeAction,
+      selectedExistingWorktreePath,
+      repoWorktreesData,
+    ]
+  );
+
+  const activeManagedShellTarget = useMemo<ChatShellTarget | null>(
+    () =>
+      resolveManagedSessionShellTarget({
+        session: activeManagedSession,
+        workspace: activeWorkspace,
+        agent: activeManagedAgent,
+        projects,
+        projectMap,
+      }),
+    [activeManagedSession, activeWorkspace, activeManagedAgent, projects, projectMap]
+  );
+
+  const activeLocalShellTarget = useMemo<ChatShellTarget | null>(
+    () =>
+      selection?.source === 'local'
+        ? resolveLocalSessionShellTarget({
+            agentId: selection.agentId,
+            localDetail,
+            agent: agentMap.get(selection.agentId) || null,
+            projects,
+            projectMap,
+          })
+        : null,
+    [selection, localDetail, agentMap, projects, projectMap]
+  );
+
+  const currentChatShellTarget: ChatShellTarget | null =
+    selection?.source === 'managed'
+      ? activeManagedShellTarget
+      : selection?.source === 'local'
+        ? activeLocalShellTarget
+        : newChatShellTarget;
+
+  const handleInsertFileMention = useCallback((relPath: string) => {
+    const clean = relPath.trim();
+    if (!clean) return;
+    const mention = `@${clean} `;
+    setPrompt((prev) => {
+      if (!prev) return mention;
+      return prev.endsWith(' ') || prev.endsWith('\n') ? `${prev}${mention}` : `${prev} ${mention}`;
+    });
+    window.requestAnimationFrame(() => {
+      textareaRef.current?.focus();
+    });
+  }, []);
+
+  const hasLiveShellForTarget = useCallback(
+    (target: ChatShellTarget | null) => {
+      if (!target) return false;
+      const key = buildChatShellTargetKey(target);
+      return chatShellTabs.some((t) => t.targetKey === key && t.status !== 'closed' && t.status !== 'error');
+    },
+    [chatShellTabs]
+  );
+
+  const openChatShell = useCallback(
+    (target: ChatShellTarget | null, opts?: { forceNew?: boolean; toggleIfActive?: boolean }) => {
+      if (!target || !target.agentOnline) return;
+      if (selection?.source === 'managed' && managedSubView !== 'chat') {
+        setManagedSubView('chat');
+      }
+      const targetKey = buildChatShellTargetKey(target);
+      if (!opts?.forceNew) {
+        const existing = chatShellTabsRef.current.find(
+          (t) => t.targetKey === targetKey && t.status !== 'closed' && t.status !== 'error'
+        );
+        if (existing) {
+          if (opts?.toggleIfActive && chatShellOpen && activeChatShellTabId === existing.id) {
+            setChatShellOpen(false);
+            return;
+          }
+          setActiveChatShellTabId(existing.id);
+          setChatShellOpen(true);
+          return;
+        }
+      }
+      const nextTab: ChatShellTab = {
+        id: `chat-sh-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`,
+        targetKey,
+        kind: target.kind,
+        agentId: target.agentId,
+        workspaceId: target.workspaceId,
+        workDir: target.workDir,
+        label: target.label,
+        subtitle: target.subtitle,
+        isWorktree: target.isWorktree,
+        status: 'connecting',
+      };
+      setChatShellTabs((prev) => [...prev, nextTab]);
+      setActiveChatShellTabId(nextTab.id);
+      setChatShellOpen(true);
+    },
+    [chatShellOpen, activeChatShellTabId, selection?.source, managedSubView]
+  );
+
+  const handleCloseChatShellTab = useCallback(
+    (tabId: string) => {
+      const closing = chatShellTabsRef.current.find((t) => t.id === tabId);
+      if (closing?.terminalId) {
+        void apiFetch(`/api/v1/terminals/${encodeURIComponent(closing.terminalId)}`, {
+          method: 'DELETE',
+        }).catch(() => {
+          // ignore if already exited
+        });
+      }
+      setChatShellTabs((prev) => {
+        const idx = prev.findIndex((t) => t.id === tabId);
+        const next = prev.filter((t) => t.id !== tabId);
+        if (next.length === 0) {
+          setActiveChatShellTabId('');
+          setChatShellOpen(false);
+        } else if (activeChatShellTabId === tabId) {
+          const fallback = next[Math.min(idx, next.length - 1)];
+          setActiveChatShellTabId(fallback?.id || '');
+        }
+        return next;
+      });
+    },
+    [activeChatShellTabId]
+  );
+
+  const handleChatShellStatusChange = useCallback((tabId: string, status: TerminalStatus) => {
+    setChatShellTabs((prev) => prev.map((t) => (t.id === tabId ? { ...t, status } : t)));
+  }, []);
+
+  const handleChatShellTerminalIdChange = useCallback((tabId: string, terminalId: string) => {
+    setChatShellTabs((prev) =>
+      prev.map((t) => (t.id === tabId ? { ...t, terminalId: terminalId || undefined } : t))
+    );
+  }, []);
+
+  const handlePopOutChatShellTab = useCallback(
+    (tab: ChatShellTab) => {
+      // Remove from inline drawer WITHOUT calling DELETE so the persistent PTY stays alive for ShellPage reattach
+      setChatShellTabs((prev) => {
+        const idx = prev.findIndex((t) => t.id === tab.id);
+        const next = prev.filter((t) => t.id !== tab.id);
+        if (next.length === 0) {
+          setActiveChatShellTabId('');
+          setChatShellOpen(false);
+        } else if (activeChatShellTabId === tab.id) {
+          const fallback = next[Math.min(idx, next.length - 1)];
+          setActiveChatShellTabId(fallback?.id || '');
+        }
+        return next;
+      });
+      onOpenShellTab?.({
+        kind: tab.kind,
+        agentId: tab.agentId,
+        workspaceId: tab.workspaceId,
+        workDir: tab.workDir || undefined,
+        label: tab.label,
+        terminalId: tab.terminalId,
+      });
+    },
+    [activeChatShellTabId, onOpenShellTab]
+  );
+
   const isUnifiedItemSelected = useCallback(
     (item: UnifiedItem) =>
       (selection?.source === 'managed' &&
@@ -3271,7 +3842,9 @@ export function ChatPage({
   };
 
   return (
-    <div className="relative flex flex-1 min-h-0 h-full w-full overflow-hidden bg-slate-950">
+    <div
+      className={`relative flex ${isDesktopRightShell ? 'flex-row' : 'flex-col'} flex-1 min-h-0 h-full w-full overflow-hidden bg-slate-950`}
+    >
       {/* BACKDROP FOR SLIDE-OVER HISTORY DRAWER (narrow/portrait viewports only) */}
       {!sidebarDocked && sidebarOpen && (
         <div
@@ -3638,7 +4211,7 @@ export function ChatPage({
       )}
 
       {/* MAIN CHAT CANVAS */}
-      <section className="flex-1 flex flex-col min-w-0 min-h-0 bg-slate-950">
+      <section data-testid="chat-main-canvas" className="flex-1 flex flex-col min-w-0 min-h-0 bg-slate-950">
         {/* CASE 1: NEW CHAT (Scrollable target/provider area + always-visible bottom composer!) */}
         {!selection && (
           <div
@@ -3684,7 +4257,31 @@ export function ChatPage({
                   <select
                     aria-label="Agent"
                     value={selectedAgentId}
-                    onChange={(e) => setSelectedAgentId(e.target.value)}
+                    onChange={(e) => {
+                      const nextAgentId = e.target.value;
+                      setSelectedAgentId(nextAgentId);
+                      if (selectedProjectId) {
+                        const proj = projectMap.get(selectedProjectId);
+                        if (nextAgentId && proj && !isProjectCompatibleWithAgent(proj, nextAgentId)) {
+                          setSelectedProjectId('');
+                          setWorkDir('');
+                        }
+                      } else if (nextAgentId !== selectedAgentId) {
+                        setWorkDir('');
+                      }
+                      if (selectedKanbanWorkspaceId && nextAgentId) {
+                        const kw = kanbanWorkspaces.find((w) => w.id === selectedKanbanWorkspaceId);
+                        if (
+                          kw &&
+                          !isKanbanWorkspaceCompatibleWithAgent(
+                            resolveWorkspaceProjects(kw, projects, agents),
+                            nextAgentId
+                          )
+                        ) {
+                          setSelectedKanbanWorkspaceId('');
+                        }
+                      }
+                    }}
                     className="w-full sm:w-auto bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-slate-200"
                   >
                     <option value="">
@@ -3699,21 +4296,36 @@ export function ChatPage({
                       ))}
                   </select>
 
-                  {projects.length > 0 && (
+                  {(projects.length > 0 || kanbanWorkspaces.length > 0) && (
                     <SearchableProjectSelect
                       variant="compact"
                       allowEmpty
-                      emptyLabel="Project: (none)"
+                      emptyLabel="Project / Workspace: (none)"
                       ariaLabel="Project"
                       searchToggleTestId="chat-project-search-toggle"
                       searchInputTestId="chat-project-search-input"
                       popoverTestId="chat-project-search-popover"
                       optionTestIdPrefix="chat-project-option"
                       options={newChatProjectOptions}
-                      value={selectedProjectId}
-                      onChange={(pid) => {
-                        setSelectedProjectId(pid);
-                        const proj = projects.find((p) => p.id === pid);
+                      value={selectedKanbanWorkspaceId ? `ws:${selectedKanbanWorkspaceId}` : selectedProjectId}
+                      onChange={(val) => {
+                        if (val.startsWith('ws:')) {
+                          const wsId = val.slice(3);
+                          setSelectedKanbanWorkspaceId(wsId);
+                          setSelectedProjectId('');
+                          setWorkspacePanelDesktopOpen(true);
+                          return;
+                        }
+                        const prevProject = selectedProjectId ? projectMap.get(selectedProjectId) : null;
+                        setSelectedKanbanWorkspaceId('');
+                        setSelectedProjectId(val);
+                        if (!val) {
+                          if (prevProject?.repo_path && workDir.trim() === prevProject.repo_path.trim()) {
+                            setWorkDir('');
+                          }
+                          return;
+                        }
+                        const proj = projects.find((p) => p.id === val);
                         if (proj) {
                           if (proj.repo_path) setWorkDir(proj.repo_path);
                           if (proj.agent_id) setSelectedAgentId(proj.agent_id);
@@ -3725,47 +4337,132 @@ export function ChatPage({
                           }
                         }
                       }}
-                      agents={agents}
+                      agents={selectedAgentId ? agents.filter((a) => a.id === selectedAgentId) : agents}
                       className="w-full sm:w-auto"
                     />
                   )}
 
-                  <WorkDirAutocomplete
-                    value={workDir}
-                    onChange={setWorkDir}
-                    agent={targetAgent}
-                    recentDirs={recentWorkDirs}
-                    placeholder={
-                      targetAgent?.allowed_roots?.[0]
-                        ? `Dir: ${targetAgent.allowed_roots[0]} (optional)`
-                        : 'Working directory (optional)'
-                    }
-                    className="w-full sm:flex-1 sm:min-w-[200px]"
-                  />
+                  {!activeKanbanWorkspace && (
+                    <WorkDirAutocomplete
+                      value={workDir}
+                      onChange={setWorkDir}
+                      agent={targetAgent}
+                      recentDirs={recentWorkDirs}
+                      placeholder={
+                        targetAgent?.allowed_roots?.[0]
+                          ? `Dir: ${targetAgent.allowed_roots[0]} (optional)`
+                          : 'Working directory (optional)'
+                      }
+                      className="w-full sm:flex-1 sm:min-w-[200px]"
+                    />
+                  )}
 
                   <button
                     type="button"
-                    onClick={() => setShowNewProject(true)}
-                    className="w-full sm:w-auto inline-flex items-center justify-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-950 hover:bg-slate-800 border border-slate-700 text-slate-300 hover:text-white transition shrink-0"
-                    title="プロジェクトを追加"
+                    data-testid="chat-new-workspace-btn"
+                    onClick={() => {
+                      setEditingKanbanWorkspace(null);
+                      setShowWorkspaceModal(true);
+                    }}
+                    className="w-full sm:w-auto inline-flex items-center justify-center gap-1 px-2.5 py-1.5 rounded-lg bg-indigo-600/15 hover:bg-indigo-600/25 border border-indigo-500/40 text-indigo-200 hover:text-white transition shrink-0"
+                    title="自律運用 Workspace を新規作成"
                   >
-                    <FolderPlus className="w-3.5 h-3.5 text-indigo-400" />
-                    <span>Project</span>
+                    <Sparkles className="w-3.5 h-3.5 text-indigo-300" />
+                    <span>+ Workspace</span>
                   </button>
 
-                  <button
-                    type="button"
-                    onClick={() => setShowImportProjects(true)}
-                    className="w-full sm:w-auto inline-flex items-center justify-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-950 hover:bg-slate-800 border border-slate-700 text-slate-300 hover:text-white transition shrink-0"
-                    title="Antigravity / Codex / Claude Code のプロジェクトをインポート"
-                  >
-                    <Download className="w-3.5 h-3.5 text-emerald-400" />
-                    <span>Import</span>
-                  </button>
+                  {activeKanbanWorkspace && (
+                    <button
+                      type="button"
+                      data-testid="workspace-panel-toggle-btn"
+                      onClick={() => {
+                        if (isDesktopWorkspacePanel) {
+                          setWorkspacePanelDesktopOpen((v) => !v);
+                        } else {
+                          setWorkspacePanelMobileOpen((v) => !v);
+                        }
+                      }}
+                      className={`w-full sm:w-auto inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs transition shrink-0 ${
+                        isWorkspacePanelOpen
+                          ? 'bg-indigo-600/20 border-indigo-500/50 text-indigo-100'
+                          : 'bg-slate-950 hover:bg-slate-800 border-slate-700 text-slate-300 hover:text-white'
+                      }`}
+                      title="Workspace 自動化・カンバンパネルを開閉"
+                    >
+                      <Zap className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                      <span>自動化</span>
+                      <span className="font-mono text-[10px] px-1 rounded bg-slate-800 text-slate-200">
+                        {activeWorkspaceAutomationCount}
+                      </span>
+                    </button>
+                  )}
+
+                  {!activeKanbanWorkspace && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => setShowNewProject(true)}
+                        className="w-full sm:w-auto inline-flex items-center justify-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-950 hover:bg-slate-800 border border-slate-700 text-slate-300 hover:text-white transition shrink-0"
+                        title="プロジェクトを追加"
+                      >
+                        <FolderPlus className="w-3.5 h-3.5 text-indigo-400" />
+                        <span>Project</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => setShowImportProjects(true)}
+                        className="w-full sm:w-auto inline-flex items-center justify-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-950 hover:bg-slate-800 border border-slate-700 text-slate-300 hover:text-white transition shrink-0"
+                        title="Antigravity / Codex / Claude Code のプロジェクトをインポート"
+                      >
+                        <Download className="w-3.5 h-3.5 text-emerald-400" />
+                        <span>Import</span>
+                      </button>
+                    </>
+                  )}
                 </div>
 
-                {/* Execution Environment Toggle: Local vs Git Worktree */}
-                <div className="space-y-2.5 pt-1 border-t border-slate-800/80">
+                {activeKanbanWorkspace ? (
+                  <div className="space-y-3 pt-2 border-t border-slate-800/80">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5 text-xs font-semibold text-white">
+                          <Bot className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
+                          <span className="truncate">{activeKanbanWorkspace.name}</span>
+                        </div>
+                        <p className="text-[11px] text-slate-400 mt-0.5 leading-relaxed">
+                          自動化したいことをそのまま打ち込むと、AI がスケジュールやカンバントリガーを自動で組んで実行します。
+                        </p>
+                      </div>
+                      {activeKanbanWorkspace.chat_session_id && (
+                        <button
+                          type="button"
+                          data-testid="workspace-return-to-chat-btn"
+                          onClick={() => onSelect({ source: 'managed', id: activeKanbanWorkspace.chat_session_id! })}
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-indigo-600/20 hover:bg-indigo-600/35 border border-indigo-500/45 text-[11px] font-medium text-indigo-200 transition shrink-0"
+                        >
+                          <Bot className="w-3 h-3 text-indigo-300" />
+                          <span>直前の Workspace チャットに戻る</span>
+                        </button>
+                      )}
+                    </div>
+                    <div className="grid grid-cols-1 gap-1.5">
+                      {WORKSPACE_STARTER_PROMPTS.map((sp) => (
+                        <button
+                          key={sp}
+                          type="button"
+                          onClick={() => setPrompt(sp)}
+                          className="p-2.5 rounded-xl bg-slate-950/70 hover:bg-slate-950 border border-slate-800 hover:border-indigo-500/50 text-xs text-slate-200 transition flex items-center justify-between gap-2 text-left"
+                        >
+                          <span>{sp}</span>
+                          <Send className="w-3 h-3 text-slate-500 shrink-0" />
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                ) : (
+                  /* Execution Environment Toggle: Local vs Git Worktree */
+                  <div className="space-y-2.5 pt-1 border-t border-slate-800/80">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div
                       role="group"
@@ -3809,6 +4506,51 @@ export function ChatPage({
 
                     <div className="flex items-center gap-1.5 text-[11px]">
                       {repoWorktreesLoading && <Loader2 className="w-3 h-3 animate-spin text-indigo-400" />}
+                      {newChatShellTarget && (
+                        <button
+                          type="button"
+                          data-testid="newchat-open-files"
+                          disabled={!newChatShellTarget.agentOnline}
+                          onClick={() => setChatFilesOpen((v) => !v)}
+                          className={`inline-flex items-center gap-1 px-2 py-1 rounded-md border transition disabled:opacity-40 ${
+                            chatFilesOpen
+                              ? 'bg-indigo-600/20 hover:bg-indigo-600/30 border-indigo-500/50 text-indigo-100'
+                              : 'bg-slate-950 hover:bg-slate-800 border-slate-700 text-slate-300 hover:text-white'
+                          }`}
+                          title={
+                            newChatShellTarget.agentOnline
+                              ? `ファイル一覧を開く: ${newChatShellTarget.subtitle}`
+                              : newChatShellTarget.disabledReason
+                          }
+                        >
+                          <FileCode2 className="w-3 h-3 text-indigo-400" />
+                          <span>ファイル</span>
+                        </button>
+                      )}
+                      {newChatShellTarget && (
+                        <button
+                          type="button"
+                          data-testid="newchat-open-shell"
+                          disabled={!newChatShellTarget.agentOnline}
+                          onClick={() => openChatShell(newChatShellTarget, { toggleIfActive: true })}
+                          className={`inline-flex items-center gap-1 px-2 py-1 rounded-md border transition disabled:opacity-40 ${
+                            hasLiveShellForTarget(newChatShellTarget)
+                              ? 'bg-emerald-600/15 hover:bg-emerald-600/25 border-emerald-500/45 text-emerald-200'
+                              : 'bg-slate-950 hover:bg-slate-800 border-slate-700 text-slate-300 hover:text-white'
+                          }`}
+                          title={
+                            newChatShellTarget.agentOnline
+                              ? `Shell を開く: ${newChatShellTarget.subtitle}`
+                              : newChatShellTarget.disabledReason
+                          }
+                        >
+                          {hasLiveShellForTarget(newChatShellTarget) && (
+                            <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 shrink-0" />
+                          )}
+                          <TerminalIcon className="w-3 h-3 text-indigo-400" />
+                          <span>Shell</span>
+                        </button>
+                      )}
                       {targetAgent && effectiveNewChatRepoProbe && repoWorktreesData?.is_git_repo && (
                         <button
                           type="button"
@@ -3996,25 +4738,53 @@ export function ChatPage({
                                       {wt.path}
                                     </div>
                                   </div>
-                                  {!wt.is_main && (
-                                    <button
-                                      type="button"
-                                      data-testid={`chat-existing-wt-remove-${wt.branch || 'detached'}`}
-                                      disabled={removingWtPath === wt.path}
-                                      onClick={(e) => {
-                                        e.stopPropagation();
-                                        void handleRemoveInlineWorktree(wt);
-                                      }}
-                                      className="p-1 rounded text-slate-500 hover:text-rose-400 hover:bg-rose-500/10 transition shrink-0"
-                                      title="この Worktree を削除"
-                                    >
-                                      {removingWtPath === wt.path ? (
-                                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                                      ) : (
-                                        <Trash2 className="w-3.5 h-3.5" />
-                                      )}
-                                    </button>
-                                  )}
+                                  <div className="flex items-center gap-1 shrink-0">
+                                    {targetAgent && (
+                                      <button
+                                        type="button"
+                                        data-testid={`chat-existing-wt-shell-${wt.branch || 'detached'}`}
+                                        disabled={targetAgent.status !== 'online'}
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          openChatShell(
+                                            resolveWorktreeShellTarget({
+                                              agent: targetAgent,
+                                              worktree: wt,
+                                              projectName: selectedProjectObj?.name,
+                                            })
+                                          );
+                                        }}
+                                        className="p-1 rounded text-slate-400 hover:text-indigo-300 hover:bg-indigo-500/15 disabled:opacity-40 transition shrink-0"
+                                        title={
+                                          targetAgent.status === 'online'
+                                            ? `この Worktree で Shell を開く (${wt.path})`
+                                            : `${targetAgent.name} がオフラインのためシェルを開けません`
+                                        }
+                                        aria-label={`${wt.branch || 'worktree'} で Shell を開く`}
+                                      >
+                                        <TerminalIcon className="w-3.5 h-3.5" />
+                                      </button>
+                                    )}
+                                    {!wt.is_main && (
+                                      <button
+                                        type="button"
+                                        data-testid={`chat-existing-wt-remove-${wt.branch || 'detached'}`}
+                                        disabled={removingWtPath === wt.path}
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          void handleRemoveInlineWorktree(wt);
+                                        }}
+                                        className="p-1 rounded text-slate-500 hover:text-rose-400 hover:bg-rose-500/10 transition shrink-0"
+                                        title="この Worktree を削除"
+                                      >
+                                        {removingWtPath === wt.path ? (
+                                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                        ) : (
+                                          <Trash2 className="w-3.5 h-3.5" />
+                                        )}
+                                      </button>
+                                    )}
+                                  </div>
                                 </div>
                               );
                             })
@@ -4027,37 +4797,40 @@ export function ChatPage({
                       )}
                     </div>
                   )}
-                </div>
+                  </div>
+                )}
 
-                {/* Provider Pills */}
-                <div role="group" aria-label="Provider" className="flex flex-wrap items-center gap-1.5">
-                  {PROVIDERS.map((p) => {
-                    const detected = installedProviders.has(p.id);
-                    return (
-                      <button
-                        key={p.id}
-                        type="button"
-                        aria-pressed={provider === p.id}
-                        onClick={() => {
-                          setProvider(p.id);
-                          setProviderTouched(true);
-                          setModel('');
-                          setReasoningEffort('');
-                          setPermissionMode('default');
-                        }}
-                        title={detected ? `${p.label} is installed on ${targetAgent?.name}` : p.label}
-                        className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-medium border transition ${
-                          provider === p.id
-                            ? 'bg-indigo-600/25 border-indigo-500 text-indigo-100'
-                            : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-slate-200'
-                        }`}
-                      >
-                        {detected && <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />}
-                        {p.label}
-                      </button>
-                    );
-                  })}
-                </div>
+                {/* Provider Pills (hidden when Workspace restricts models to allowed_models) */}
+                {(!activeKanbanWorkspace || activeWorkspaceAllowedModels.length === 0) && (
+                  <div role="group" aria-label="Provider" className="flex flex-wrap items-center gap-1.5">
+                    {PROVIDERS.map((p) => {
+                      const detected = installedProviders.has(p.id);
+                      return (
+                        <button
+                          key={p.id}
+                          type="button"
+                          aria-pressed={provider === p.id}
+                          onClick={() => {
+                            setProvider(p.id);
+                            setProviderTouched(true);
+                            setModel('');
+                            setReasoningEffort('');
+                            setPermissionMode('default');
+                          }}
+                          title={detected ? `${p.label} is installed on ${targetAgent?.name}` : p.label}
+                          className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-medium border transition ${
+                            provider === p.id
+                              ? 'bg-indigo-600/25 border-indigo-500 text-indigo-100'
+                              : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-slate-200'
+                          }`}
+                        >
+                          {detected && <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />}
+                          {p.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
               </div>
             </div>
           </div>
@@ -4130,9 +4903,89 @@ export function ChatPage({
                     <span className="truncate">{activeLinkedTask.title}</span>
                   </button>
                 )}
+                {activeKanbanWorkspace && (
+                  <span
+                    className="inline-flex items-center gap-1 h-5 px-2 rounded bg-indigo-600/20 border border-indigo-500/45 text-indigo-200 text-[10px] font-medium shrink-0"
+                    title={`Workspace: ${activeKanbanWorkspace.name}`}
+                  >
+                    <Sparkles className="w-3 h-3 text-indigo-300 shrink-0" />
+                    <span className="truncate max-w-[140px]">{activeKanbanWorkspace.name}</span>
+                  </span>
+                )}
               </ConversationHeading>
 
               <div className="flex items-center gap-1.5 shrink-0">
+                {activeKanbanWorkspace && (
+                  <button
+                    type="button"
+                    data-testid="workspace-panel-toggle-btn"
+                    onClick={() => {
+                      if (isDesktopWorkspacePanel) {
+                        setWorkspacePanelDesktopOpen((v) => !v);
+                      } else {
+                        setWorkspacePanelMobileOpen((v) => !v);
+                      }
+                    }}
+                    className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg border text-xs transition shrink-0 ${
+                      isWorkspacePanelOpen
+                        ? 'bg-indigo-600/20 border-indigo-500/50 text-indigo-100'
+                        : 'bg-slate-900 hover:bg-slate-800 border-slate-700 text-slate-200 hover:text-white'
+                    }`}
+                    title="Workspace 自動化・カンバンパネルを開閉"
+                  >
+                    <Zap className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                    <span className="hidden sm:inline">自動化</span>
+                    <span className="font-mono text-[10px] px-1 rounded bg-slate-800 text-slate-200">
+                      {activeWorkspaceAutomationCount}
+                    </span>
+                  </button>
+                )}
+                {activeManagedShellTarget && (
+                  <button
+                    type="button"
+                    data-testid="chat-open-files"
+                    disabled={!activeManagedShellTarget.agentOnline}
+                    onClick={() => setChatFilesOpen((v) => !v)}
+                    className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg border text-xs transition disabled:opacity-40 ${
+                      chatFilesOpen
+                        ? 'bg-indigo-600/20 hover:bg-indigo-600/30 border-indigo-500/50 text-indigo-100'
+                        : 'bg-slate-900 hover:bg-indigo-600/25 border-slate-700 hover:border-indigo-500/60 text-slate-200 hover:text-white'
+                    }`}
+                    title={
+                      activeManagedShellTarget.agentOnline
+                        ? `ファイル一覧を開く: ${activeManagedShellTarget.subtitle}`
+                        : activeManagedShellTarget.disabledReason
+                    }
+                  >
+                    <FileCode2 className="w-3.5 h-3.5 text-indigo-400" />
+                    <span className="hidden sm:inline">ファイル</span>
+                  </button>
+                )}
+                {activeManagedShellTarget && (
+                  <button
+                    type="button"
+                    data-testid="chat-open-shell"
+                    disabled={!activeManagedShellTarget.agentOnline}
+                    onClick={() => openChatShell(activeManagedShellTarget, { toggleIfActive: true })}
+                    className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg border text-xs transition disabled:opacity-40 ${
+                      hasLiveShellForTarget(activeManagedShellTarget)
+                        ? 'bg-emerald-600/20 hover:bg-emerald-600/30 border-emerald-500/50 text-emerald-200'
+                        : 'bg-slate-900 hover:bg-indigo-600/25 border-slate-700 hover:border-indigo-500/60 text-slate-200 hover:text-white'
+                    }`}
+                    title={
+                      activeManagedShellTarget.agentOnline
+                        ? `Shell を開く: ${activeManagedShellTarget.subtitle}`
+                        : activeManagedShellTarget.disabledReason
+                    }
+                  >
+                    {hasLiveShellForTarget(activeManagedShellTarget) && (
+                      <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 shrink-0" />
+                    )}
+                    <TerminalIcon className="w-3.5 h-3.5 text-indigo-400" />
+                    <span className="hidden sm:inline">Shell</span>
+                  </button>
+                )}
+
                 {activeManagedSession && (activeWorkspace?.worktree_path || activeManagedSession.work_dir) && (
                   <button
                     type="button"
@@ -4181,6 +5034,41 @@ export function ChatPage({
                 )}
               </div>
             </div>
+
+            {/* Slim Return-to-Chat Banner when viewing a scheduled / autonomous run log */}
+            {activeKanbanWorkspace &&
+              activeManagedSession &&
+              activeManagedSession.session_role &&
+              activeManagedSession.session_role !== 'workspace_chat' &&
+              (() => {
+                const mainChat =
+                  (activeKanbanWorkspace.chat_session_id
+                    ? sessions.find((s) => s.id === activeKanbanWorkspace.chat_session_id)
+                    : undefined) ||
+                  sessions.find(
+                    (s) =>
+                      s.kanban_workspace_id === activeKanbanWorkspace.id &&
+                      s.session_role === 'workspace_chat'
+                  );
+                if (!mainChat) return null;
+                return (
+                  <div className="shrink-0 px-2.5 sm:px-4 py-1.5 border-b border-indigo-500/25 bg-indigo-950/35 flex items-center justify-between gap-2">
+                    <span className="text-[11px] text-indigo-200/85 truncate min-w-0">
+                      {activeManagedSession.session_role === 'workspace_schedule'
+                        ? '定期実行ログを表示中'
+                        : '自律実行ログを表示中'}
+                    </span>
+                    <button
+                      type="button"
+                      data-testid="workspace-return-main-chat-btn"
+                      onClick={() => onSelect({ source: 'managed', id: mainChat.id })}
+                      className="shrink-0 whitespace-nowrap inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-indigo-600/25 hover:bg-indigo-600/40 border border-indigo-500/45 text-[11px] font-medium text-indigo-100 transition"
+                    >
+                      <span>チャットに戻る</span>
+                    </button>
+                  </div>
+                );
+              })()}
 
             {!activeManagedSession ? (
               <div className="flex-1 flex items-center justify-center text-slate-400 text-xs gap-2">
@@ -4276,6 +5164,52 @@ export function ChatPage({
               </ConversationHeading>
 
               <div className="flex items-center gap-1.5 shrink-0">
+                {activeLocalShellTarget && (
+                  <button
+                    type="button"
+                    data-testid="chat-open-files"
+                    disabled={!activeLocalShellTarget.agentOnline}
+                    onClick={() => setChatFilesOpen((v) => !v)}
+                    className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg border text-xs transition disabled:opacity-40 ${
+                      chatFilesOpen
+                        ? 'bg-indigo-600/20 hover:bg-indigo-600/30 border-indigo-500/50 text-indigo-100'
+                        : 'bg-slate-900 hover:bg-indigo-600/25 border-slate-700 hover:border-indigo-500/60 text-slate-200 hover:text-white'
+                    }`}
+                    title={
+                      activeLocalShellTarget.agentOnline
+                        ? `ファイル一覧を開く: ${activeLocalShellTarget.subtitle}`
+                        : activeLocalShellTarget.disabledReason
+                    }
+                  >
+                    <FileCode2 className="w-3.5 h-3.5 text-indigo-400" />
+                    <span className="hidden sm:inline">ファイル</span>
+                  </button>
+                )}
+                {activeLocalShellTarget && (
+                  <button
+                    type="button"
+                    data-testid="chat-open-shell"
+                    disabled={!activeLocalShellTarget.agentOnline}
+                    onClick={() => openChatShell(activeLocalShellTarget, { toggleIfActive: true })}
+                    className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg border text-xs transition disabled:opacity-40 ${
+                      hasLiveShellForTarget(activeLocalShellTarget)
+                        ? 'bg-emerald-600/20 hover:bg-emerald-600/30 border-emerald-500/50 text-emerald-200'
+                        : 'bg-slate-900 hover:bg-indigo-600/25 border-slate-700 hover:border-indigo-500/60 text-slate-200 hover:text-white'
+                    }`}
+                    title={
+                      activeLocalShellTarget.agentOnline
+                        ? `Shell を開く: ${activeLocalShellTarget.subtitle}`
+                        : activeLocalShellTarget.disabledReason
+                    }
+                  >
+                    {hasLiveShellForTarget(activeLocalShellTarget) && (
+                      <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 shrink-0" />
+                    )}
+                    <TerminalIcon className="w-3.5 h-3.5 text-indigo-400" />
+                    <span className="hidden sm:inline">Shell</span>
+                  </button>
+                )}
+
                 {localDetail?.cwd && (
                   <button
                     type="button"
@@ -4579,6 +5513,7 @@ export function ChatPage({
 
                 <textarea
                   ref={textareaRef}
+                  data-testid="chat-composer-input"
                   rows={1}
                   enterKeyHint={isDesktopEnterToSend ? 'send' : 'enter'}
                   value={prompt}
@@ -4663,20 +5598,36 @@ export function ChatPage({
                         )}
                       </div>
                     )}
-                    <ModelSelect
-                      className="min-w-0 [&>div:first-child]:min-w-0"
-                      provider={activeProvider}
-                      agentId={activeModelAgentId}
-                      value={model}
-                      effort={reasoningEffort}
-                      openTrigger={modelPickerOpenEpoch}
-                      onOpenModelSettings={onOpenModelSettings}
-                      onChange={(nextModel, nextEffort) => {
-                        modelTouchedKeyRef.current = selectionKey || 'new';
-                        setModel(nextModel);
-                        setReasoningEffort(nextEffort);
-                      }}
-                    />
+                    {activeKanbanWorkspace && activeWorkspaceAllowedModels.length > 0 ? (
+                      <select
+                        aria-label="チャットに使用するモデル"
+                        data-testid="workspace-chat-model-select"
+                        value={selectedWorkspaceModelKey}
+                        onChange={(e) => setSelectedWorkspaceModelKey(e.target.value)}
+                        className="min-w-0 max-w-[220px] truncate bg-slate-950 border border-slate-800 rounded-lg px-2 py-1 text-[11px] font-mono text-indigo-200 focus:outline-none focus:border-indigo-500"
+                      >
+                        {activeWorkspaceAllowedModels.map((m) => (
+                          <option key={choiceKey(m)} value={choiceKey(m)} className="bg-slate-900">
+                            {formatModelChoiceLabel(m)}
+                          </option>
+                        ))}
+                      </select>
+                    ) : (
+                      <ModelSelect
+                        className="min-w-0 [&>div:first-child]:min-w-0"
+                        provider={activeProvider}
+                        agentId={activeModelAgentId}
+                        value={model}
+                        effort={reasoningEffort}
+                        openTrigger={modelPickerOpenEpoch}
+                        onOpenModelSettings={onOpenModelSettings}
+                        onChange={(nextModel, nextEffort) => {
+                          modelTouchedKeyRef.current = selectionKey || 'new';
+                          setModel(nextModel);
+                          setReasoningEffort(nextEffort);
+                        }}
+                      />
+                    )}
                     {!isMobileViewport ? (
                       <>
                         <PermissionModeSelect
@@ -4769,6 +5720,7 @@ export function ChatPage({
 
                   <button
                     type="submit"
+                    data-testid="chat-send-btn"
                     disabled={!canSend}
                     aria-label={composerQueueReason !== null ? 'キューに追加' : selection ? 'Send' : 'Start'}
                     className={`inline-flex items-center justify-center gap-1.5 px-2.5 sm:px-3.5 py-1.5 rounded-xl disabled:opacity-40 text-white text-xs font-medium transition shrink-0 ${
@@ -4799,6 +5751,68 @@ export function ChatPage({
           </div>
         )}
       </section>
+
+      {/* WORKSPACE AUTOPILOT RIGHT SIDE PANEL (Desktop collapsible aside / Mobile slide-over drawer) */}
+      {activeKanbanWorkspace && (
+        <WorkspaceSidePanel
+          workspace={activeKanbanWorkspace}
+          projects={projects}
+          agents={agents}
+          tasks={tasks}
+          open={isWorkspacePanelOpen}
+          isDesktop={isDesktopWorkspacePanel}
+          liveEvents={liveEvents}
+          syncGeneration={syncGeneration}
+          onClose={() => {
+            if (isDesktopWorkspacePanel) {
+              setWorkspacePanelDesktopOpen(false);
+            } else {
+              setWorkspacePanelMobileOpen(false);
+            }
+          }}
+          onKanbanWorkspacesChange={(updater) => onKanbanWorkspacesChange?.(updater)}
+          onSelectSession={(sid) => onSelect({ source: 'managed', id: sid })}
+          onOpenKanban={(wsId, task) => onOpenKanban?.(wsId, task)}
+          onOpenCreateWorkspace={() => {
+            setEditingKanbanWorkspace(null);
+            setShowWorkspaceModal(true);
+          }}
+          onOpenEditWorkspace={(ws) => {
+            setEditingKanbanWorkspace(ws);
+            setShowWorkspaceModal(true);
+          }}
+          onOpenModelSettings={onOpenModelSettings}
+        />
+      )}
+
+      {/* PROJECT FILE EXPLORER DRAWER (Right side pane on desktop, slide-over drawer on mobile) */}
+      <ChatFilesDrawer
+        open={chatFilesOpen}
+        visible={showAlwaysComposer}
+        desktopRightPane={isDesktopRightShell}
+        target={currentChatShellTarget}
+        onClose={() => setChatFilesOpen(false)}
+        onInsertMention={handleInsertFileMention}
+      />
+
+      {/* INTEGRATED CHAT SHELL PANE (Right split pane on desktop, bottom sheet on narrow/mobile; stays mounted while minimized) */}
+      <ChatShellDrawer
+        open={chatShellOpen}
+        visible={showAlwaysComposer}
+        desktopRightPane={isDesktopRightShell}
+        tabs={chatShellTabs}
+        activeTabId={activeChatShellTabId}
+        currentTarget={currentChatShellTarget}
+        syncGeneration={syncGeneration}
+        onSelectTab={setActiveChatShellTabId}
+        onOpenTarget={(target, opts) => openChatShell(target, opts)}
+        onCloseTab={handleCloseChatShellTab}
+        onMinimize={() => setChatShellOpen(false)}
+        onRestore={() => setChatShellOpen(true)}
+        onStatusChange={handleChatShellStatusChange}
+        onTerminalIdChange={handleChatShellTerminalIdChange}
+        onPopOutToShellPage={onOpenShellTab ? handlePopOutChatShellTab : undefined}
+      />
 
       {/* Quick Create Project Modal */}
       {showNewProject && (
@@ -4912,6 +5926,27 @@ export function ChatPage({
             setWorkDir(wt.path);
             setSelectedExistingWorktreePath(wt.path);
           }}
+          onOpenShell={
+            agentMap.get(worktreeModal.agentId)?.status === 'online'
+              ? (wt) => {
+                  const ag = agentMap.get(worktreeModal.agentId) || null;
+                  const resolved = resolveConversationProject({
+                    projects,
+                    projectMap,
+                    agentId: worktreeModal.agentId,
+                    workDir: wt.path,
+                  });
+                  openChatShell(
+                    resolveWorktreeShellTarget({
+                      agent: ag,
+                      agentId: worktreeModal.agentId,
+                      worktree: wt,
+                      projectName: resolved.isRegistered ? resolved.projectName : undefined,
+                    })
+                  );
+                }
+              : undefined
+          }
           onOpenWorktreeSettings={onOpenWorktreeSettings}
         />
       )}
@@ -4995,6 +6030,27 @@ export function ChatPage({
           />
         );
       })()}
+      {/* Workspace Create / Edit Modal */}
+      <KanbanWorkspaceModal
+        open={showWorkspaceModal}
+        workspace={editingKanbanWorkspace}
+        projects={projects}
+        agents={agents}
+        tasks={tasks}
+        simpleDefaults
+        busy={workspaceModalBusy}
+        onClose={() => {
+          setShowWorkspaceModal(false);
+          setEditingKanbanWorkspace(null);
+        }}
+        onSave={handleSaveKanbanWorkspaceModal}
+        onWorkspaceSynced={(updated) => {
+          onKanbanWorkspacesChange?.((prev) => prev.map((w) => (w.id === updated.id ? updated : w)));
+          setEditingKanbanWorkspace(updated);
+        }}
+        onDelete={handleDeleteKanbanWorkspaceModal}
+        onOpenModelSettings={onOpenModelSettings}
+      />
     </div>
   );
 }

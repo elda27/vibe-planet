@@ -170,9 +170,19 @@ export function isSelectionViewingSession(
   session: { id: string; agent_id?: string; external_session_id?: string },
   sessions: AgentSession[],
   localSessions: LocalHistorySession[],
-  isTabVisible: boolean
+  isTabVisible: boolean,
+  activeWorkspaceSessionId?: string
 ): boolean {
-  if (view !== 'chat' || !selection || !isTabVisible) return false;
+  if (!isTabVisible) return false;
+  if (view === 'workspace') {
+    if (!activeWorkspaceSessionId) return false;
+    if (activeWorkspaceSessionId === session.id) return true;
+    const matched = sessions.find((s) => s.id === activeWorkspaceSessionId);
+    const activeExt = makeExtKey(matched?.agent_id, matched?.external_session_id);
+    const sessionExt = makeExtKey(session.agent_id, session.external_session_id);
+    return Boolean(activeExt && sessionExt && activeExt === sessionExt);
+  }
+  if (view !== 'chat' || !selection) return false;
   const sel = resolveSelectionExtKey(selection, sessions, localSessions);
   if (sel.sessionId && sel.sessionId === session.id) {
     return true;

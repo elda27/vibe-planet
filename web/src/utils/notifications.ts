@@ -364,7 +364,7 @@ export interface NotificationViewTarget {
 
 export function extractSessionIdFromNotificationURL(raw?: string): string {
   const safe = sanitizeNotificationURL(raw);
-  const m = safe.match(/#chat\/s\/([^/?#]+)/);
+  const m = safe.match(/#(?:chat\/s\/|workspace\/[^/?#]+\/s\/)([^/?#]+)/);
   if (!m) return '';
   try {
     return decodeURIComponent(m[1]);
@@ -378,13 +378,24 @@ export function resolveViewingNotificationTarget(params: {
   chatSelection: { source: 'managed'; id: string } | { source: 'local'; agentId: string; id: string } | null;
   selectedTask: { id: string; active_session_id?: string } | null;
   activeKanbanSessionId?: string;
+  activeWorkspaceSessionId?: string;
   sessions: Array<{ id: string; agent_id?: string; external_session_id?: string }>;
   localSessions: Array<{ id: string; agent_id: string; external_session_id?: string }>;
 }): NotificationViewTarget {
   const sessionIds = new Set<string>();
   const taskIds = new Set<string>();
 
-  if (params.view === 'chat' && params.chatSelection) {
+  if (params.view === 'workspace' && params.activeWorkspaceSessionId) {
+    sessionIds.add(params.activeWorkspaceSessionId);
+    const matched = params.sessions.find((s) => s.id === params.activeWorkspaceSessionId);
+    if (matched?.agent_id && matched.external_session_id) {
+      for (const s of params.sessions) {
+        if (s.agent_id === matched.agent_id && s.external_session_id === matched.external_session_id) {
+          sessionIds.add(s.id);
+        }
+      }
+    }
+  } else if (params.view === 'chat' && params.chatSelection) {
     if (params.chatSelection.source === 'managed') {
       sessionIds.add(params.chatSelection.id);
       const matched = params.sessions.find((s) => s.id === params.chatSelection!.id);

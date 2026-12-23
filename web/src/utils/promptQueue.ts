@@ -17,6 +17,8 @@ export interface QueuedPromptTarget {
   source: 'new' | 'managed' | 'local' | 'workspace';
   sessionId?: string;
   workspaceId?: string;
+  kanbanWorkspaceId?: string;
+  newWorkspaceSession?: boolean;
   agentId?: string;
   localSessionId?: string;
   externalSessionId?: string;
@@ -124,6 +126,8 @@ function sanitizeQueueItem(raw: unknown): QueuedPromptItem | null {
       source,
       sessionId: typeof t.sessionId === 'string' ? t.sessionId : undefined,
       workspaceId: typeof t.workspaceId === 'string' ? t.workspaceId : undefined,
+      kanbanWorkspaceId: typeof t.kanbanWorkspaceId === 'string' ? t.kanbanWorkspaceId : undefined,
+      newWorkspaceSession: typeof t.newWorkspaceSession === 'boolean' ? t.newWorkspaceSession : undefined,
       agentId: typeof t.agentId === 'string' ? t.agentId : undefined,
       localSessionId: typeof t.localSessionId === 'string' ? t.localSessionId : undefined,
       externalSessionId: typeof t.externalSessionId === 'string' ? t.externalSessionId : undefined,

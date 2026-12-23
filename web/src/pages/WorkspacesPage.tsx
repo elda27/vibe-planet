@@ -3,6 +3,7 @@ import { GitBranch, Plus, Trash2 } from 'lucide-react';
 import { Agent, LiveEvent, Project, Workspace, apiFetch } from '../api/client';
 import { SearchableProjectSelect, buildProjectSelectOptions } from '../components/SearchableProjectSelect';
 import { WorkspaceStudio } from '../components/WorkspaceStudio';
+import { filterProjectsForAgent, isProjectCompatibleWithAgent } from '../utils/projects';
 
 interface Props {
   projects: Project[];
@@ -14,6 +15,7 @@ interface Props {
 
 export function WorkspacesPage({ projects, agents, workspaces, onRefresh, liveEvents }: Props) {
   const [selectedId, setSelectedId] = useState<string>(workspaces[0]?.id || '');
+  const [filterAgentId, setFilterAgentId] = useState<string>('');
   const [filterProjectId, setFilterProjectId] = useState<string>('');
   const [showCreate, setShowCreate] = useState(false);
   const [projectId, setProjectId] = useState(projects[0]?.id || '');
@@ -23,27 +25,79 @@ export function WorkspacesPage({ projects, agents, workspaces, onRefresh, liveEv
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState('');
 
-  const projectOptions = useMemo(
-    () => buildProjectSelectOptions(projects, { agents }),
-    [projects, agents]
+  const activeAgents = useMemo(() => agents.filter((a) => a.status !== 'revoked'), [agents]);
+
+  const filterCompatibleProjects = useMemo(
+    () => filterProjectsForAgent(projects, filterAgentId),
+    [projects, filterAgentId]
   );
 
+  const filterProjectOptions = useMemo(
+    () =>
+      buildProjectSelectOptions(filterCompatibleProjects, {
+        agents: filterAgentId ? activeAgents.filter((a) => a.id === filterAgentId) : activeAgents,
+      }),
+    [filterCompatibleProjects, activeAgents, filterAgentId]
+  );
+
+  const createCompatibleProjects = useMemo(
+    () => filterProjectsForAgent(projects, agentId),
+    [projects, agentId]
+  );
+
+  const createProjectOptions = useMemo(
+    () =>
+      buildProjectSelectOptions(createCompatibleProjects, {
+        agents: agentId ? activeAgents.filter((a) => a.id === agentId) : activeAgents,
+      }),
+    [createCompatibleProjects, activeAgents, agentId]
+  );
+
+  const effectiveCreateProjectId = useMemo(() => {
+    if (projectId && createCompatibleProjects.some((p) => p.id === projectId)) {
+      return projectId;
+    }
+    return createCompatibleProjects[0]?.id || '';
+  }, [projectId, createCompatibleProjects]);
+
   const filteredWorkspaces = useMemo(() => {
-    if (!filterProjectId) return workspaces;
-    return workspaces.filter((w) => w.project_id === filterProjectId);
-  }, [workspaces, filterProjectId]);
+    return workspaces.filter((w) => {
+      if (filterAgentId && w.agent_id !== filterAgentId) return false;
+      if (filterProjectId && w.project_id !== filterProjectId) return false;
+      return true;
+    });
+  }, [workspaces, filterAgentId, filterProjectId]);
 
   const selected = filteredWorkspaces.find((w) => w.id === selectedId) || filteredWorkspaces[0];
 
+  const handleFilterAgentChange = (nextAgentId: string) => {
+    setFilterAgentId(nextAgentId);
+    if (filterProjectId && nextAgentId) {
+      const proj = projects.find((p) => p.id === filterProjectId);
+      if (proj && !isProjectCompatibleWithAgent(proj, nextAgentId)) {
+        setFilterProjectId('');
+      }
+    }
+  };
+
+  const handleCreateAgentChange = (nextAgentId: string) => {
+    setAgentId(nextAgentId);
+    const compatible = filterProjectsForAgent(projects, nextAgentId);
+    if (projectId && !compatible.some((p) => p.id === projectId)) {
+      setProjectId(compatible[0]?.id || '');
+    }
+  };
+
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!effectiveCreateProjectId) return;
     setBusy(true);
     setErr('');
     try {
       const created = await apiFetch<Workspace>('/api/v1/workspaces', {
         method: 'POST',
         body: JSON.stringify({
-          project_id: projectId || projects[0]?.id,
+          project_id: effectiveCreateProjectId,
           agent_id: agentId,
           name,
           branch,
@@ -80,6 +134,23 @@ export function WorkspacesPage({ projects, agents, workspaces, onRefresh, liveEv
           </button>
         </div>
 
+        {activeAgents.length > 0 && (
+          <select
+            data-testid="workspaces-agent-filter"
+            aria-label="Worktree エージェント絞り込み"
+            value={filterAgentId}
+            onChange={(e) => handleFilterAgentChange(e.target.value)}
+            className="w-full bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-slate-200"
+          >
+            <option value="">All Agents</option>
+            {activeAgents.map((a) => (
+              <option key={a.id} value={a.id}>
+                {a.name} ({a.status})
+              </option>
+            ))}
+          </select>
+        )}
+
         {projects.length > 0 && (
           <SearchableProjectSelect
             variant="compact"
@@ -90,10 +161,10 @@ export function WorkspacesPage({ projects, agents, workspaces, onRefresh, liveEv
             searchToggleTestId="workspaces-project-filter-search-toggle"
             searchInputTestId="workspaces-project-filter-search-input"
             optionTestIdPrefix="workspaces-project-filter-option"
-            options={projectOptions}
+            options={filterProjectOptions}
             value={filterProjectId}
             onChange={setFilterProjectId}
-            agents={agents}
+            agents={filterAgentId ? activeAgents.filter((a) => a.id === filterAgentId) : activeAgents}
             className="w-full"
           />
         )}
@@ -132,8 +203,8 @@ export function WorkspacesPage({ projects, agents, workspaces, onRefresh, liveEv
           ))}
           {filteredWorkspaces.length === 0 && (
             <div className="text-xs text-slate-500 text-center py-8">
-              {filterProjectId
-                ? '選択したプロジェクトの Git worktree はありません。'
+              {filterAgentId || filterProjectId
+                ? '選択した条件に一致する Git worktree はありません。'
                 : 'No active Git worktrees. Create one to run parallel Paseo agents!'}
             </div>
           )}
@@ -159,35 +230,41 @@ export function WorkspacesPage({ projects, agents, workspaces, onRefresh, liveEv
           >
             <h3 className="text-base font-semibold text-white">Create Isolated Git Worktree</h3>
             <div>
-              <label className="block text-xs text-slate-400 mb-1">Project</label>
-              <SearchableProjectSelect
-                variant="inline"
-                required
-                ariaLabel="Project"
-                selectTestId="workspaces-create-project-select"
-                searchInputTestId="workspaces-create-project-search"
-                optionTestIdPrefix="workspaces-create-project-option"
-                options={projectOptions}
-                value={projectId || projects[0]?.id || ''}
-                onChange={setProjectId}
-              />
-            </div>
-            <div>
               <label className="block text-xs text-slate-400 mb-1">Target Agent</label>
               <select
+                data-testid="workspaces-create-agent-select"
+                aria-label="Target Agent"
                 value={agentId}
-                onChange={(e) => setAgentId(e.target.value)}
+                onChange={(e) => handleCreateAgentChange(e.target.value)}
                 className="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-xs"
               >
                 <option value="">Auto-select online agent</option>
-                {agents
-                  .filter((a) => a.status !== 'revoked')
-                  .map((a) => (
-                    <option key={a.id} value={a.id}>
-                      {a.name} ({a.status})
-                    </option>
-                  ))}
+                {activeAgents.map((a) => (
+                  <option key={a.id} value={a.id}>
+                    {a.name} ({a.status})
+                  </option>
+                ))}
               </select>
+            </div>
+            <div>
+              <label className="block text-xs text-slate-400 mb-1">Project</label>
+              {createProjectOptions.length > 0 ? (
+                <SearchableProjectSelect
+                  variant="inline"
+                  required
+                  ariaLabel="Project"
+                  selectTestId="workspaces-create-project-select"
+                  searchInputTestId="workspaces-create-project-search"
+                  optionTestIdPrefix="workspaces-create-project-option"
+                  options={createProjectOptions}
+                  value={effectiveCreateProjectId}
+                  onChange={setProjectId}
+                />
+              ) : (
+                <div className="p-2.5 rounded-lg bg-amber-500/10 border border-amber-500/30 text-amber-200 text-xs">
+                  選択したエージェントで利用可能なプロジェクトがありません。
+                </div>
+              )}
             </div>
             <div>
               <label className="block text-xs text-slate-400 mb-1">Workspace Name</label>
@@ -213,8 +290,8 @@ export function WorkspacesPage({ projects, agents, workspaces, onRefresh, liveEv
               </button>
               <button
                 type="submit"
-                disabled={busy}
-                className="px-4 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium"
+                disabled={busy || !effectiveCreateProjectId}
+                className="px-4 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 text-white text-xs font-medium"
               >
                 Spin Up Worktree
               </button>

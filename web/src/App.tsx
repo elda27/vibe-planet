@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Command,
   Cpu,
@@ -6,10 +6,10 @@ import {
   FolderKanban,
   LogOut,
   MessageSquare,
+  MoreVertical,
   PanelLeft,
   Settings,
   ShieldCheck,
-  Sparkles,
   Terminal,
 } from 'lucide-react';
 import {
@@ -37,13 +37,12 @@ import { CommandPalette } from './components/CommandPalette';
 import { NotificationCenter } from './components/NotificationCenter';
 import { NotificationToast } from './components/NotificationToast';
 import { AgentsPage } from './pages/AgentsPage';
-import { ChatPage, ChatProjectLaunchRequest, ChatSelection } from './pages/ChatPage';
+import { ChatPage, ChatProjectLaunchRequest, ChatSelection, ChatWorkspaceLaunchRequest } from './pages/ChatPage';
 import { KanbanPage } from './pages/KanbanPage';
 import { LoginPage } from './pages/LoginPage';
 import { ProjectsPage } from './pages/ProjectsPage';
 import { SettingsPage, SettingsTab, VALID_SETTINGS_TABS } from './pages/SettingsPage';
 import { ShellLaunchRequest, ShellPage } from './pages/ShellPage';
-import { WorkspaceAutopilotPage } from './pages/WorkspaceAutopilotPage';
 import {
   NotificationViewTarget,
   collectSessionIdsFromUnreadConversations,
@@ -71,89 +70,38 @@ import {
   saveUnreadConversations,
 } from './utils/unreadConversations';
 
-type View = 'chat' | 'workspace' | 'shell' | 'kanban' | 'projects' | 'agents' | 'settings';
-
-interface RouteState {
-  view: View;
-  chatSelection: ChatSelection;
-  settingsTab?: SettingsTab;
-  commandPalette?: boolean;
-}
+import {
+  ChatSubView,
+  RouteState,
+  View,
+  buildRouteHash,
+  isSameRoute,
+  normalizeChatSubView,
+  parseRouteHash,
+} from './utils/routing';
+import {
+  computeProjectLastUsedMap,
+  readProjectUsageHistory,
+  recordProjectUsage,
+  sortProjectsByUsage,
+  subscribeProjectUsage,
+} from './utils/projectUsage';
 
 type DeferredAfterPalettePop =
   | { type: 'openPalette' }
-  | { type: 'navigate'; view: View; chatSelection: ChatSelection; replace: boolean; settingsTab?: SettingsTab };
-
-function sameChatSelection(a: ChatSelection, b: ChatSelection): boolean {
-  if (a === b) return true;
-  if (!a || !b || a.source !== b.source) return false;
-  if (a.source === 'managed' && b.source === 'managed') return a.id === b.id;
-  if (a.source === 'local' && b.source === 'local') return a.agentId === b.agentId && a.id === b.id;
-  return false;
-}
-
-const VALID_VIEWS = new Set<View>(['chat', 'workspace', 'shell', 'kanban', 'projects', 'agents', 'settings']);
-
-function parseRouteHash(hash: string): RouteState {
-  const cleaned = (hash || '').replace(/^#\/?/, '');
-  if (!cleaned) return { view: 'chat', chatSelection: null };
-  const parts = cleaned.split('/');
-  const rawFirst = parts[0];
-
-  // Backward compatibility for legacy #automation and #security links
-  if (rawFirst === 'automation') {
-    return { view: 'settings', chatSelection: null, settingsTab: 'mcp' };
-  }
-  if (rawFirst === 'security') {
-    return { view: 'settings', chatSelection: null, settingsTab: 'security' };
-  }
-
-  const first = rawFirst as View;
-  if (!VALID_VIEWS.has(first)) {
-    return { view: 'chat', chatSelection: null };
-  }
-  if (first === 'chat') {
-    if (parts[1] === 's' && parts[2]) {
-      return { view: 'chat', chatSelection: { source: 'managed', id: decodeURIComponent(parts[2]) } };
-    }
-    if (parts[1] === 'l' && parts[2] && parts[3]) {
-      return {
-        view: 'chat',
-        chatSelection: {
-          source: 'local',
-          agentId: decodeURIComponent(parts[2]),
-          id: decodeURIComponent(parts.slice(3).join('/')),
-        },
-      };
-    }
-    return { view: 'chat', chatSelection: null };
-  }
-  if (first === 'settings') {
-    const sub = parts[1] as SettingsTab;
-    return {
-      view: 'settings',
-      chatSelection: null,
-      settingsTab: VALID_SETTINGS_TABS.has(sub) ? sub : 'account',
+  | {
+      type: 'navigate';
+      view: View;
+      chatSelection: ChatSelection;
+      replace: boolean;
+      chatSubView?: ChatSubView;
+      settingsTab?: SettingsTab;
+      workspaceId?: string;
+      workspaceSessionId?: string;
+      kanbanWorkspaceId?: string;
+      kanbanTaskId?: string;
+      kanbanSchedulesOpen?: boolean;
     };
-  }
-  return { view: first, chatSelection: null };
-}
-
-function buildRouteHash(view: View, sel: ChatSelection, settingsTab?: SettingsTab): string {
-  if (view === 'chat') {
-    if (sel?.source === 'managed') {
-      return `#chat/s/${encodeURIComponent(sel.id)}`;
-    }
-    if (sel?.source === 'local') {
-      return `#chat/l/${encodeURIComponent(sel.agentId)}/${encodeURIComponent(sel.id)}`;
-    }
-    return '#chat';
-  }
-  if (view === 'settings') {
-    return settingsTab && settingsTab !== 'account' ? `#settings/${settingsTab}` : '#settings';
-  }
-  return `#${view}`;
-}
 
 export function App() {
   const initialRoute = parseRouteHash(typeof window !== 'undefined' ? window.location.hash : '');
@@ -165,17 +113,29 @@ export function App() {
   const [loading, setLoading] = useState(true);
   const [view, setView] = useState<View>(initialRoute.view);
   const [chatSelection, setChatSelection] = useState<ChatSelection>(initialRoute.chatSelection);
+  const [chatSubView, setChatSubView] = useState<ChatSubView>(normalizeChatSubView(initialRoute.chatSubView));
   const [settingsTab, setSettingsTab] = useState<SettingsTab>(initialRoute.settingsTab || 'account');
   const isWideLandscape = useIsWideLandscape();
   const [historyDrawerOpen, setHistoryDrawerOpen] = useState(false);
   const [desktopHistoryOpen, setDesktopHistoryOpen] = useState(true);
   const prevHistoryOpenRef = useRef(false);
   const [appBarVisible, setAppBarVisible] = useState(true);
+  const [appBarMenuOpen, setAppBarMenuOpen] = useState(false);
+  const appBarMenuRef = useRef<HTMLDivElement | null>(null);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [shellMounted, setShellMounted] = useState(initialRoute.view === 'shell');
   const [shellFullscreen, setShellFullscreen] = useState(false);
   const [shellLaunchRequest, setShellLaunchRequest] = useState<ShellLaunchRequest | null>(null);
   const [chatProjectLaunchRequest, setChatProjectLaunchRequest] = useState<ChatProjectLaunchRequest | null>(null);
+  const [chatWorkspaceLaunchRequest, setChatWorkspaceLaunchRequest] = useState<ChatWorkspaceLaunchRequest | null>(
+    () =>
+      initialRoute.view === 'chat' && !initialRoute.chatSelection && initialRoute.workspaceId
+        ? {
+            workspaceId: initialRoute.workspaceId === '__first__' ? '' : initialRoute.workspaceId,
+            nonce: Date.now(),
+          }
+        : null
+  );
   const [kanbanProjectFilterRequest, setKanbanProjectFilterRequest] = useState<{ projectId: string; nonce: number } | null>(null);
   const [projectsSearchRequest, setProjectsSearchRequest] = useState<{ query: string; nonce: number } | null>(null);
 
@@ -190,8 +150,41 @@ export function App() {
   const [localSessions, setLocalSessions] = useState<LocalHistorySession[]>([]);
   const [localLoading, setLocalLoading] = useState(false);
   const [localErrors, setLocalErrors] = useState<string[]>([]);
+  const [recordedProjectUsage, setRecordedProjectUsage] = useState<Record<string, number>>(() =>
+    readProjectUsageHistory()
+  );
 
-  const [selectedKanbanWorkspaceId, setSelectedKanbanWorkspaceId] = useState('');
+  useEffect(() => {
+    return subscribeProjectUsage(() => {
+      setRecordedProjectUsage(readProjectUsageHistory());
+    });
+  }, []);
+
+  const projectLastUsedMap = useMemo(
+    () =>
+      computeProjectLastUsedMap({
+        projects,
+        sessions,
+        localSessions,
+        tasks,
+        workspaces,
+        recordedUsage: recordedProjectUsage,
+      }),
+    [projects, sessions, localSessions, tasks, workspaces, recordedProjectUsage]
+  );
+
+  const orderedProjects = useMemo(
+    () => sortProjectsByUsage(projects, projectLastUsedMap),
+    [projects, projectLastUsedMap]
+  );
+
+  const [selectedKanbanWorkspaceId, setSelectedKanbanWorkspaceId] = useState(
+    initialRoute.kanbanWorkspaceId ||
+      (initialRoute.workspaceId && initialRoute.workspaceId !== '__first__' ? initialRoute.workspaceId : '')
+  );
+  const [activeWorkspaceSessionId, setActiveWorkspaceSessionId] = useState(initialRoute.workspaceSessionId || '');
+  const [selectedKanbanTaskId, setSelectedKanbanTaskId] = useState(initialRoute.kanbanTaskId || '');
+  const [kanbanSchedulesOpen, setKanbanSchedulesOpen] = useState(Boolean(initialRoute.kanbanSchedulesOpen));
   const [selectedTask, setSelectedTask] = useState<Task | null>(null);
   const [activeKanbanSessionId, setActiveKanbanSessionId] = useState('');
   const [liveEvents, setLiveEvents] = useState<LiveEvent[]>([]);
@@ -224,8 +217,25 @@ export function App() {
   unreadConversationsRef.current = unreadConversations;
   const selectedTaskRef = useRef<Task | null>(selectedTask);
   selectedTaskRef.current = selectedTask;
+  const selectedKanbanTaskIdRef = useRef<string>(selectedKanbanTaskId);
+  selectedKanbanTaskIdRef.current = selectedKanbanTaskId;
+  const tasksRef = useRef<Task[]>(tasks);
+  tasksRef.current = tasks;
+  const kanbanTaskBoardDepthRef = useRef(0);
+  const kanbanSchedulesPushedFromBoardRef = useRef(false);
+  const kanbanSchedulesOpenRef = useRef(kanbanSchedulesOpen);
+  kanbanSchedulesOpenRef.current = kanbanSchedulesOpen;
   const activeKanbanSessionIdRef = useRef<string>(activeKanbanSessionId);
   activeKanbanSessionIdRef.current = activeKanbanSessionId;
+  const selectedKanbanWorkspaceIdRef = useRef<string>(selectedKanbanWorkspaceId);
+  selectedKanbanWorkspaceIdRef.current = selectedKanbanWorkspaceId;
+  const activeWorkspaceSessionIdRef = useRef<string>(activeWorkspaceSessionId);
+  activeWorkspaceSessionIdRef.current = activeWorkspaceSessionId;
+  const chatSubViewRef = useRef<ChatSubView>(chatSubView);
+  chatSubViewRef.current = chatSubView;
+  const appHistoryIndexRef = useRef<number>(0);
+  const historyDrawerHistoryPushedRef = useRef(false);
+  const pendingHistoryDrawerPopRef = useRef(false);
   const notifMutationSeqRef = useRef<number>(0);
   const lastHiddenSyncTargetKeyRef = useRef<string>('');
   const webPushSubscribedRef = useRef(webPushSubscribed);
@@ -271,7 +281,8 @@ export function App() {
       sessList: AgentSession[],
       localList: LocalHistorySession[]
     ) => {
-      if (targetView !== 'chat' || !targetSelection || !isTabVisible()) return;
+      if (!isTabVisible()) return;
+      if (targetView !== 'chat' || !targetSelection) return;
       const now = Date.now();
       if (targetSelection.source === 'managed') {
         lastReadAtRef.current.set(targetSelection.id, now);
@@ -362,7 +373,8 @@ export function App() {
             s,
             nextSessions,
             localSessionsRef.current,
-            isTabVisible()
+            isTabVisible(),
+            activeWorkspaceSessionIdRef.current
           );
           if (viewing) {
             recordSessionReadNow(s.id);
@@ -417,21 +429,44 @@ export function App() {
     setAppBarVisible(nextVisible);
   }, []);
 
-  const pushPaletteHistoryEntry = useCallback(() => {
-    if (typeof window === 'undefined') return;
+  const buildCurrentRouteState = useCallback((): RouteState => {
     const currentView = viewRef.current;
     const currentSelection = chatSelectionRef.current;
+    const currentChatSubView =
+      currentView === 'chat' && currentSelection?.source === 'managed' ? chatSubViewRef.current : undefined;
     const currentTab = currentView === 'settings' ? settingsTabRef.current : undefined;
-    const currentHash = window.location.hash || buildRouteHash(currentView, currentSelection, currentTab);
-    const paletteState: RouteState = {
+    const currentKanbanWsId =
+      currentView === 'kanban' ? selectedKanbanWorkspaceIdRef.current || undefined : undefined;
+    const currentKanbanTaskId = currentView === 'kanban' ? selectedKanbanTaskIdRef.current || undefined : undefined;
+    const currentKanbanSchedules =
+      currentView === 'kanban' && currentKanbanWsId && !currentKanbanTaskId && kanbanSchedulesOpenRef.current
+        ? true
+        : undefined;
+    return {
       view: currentView,
       chatSelection: currentSelection,
+      chatSubView: currentChatSubView,
       settingsTab: currentTab,
+      kanbanWorkspaceId: currentKanbanWsId,
+      kanbanTaskId: currentKanbanTaskId,
+      kanbanSchedulesOpen: currentKanbanSchedules,
+    };
+  }, []);
+
+  const pushPaletteHistoryEntry = useCallback(() => {
+    if (typeof window === 'undefined') return;
+    const base = buildCurrentRouteState();
+    const currentHash = window.location.hash || buildRouteHash(base);
+    const nextIndex = appHistoryIndexRef.current + 1;
+    appHistoryIndexRef.current = nextIndex;
+    const paletteState: RouteState = {
+      ...base,
       commandPalette: true,
+      appHistoryIndex: nextIndex,
     };
     window.history.pushState(paletteState, '', currentHash);
     paletteHistoryPushedRef.current = true;
-  }, []);
+  }, [buildCurrentRouteState]);
 
   const openPalette = useCallback(() => {
     if (paletteOpenRef.current) return;
@@ -461,17 +496,122 @@ export function App() {
     }
   }, []);
 
+  const openMobileHistoryDrawer = useCallback(() => {
+    setHistoryDrawerOpen(true);
+    if (typeof window === 'undefined' || historyDrawerHistoryPushedRef.current) return;
+    const base = buildCurrentRouteState();
+    const currentHash = window.location.hash || buildRouteHash(base);
+    const nextIndex = appHistoryIndexRef.current + 1;
+    appHistoryIndexRef.current = nextIndex;
+    window.history.pushState(
+      { ...base, historyDrawer: true, appHistoryIndex: nextIndex },
+      '',
+      currentHash
+    );
+    historyDrawerHistoryPushedRef.current = true;
+  }, [buildCurrentRouteState]);
+
+  const closeMobileHistoryDrawer = useCallback(() => {
+    setHistoryDrawerOpen(false);
+    if (historyDrawerHistoryPushedRef.current) {
+      historyDrawerHistoryPushedRef.current = false;
+      if (typeof window !== 'undefined' && (window.history.state as RouteState | null)?.historyDrawer) {
+        pendingHistoryDrawerPopRef.current = true;
+        window.history.back();
+      }
+    }
+  }, []);
+
   // Push browser history entries so mobile/browser Back button returns to previous view/conversation
   const navigateTo = useCallback(
-    (nextView: View, nextSelection: ChatSelection = null, replace = false, nextSettingsTab?: SettingsTab) => {
+    (
+      nextView: View,
+      nextSelection: ChatSelection = null,
+      replace = false,
+      nextSettingsTab?: SettingsTab,
+      nextWorkspaceId?: string,
+      nextWorkspaceSessionId?: string,
+      nextKanbanTaskId?: string,
+      extra?: {
+        chatSubView?: ChatSubView;
+        kanbanWorkspaceId?: string;
+        kanbanSchedulesOpen?: boolean;
+      }
+    ) => {
       const resolvedTab = nextView === 'settings' ? nextSettingsTab || settingsTabRef.current : undefined;
-      const nextHash = buildRouteHash(nextView, nextSelection, resolvedTab);
+      const resolvedWsId = nextView === 'chat' ? nextWorkspaceId : undefined;
+      const resolvedWsSessId = nextView === 'chat' ? nextWorkspaceSessionId : undefined;
+      const resolvedChatSubView: ChatSubView | undefined =
+        nextView === 'chat' && nextSelection?.source === 'managed'
+          ? normalizeChatSubView(extra?.chatSubView)
+          : undefined;
+      const resolvedKanbanWsId =
+        nextView === 'kanban'
+          ? extra && 'kanbanWorkspaceId' in extra
+            ? extra.kanbanWorkspaceId || undefined
+            : selectedKanbanWorkspaceIdRef.current || undefined
+          : undefined;
+      const resolvedKanbanTaskId = nextView === 'kanban' ? nextKanbanTaskId || undefined : undefined;
+      const resolvedKanbanSchedules =
+        nextView === 'kanban' && resolvedKanbanWsId && !resolvedKanbanTaskId && extra?.kanbanSchedulesOpen
+          ? true
+          : undefined;
+
+      const routeState: RouteState = {
+        view: nextView,
+        chatSelection: nextSelection,
+        chatSubView: resolvedChatSubView,
+        settingsTab: resolvedTab,
+        workspaceId: resolvedWsId,
+        workspaceSessionId: resolvedWsSessId,
+        kanbanWorkspaceId: resolvedKanbanWsId,
+        kanbanTaskId: resolvedKanbanTaskId,
+        kanbanSchedulesOpen: resolvedKanbanSchedules,
+      };
+      const nextHash = buildRouteHash(routeState);
+
       if (nextView === 'shell') {
         setShellMounted(true);
       }
+      if (nextView === 'chat' && !nextSelection && nextWorkspaceId) {
+        setChatWorkspaceLaunchRequest({
+          workspaceId: nextWorkspaceId === '__first__' ? '' : nextWorkspaceId,
+          nonce: Date.now(),
+        });
+      }
+      if (nextView === 'kanban') {
+        selectedKanbanWorkspaceIdRef.current = resolvedKanbanWsId || '';
+        setSelectedKanbanWorkspaceId(resolvedKanbanWsId || '');
+        selectedKanbanTaskIdRef.current = resolvedKanbanTaskId || '';
+        setSelectedKanbanTaskId(resolvedKanbanTaskId || '');
+        kanbanSchedulesOpenRef.current = Boolean(resolvedKanbanSchedules);
+        setKanbanSchedulesOpen(Boolean(resolvedKanbanSchedules));
+        if (!resolvedKanbanTaskId) {
+          setSelectedTask(null);
+          kanbanTaskBoardDepthRef.current = 0;
+        }
+        if (!resolvedKanbanSchedules) {
+          kanbanSchedulesPushedFromBoardRef.current = false;
+        }
+      } else {
+        selectedKanbanTaskIdRef.current = '';
+        setSelectedKanbanTaskId('');
+        setSelectedTask(null);
+        kanbanTaskBoardDepthRef.current = 0;
+        kanbanSchedulesOpenRef.current = false;
+        setKanbanSchedulesOpen(false);
+        kanbanSchedulesPushedFromBoardRef.current = false;
+      }
+
+      viewRef.current = nextView;
       setView(nextView);
+      chatSelectionRef.current = nextSelection;
       setChatSelection(nextSelection);
+      const nextSub = resolvedChatSubView || 'chat';
+      chatSubViewRef.current = nextSub;
+      setChatSubView(nextSub);
       if (resolvedTab) {
+        settingsTabRef.current = resolvedTab;
         setSettingsTab(resolvedTab);
       }
       setAppBarVisibleImmediate(true);
@@ -486,6 +626,12 @@ export function App() {
         paletteHistoryPushedRef.current = false;
       }
 
+      const wasHistoryDrawerPushed = historyDrawerHistoryPushedRef.current;
+      if (wasHistoryDrawerPushed) {
+        historyDrawerHistoryPushedRef.current = false;
+        setHistoryDrawerOpen(false);
+      }
+
       if (typeof window !== 'undefined') {
         if (pendingPalettePopRef.current) {
           deferredAfterPalettePopRef.current = {
@@ -493,45 +639,203 @@ export function App() {
             view: nextView,
             chatSelection: nextSelection,
             replace,
+            chatSubView: resolvedChatSubView,
             settingsTab: resolvedTab,
+            workspaceId: resolvedWsId,
+            workspaceSessionId: resolvedWsSessId,
+            kanbanWorkspaceId: resolvedKanbanWsId,
+            kanbanTaskId: resolvedKanbanTaskId,
+            kanbanSchedulesOpen: resolvedKanbanSchedules,
           };
           return;
         }
-        const state: RouteState = { view: nextView, chatSelection: nextSelection, settingsTab: resolvedTab };
+
         if (wasPaletteHistoryPushed) {
           if (window.location.hash === nextHash) {
             if ((window.history.state as RouteState | null)?.commandPalette) {
               pendingPalettePopRef.current = true;
               window.history.back();
             } else {
-              window.history.replaceState(state, '', nextHash);
+              window.history.replaceState(
+                { ...routeState, appHistoryIndex: appHistoryIndexRef.current },
+                '',
+                nextHash
+              );
             }
           } else {
             // Replace the temporary palette history entry with the destination route so Back returns
             // directly to the previous view without reopening the command palette.
-            window.history.replaceState(state, '', nextHash);
+            window.history.replaceState(
+              { ...routeState, appHistoryIndex: appHistoryIndexRef.current },
+              '',
+              nextHash
+            );
+          }
+        } else if (wasHistoryDrawerPushed) {
+          if (window.location.hash === nextHash) {
+            if ((window.history.state as RouteState | null)?.historyDrawer) {
+              pendingHistoryDrawerPopRef.current = true;
+              window.history.back();
+            } else {
+              window.history.replaceState(
+                { ...routeState, appHistoryIndex: appHistoryIndexRef.current },
+                '',
+                nextHash
+              );
+            }
+          } else {
+            window.history.replaceState(
+              { ...routeState, appHistoryIndex: appHistoryIndexRef.current },
+              '',
+              nextHash
+            );
           }
         } else if (replace || window.location.hash === nextHash) {
-          window.history.replaceState(state, '', nextHash);
+          window.history.replaceState(
+            { ...routeState, appHistoryIndex: appHistoryIndexRef.current },
+            '',
+            nextHash
+          );
         } else {
-          window.history.pushState(state, '', nextHash);
+          const nextIndex = appHistoryIndexRef.current + 1;
+          appHistoryIndexRef.current = nextIndex;
+          window.history.pushState(
+            { ...routeState, appHistoryIndex: nextIndex },
+            '',
+            nextHash
+          );
         }
       }
     },
     [setAppBarVisibleImmediate]
   );
 
+  const handleSelectKanbanTask = useCallback(
+    (task: Task | null) => {
+      if (task) {
+        // Updating the currently open task in-place (e.g., status/title edit) should not push history
+        if (viewRef.current === 'kanban' && selectedKanbanTaskIdRef.current === task.id) {
+          setSelectedTask(task);
+          return;
+        }
+        const fromBoard =
+          viewRef.current === 'kanban' && !selectedKanbanTaskIdRef.current && !selectedTaskRef.current;
+        setSelectedTask(task);
+        if (fromBoard) {
+          kanbanTaskBoardDepthRef.current = 1;
+        } else if (viewRef.current === 'kanban' && kanbanTaskBoardDepthRef.current > 0) {
+          kanbanTaskBoardDepthRef.current += 1;
+        } else {
+          kanbanTaskBoardDepthRef.current = 0;
+        }
+        navigateTo('kanban', null, false, undefined, undefined, undefined, task.id, {
+          kanbanWorkspaceId: selectedKanbanWorkspaceIdRef.current || undefined,
+        });
+        return;
+      }
+      const depth = kanbanTaskBoardDepthRef.current;
+      kanbanTaskBoardDepthRef.current = 0;
+      setSelectedTask(null);
+      selectedKanbanTaskIdRef.current = '';
+      setSelectedKanbanTaskId('');
+      if (depth > 0 && typeof window !== 'undefined') {
+        if (depth === 1) {
+          window.history.back();
+        } else {
+          window.history.go(-depth);
+        }
+        return;
+      }
+      navigateTo('kanban', null, true, undefined, undefined, undefined, undefined, {
+        kanbanWorkspaceId: selectedKanbanWorkspaceIdRef.current || undefined,
+      });
+    },
+    [navigateTo]
+  );
+
+  const handleSelectKanbanWorkspace = useCallback(
+    (wsId: string, opts?: { replace?: boolean }) => {
+      if (viewRef.current !== 'kanban') {
+        selectedKanbanWorkspaceIdRef.current = wsId;
+        setSelectedKanbanWorkspaceId(wsId);
+        return;
+      }
+      navigateTo(
+        'kanban',
+        null,
+        Boolean(opts?.replace),
+        undefined,
+        undefined,
+        undefined,
+        selectedKanbanTaskIdRef.current || undefined,
+        {
+          kanbanWorkspaceId: wsId || undefined,
+          kanbanSchedulesOpen: wsId ? kanbanSchedulesOpenRef.current : false,
+        }
+      );
+    },
+    [navigateTo]
+  );
+
+  const handleScheduleDrawerOpenChange = useCallback(
+    (open: boolean) => {
+      if (open) {
+        const wsId = selectedKanbanWorkspaceIdRef.current;
+        if (!wsId) return;
+        kanbanSchedulesPushedFromBoardRef.current = viewRef.current === 'kanban' && !kanbanSchedulesOpenRef.current;
+        navigateTo('kanban', null, false, undefined, undefined, undefined, undefined, {
+          kanbanWorkspaceId: wsId,
+          kanbanSchedulesOpen: true,
+        });
+        return;
+      }
+      kanbanSchedulesOpenRef.current = false;
+      setKanbanSchedulesOpen(false);
+      if (kanbanSchedulesPushedFromBoardRef.current && typeof window !== 'undefined') {
+        kanbanSchedulesPushedFromBoardRef.current = false;
+        window.history.back();
+        return;
+      }
+      kanbanSchedulesPushedFromBoardRef.current = false;
+      navigateTo('kanban', null, true, undefined, undefined, undefined, undefined, {
+        kanbanWorkspaceId: selectedKanbanWorkspaceIdRef.current || undefined,
+        kanbanSchedulesOpen: false,
+      });
+    },
+    [navigateTo]
+  );
+
   useEffect(() => {
     if (typeof window === 'undefined') return;
-    // Ensure initial history state is populated (and strip any stale commandPalette marker on reload)
+    // Ensure initial history state is populated (and strip any stale overlay markers on reload)
     const cur = parseRouteHash(window.location.hash);
-    window.history.replaceState(cur, '', buildRouteHash(cur.view, cur.chatSelection, cur.settingsTab));
+    appHistoryIndexRef.current = 0;
+    window.history.replaceState(
+      { ...cur, appHistoryIndex: 0 },
+      '',
+      buildRouteHash(cur)
+    );
 
     const onPopState = (e: PopStateEvent) => {
       const wasPendingPalettePop = pendingPalettePopRef.current;
       const wasPaletteHistoryActive = paletteHistoryPushedRef.current;
       pendingPalettePopRef.current = false;
       paletteHistoryPushedRef.current = false;
+
+      const wasPendingDrawerPop = pendingHistoryDrawerPopRef.current;
+      const wasDrawerHistoryActive = historyDrawerHistoryPushedRef.current;
+      pendingHistoryDrawerPopRef.current = false;
+      historyDrawerHistoryPushedRef.current = false;
+
+      const rawState = e.state as RouteState | null;
+      if (typeof rawState?.appHistoryIndex === 'number') {
+        appHistoryIndexRef.current = rawState.appHistoryIndex;
+      } else if (!rawState) {
+        // Same-document hash navigation (e.g., address bar edit or anchor link) creates a new entry with null state
+        appHistoryIndexRef.current = appHistoryIndexRef.current + 1;
+      } else {
+        appHistoryIndexRef.current = Math.max(0, appHistoryIndexRef.current - 1);
+      }
 
       const deferred = deferredAfterPalettePopRef.current;
       deferredAfterPalettePopRef.current = null;
@@ -541,55 +845,126 @@ export function App() {
           setPaletteOpen(true);
           pushPaletteHistoryEntry();
         } else if (deferred.type === 'navigate') {
-          navigateTo(deferred.view, deferred.chatSelection, deferred.replace, deferred.settingsTab);
+          navigateTo(
+            deferred.view,
+            deferred.chatSelection,
+            deferred.replace,
+            deferred.settingsTab,
+            deferred.workspaceId,
+            deferred.workspaceSessionId,
+            deferred.kanbanTaskId,
+            {
+              chatSubView: deferred.chatSubView,
+              kanbanWorkspaceId: deferred.kanbanWorkspaceId,
+              kanbanSchedulesOpen: deferred.kanbanSchedulesOpen,
+            }
+          );
         }
         return;
       }
 
-      // Never maintain the command palette across browser Back/Forward navigation
+      // Never maintain temporary overlays across browser Back/Forward navigation
       paletteOpenRef.current = false;
       setPaletteOpen(false);
+      setHistoryDrawerOpen(false);
 
-      const st = (e.state as RouteState | null) || parseRouteHash(window.location.hash);
+      const st = rawState || parseRouteHash(window.location.hash);
       const nextView = st.view || 'chat';
       const nextSelection = st.chatSelection ?? null;
-      const nextTab = st.settingsTab;
+      const nextChatSubView =
+        nextView === 'chat' && nextSelection?.source === 'managed'
+          ? normalizeChatSubView(st.chatSubView)
+          : undefined;
+      const nextTab = nextView === 'settings' ? st.settingsTab || 'account' : undefined;
+      const nextKanbanWsId = nextView === 'kanban' ? st.kanbanWorkspaceId || undefined : undefined;
+      const nextKanbanTaskId = nextView === 'kanban' ? st.kanbanTaskId || undefined : undefined;
+      const nextKanbanSchedules =
+        nextView === 'kanban' && nextKanbanWsId && !nextKanbanTaskId && st.kanbanSchedulesOpen ? true : undefined;
 
-      if (st.commandPalette) {
+      const normalizedNext: RouteState = {
+        view: nextView,
+        chatSelection: nextSelection,
+        chatSubView: nextChatSubView,
+        settingsTab: nextTab,
+        workspaceId: st.workspaceId,
+        workspaceSessionId: st.workspaceSessionId,
+        kanbanWorkspaceId: nextKanbanWsId,
+        kanbanTaskId: nextKanbanTaskId,
+        kanbanSchedulesOpen: nextKanbanSchedules,
+      };
+
+      const normalizedHash = buildRouteHash(normalizedNext);
+      if (st.commandPalette || st.historyDrawer || !rawState || window.location.hash !== normalizedHash) {
         window.history.replaceState(
-          { view: nextView, chatSelection: nextSelection, settingsTab: nextTab },
+          { ...normalizedNext, appHistoryIndex: appHistoryIndexRef.current },
           '',
-          window.location.hash || buildRouteHash(nextView, nextSelection, nextTab)
+          normalizedHash
         );
       }
 
-      const sameRoute =
-        nextView === viewRef.current &&
-        sameChatSelection(nextSelection, chatSelectionRef.current) &&
-        (nextView !== 'settings' || !nextTab || nextTab === settingsTabRef.current);
+      const sameRoute = isSameRoute(buildCurrentRouteState(), normalizedNext);
 
-      if ((wasPendingPalettePop || wasPaletteHistoryActive) && sameRoute) {
+      if (
+        (wasPendingPalettePop || wasPaletteHistoryActive || wasPendingDrawerPop || wasDrawerHistoryActive) &&
+        sameRoute
+      ) {
         return;
       }
 
       if (nextView === 'shell') {
         setShellMounted(true);
       }
-      setView(nextView);
-      setChatSelection(nextSelection);
-      if (nextTab) {
-        setSettingsTab(nextTab);
+      if (nextView === 'chat' && !nextSelection && st.workspaceId) {
+        setChatWorkspaceLaunchRequest({
+          workspaceId: st.workspaceId === '__first__' ? '' : st.workspaceId,
+          nonce: Date.now(),
+        });
       }
-      setHistoryDrawerOpen(false);
+      if (nextView === 'kanban') {
+        selectedKanbanWorkspaceIdRef.current = nextKanbanWsId || '';
+        setSelectedKanbanWorkspaceId(nextKanbanWsId || '');
+        const nextTaskId = nextKanbanTaskId || '';
+        selectedKanbanTaskIdRef.current = nextTaskId;
+        setSelectedKanbanTaskId(nextTaskId);
+        if (nextTaskId) {
+          const matched = tasksRef.current.find((t) => t.id === nextTaskId) || null;
+          setSelectedTask(matched);
+        } else {
+          setSelectedTask(null);
+        }
+        kanbanSchedulesOpenRef.current = Boolean(nextKanbanSchedules);
+        setKanbanSchedulesOpen(Boolean(nextKanbanSchedules));
+      } else {
+        selectedKanbanTaskIdRef.current = '';
+        setSelectedKanbanTaskId('');
+        setSelectedTask(null);
+        kanbanSchedulesOpenRef.current = false;
+        setKanbanSchedulesOpen(false);
+      }
+      kanbanTaskBoardDepthRef.current = 0;
+      kanbanSchedulesPushedFromBoardRef.current = false;
+
+      viewRef.current = nextView;
+      setView(nextView);
+      chatSelectionRef.current = nextSelection;
+      setChatSelection(nextSelection);
+      const resolvedSub = nextChatSubView || 'chat';
+      chatSubViewRef.current = resolvedSub;
+      setChatSubView(resolvedSub);
+      if (nextView === 'settings') {
+        const resolvedSettingsTab = nextTab || 'account';
+        settingsTabRef.current = resolvedSettingsTab;
+        setSettingsTab(resolvedSettingsTab);
+      }
       setAppBarVisibleImmediate(true);
     };
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
-  }, [setAppBarVisibleImmediate, pushPaletteHistoryEntry, navigateTo]);
+  }, [setAppBarVisibleImmediate, pushPaletteHistoryEntry, navigateTo, buildCurrentRouteState]);
 
-  // Auto-hide App Bar on scroll down / reveal on scroll up for non-chat/shell/workspace pages (window scroll)
+  // Auto-hide App Bar on scroll down / reveal on scroll up for non-chat/shell pages (window scroll)
   useEffect(() => {
-    if (view === 'chat' || view === 'shell' || view === 'workspace') return;
+    if (view === 'chat' || view === 'shell') return;
     const tracker = new ScrollDirectionTracker({ minScrollableDistance: 80 });
     const readMetrics = () => ({
       scrollTop: window.scrollY,
@@ -650,7 +1025,11 @@ export function App() {
       setKanbanWorkspaces(kw.workspaces || []);
       const nextTasks = t.tasks || [];
       setTasks(nextTasks);
-      setSelectedTask((cur) => (cur ? nextTasks.find((item) => item.id === cur.id) || cur : null));
+      setSelectedTask((cur) => {
+        const targetId = cur?.id || (viewRef.current === 'kanban' ? selectedKanbanTaskIdRef.current : '');
+        if (!targetId) return null;
+        return nextTasks.find((item) => item.id === targetId) || cur || null;
+      });
       if (reqSeq === sessionsReqSeqRef.current) {
         const nextSessions = s.sessions || [];
         sessionsRef.current = nextSessions;
@@ -698,18 +1077,21 @@ export function App() {
   }, [closePalette]);
 
   const loadNotifications = useCallback(async () => {
+    const seqAtStart = notifMutationSeqRef.current;
     try {
       const [listRes, cfgRes, browserSub] = await Promise.all([
         apiFetch<NotificationListResponse>('/api/v1/notifications?limit=50'),
         apiFetch<NotificationSettingsResponse>('/api/v1/notifications/settings').catch(() => null),
         getCurrentBrowserPushSubscription(),
       ]);
-      const nextList = listRes.notifications || [];
-      const nextUnread = listRes.unread_count || 0;
-      notificationsRef.current = nextList;
-      notificationUnreadCountRef.current = nextUnread;
-      setNotifications(nextList);
-      setNotificationUnreadCount(nextUnread);
+      if (seqAtStart === notifMutationSeqRef.current) {
+        const nextList = listRes.notifications || [];
+        const nextUnread = listRes.unread_count || 0;
+        notificationsRef.current = nextList;
+        notificationUnreadCountRef.current = nextUnread;
+        setNotifications(nextList);
+        setNotificationUnreadCount(nextUnread);
+      }
       if (cfgRes?.settings) {
         setNotificationSettings(cfgRes.settings);
       }
@@ -764,14 +1146,47 @@ export function App() {
       const hashIdx = safe.indexOf('#');
       if (hashIdx >= 0) {
         const parsed = parseRouteHash(safe.slice(hashIdx));
-        navigateTo(parsed.view, parsed.chatSelection, false, parsed.settingsTab);
+        navigateTo(
+          parsed.view,
+          parsed.chatSelection,
+          false,
+          parsed.settingsTab,
+          parsed.workspaceId,
+          parsed.workspaceSessionId,
+          parsed.kanbanTaskId,
+          {
+            chatSubView: parsed.chatSubView,
+            kanbanWorkspaceId: parsed.kanbanWorkspaceId,
+            kanbanSchedulesOpen: parsed.kanbanSchedulesOpen,
+          }
+        );
         return;
       }
       if (safe === '/' || safe === '') {
         return;
       }
       const parsed = parseRouteHash('#' + safe.replace(/^\/+/, ''));
-      navigateTo(parsed.view, parsed.chatSelection, false, parsed.settingsTab);
+      navigateTo(
+        parsed.view,
+        parsed.chatSelection,
+        false,
+        parsed.settingsTab,
+        parsed.workspaceId,
+        parsed.workspaceSessionId,
+        parsed.kanbanTaskId,
+        {
+          chatSubView: parsed.chatSubView,
+          kanbanWorkspaceId: parsed.kanbanWorkspaceId,
+          kanbanSchedulesOpen: parsed.kanbanSchedulesOpen,
+        }
+      );
+    },
+    [navigateTo]
+  );
+
+  const openChatSelectionOrWorkspace = useCallback(
+    (sel: ChatSelection) => {
+      navigateTo('chat', sel);
     },
     [navigateTo]
   );
@@ -875,6 +1290,7 @@ export function App() {
       chatSelection: chatSelectionRef.current,
       selectedTask: selectedTaskRef.current,
       activeKanbanSessionId: activeKanbanSessionIdRef.current,
+      activeWorkspaceSessionId: activeWorkspaceSessionIdRef.current,
       sessions: sessionsRef.current,
       localSessions: localSessionsRef.current,
     });
@@ -986,6 +1402,7 @@ export function App() {
     chatSelection,
     selectedTask,
     activeKanbanSessionId,
+    activeWorkspaceSessionId,
     sessions,
     localSessions,
     notifications,
@@ -1075,7 +1492,7 @@ export function App() {
   useEffect(() => {
     if (!user) return;
     markViewingSelectionRead(view, chatSelection, sessions, localSessions);
-  }, [user, view, chatSelection, sessions, localSessions, markViewingSelectionRead]);
+  }, [user, view, chatSelection, activeWorkspaceSessionId, sessions, localSessions, markViewingSelectionRead]);
 
   useEffect(() => {
     if (!user) return;
@@ -1180,7 +1597,8 @@ export function App() {
                 created,
                 nextSessions,
                 localSessionsRef.current,
-                isTabVisible()
+                isTabVisible(),
+                activeWorkspaceSessionIdRef.current
               );
               if (viewing) {
                 recordSessionReadNow(created.id);
@@ -1241,7 +1659,8 @@ export function App() {
                   updated,
                   nextSessions,
                   localSessionsRef.current,
-                  isTabVisible()
+                  isTabVisible(),
+                  activeWorkspaceSessionIdRef.current
                 );
                 if (viewing) {
                   recordSessionReadNow(updated.id);
@@ -1293,7 +1712,8 @@ export function App() {
                   sessionInfo,
                   nextSessions,
                   localSessionsRef.current,
-                  isTabVisible()
+                  isTabVisible(),
+                  activeWorkspaceSessionIdRef.current
                 );
                 if (viewing) {
                   recordSessionReadNow(sid);
@@ -1369,6 +1789,7 @@ export function App() {
             }
             scheduleDataSync();
           } else if (msg.type === 'notification.created' && msg.payload?.id) {
+            notifMutationSeqRef.current += 1;
             const created = msg.payload as NotificationRecord;
             const exists = notificationsRef.current.some((n) => n.id === created.id);
             const currentTarget = isTabVisible()
@@ -1377,6 +1798,7 @@ export function App() {
                   chatSelection: chatSelectionRef.current,
                   selectedTask: selectedTaskRef.current,
                   activeKanbanSessionId: activeKanbanSessionIdRef.current,
+                  activeWorkspaceSessionId: activeWorkspaceSessionIdRef.current,
                   sessions: sessionsRef.current,
                   localSessions: localSessionsRef.current,
                 })
@@ -1409,6 +1831,7 @@ export function App() {
               }
             }
           } else if (msg.type === 'notification.updated' && msg.payload?.notification?.id) {
+            notifMutationSeqRef.current += 1;
             const updated = msg.payload.notification as NotificationRecord;
             const nextList = notificationsRef.current.map((n) => (n.id === updated.id ? updated : n));
             notificationsRef.current = nextList;
@@ -1421,6 +1844,7 @@ export function App() {
               setNotificationUnreadCount(msg.payload.unread_count);
             }
           } else if (msg.type === 'notification.read_batch' && Array.isArray(msg.payload?.ids)) {
+            notifMutationSeqRef.current += 1;
             const idSet = new Set<string>(msg.payload.ids.map((v: unknown) => String(v)));
             const nowISO = new Date().toISOString();
             const nextList = notificationsRef.current.map((n) =>
@@ -1434,6 +1858,7 @@ export function App() {
               setNotificationUnreadCount(msg.payload.unread_count);
             }
           } else if (msg.type === 'notification.read_all') {
+            notifMutationSeqRef.current += 1;
             const nowISO = new Date().toISOString();
             const nextList = notificationsRef.current.map((n) => (n.read_at ? n : { ...n, read_at: nowISO }));
             notificationsRef.current = nextList;
@@ -1442,6 +1867,7 @@ export function App() {
             setNotificationUnreadCount(0);
             setToastNotifications([]);
           } else if (msg.type === 'notification.deleted' && msg.payload?.id) {
+            notifMutationSeqRef.current += 1;
             const delId = String(msg.payload.id);
             const nextList = notificationsRef.current.filter((n) => n.id !== delId);
             notificationsRef.current = nextList;
@@ -1538,11 +1964,13 @@ export function App() {
     (open: boolean) => {
       if (isWideLandscape) {
         setDesktopHistoryOpen(open);
+      } else if (open) {
+        openMobileHistoryDrawer();
       } else {
-        setHistoryDrawerOpen(open);
+        closeMobileHistoryDrawer();
       }
     },
-    [isWideLandscape]
+    [isWideLandscape, openMobileHistoryDrawer, closeMobileHistoryDrawer]
   );
 
   // Reset overlay drawer state when crossing into wide landscape so resizing back to narrow starts cleanly closed
@@ -1580,6 +2008,27 @@ export function App() {
     }, intervalMs);
     return () => window.clearInterval(timer);
   }, [user, wsConnected, isOverlayDrawerOpen, view, loadSessionsOnly, loadLocalHistory]);
+
+  // Close AppBar overflow menu on outside click or Escape
+  useEffect(() => {
+    if (!appBarMenuOpen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (appBarMenuRef.current && !appBarMenuRef.current.contains(e.target as Node)) {
+        setAppBarMenuOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setAppBarMenuOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', onPointerDown);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [appBarMenuOpen]);
 
   // Global Cmd/Ctrl+K shortcut (preserve Ctrl+K inside xterm terminals for shell kill-to-end-of-line)
   useEffect(() => {
@@ -1620,6 +2069,7 @@ export function App() {
 
   const openShellForProject = useCallback(
     (project: Project, agent: Agent) => {
+      recordProjectUsage(project.id);
       setShellMounted(true);
       setShellLaunchRequest({
         kind: 'agent',
@@ -1633,8 +2083,21 @@ export function App() {
     [navigateTo]
   );
 
+  const openShellFromChat = useCallback(
+    (req: Omit<ShellLaunchRequest, 'nonce'>) => {
+      setShellMounted(true);
+      setShellLaunchRequest({
+        ...req,
+        nonce: Date.now(),
+      });
+      navigateTo('shell', null);
+    },
+    [navigateTo]
+  );
+
   const openChatForProject = useCallback(
     (project: Project) => {
+      recordProjectUsage(project.id);
       setChatProjectLaunchRequest({ project, nonce: Date.now() });
       navigateTo('chat', null);
     },
@@ -1644,15 +2107,19 @@ export function App() {
   const openKanbanForProject = useCallback(
     (project?: Project) => {
       if (project) {
+        recordProjectUsage(project.id);
         setKanbanProjectFilterRequest({ projectId: project.id, nonce: Date.now() });
       }
-      navigateTo('kanban', null);
+      navigateTo('kanban', null, false, undefined, undefined, undefined, undefined, {
+        kanbanWorkspaceId: project ? '' : undefined,
+      });
     },
     [navigateTo]
   );
 
   const openProjectInProjectsView = useCallback(
     (project: Project) => {
+      recordProjectUsage(project.id);
       setProjectsSearchRequest({ query: project.name, nonce: Date.now() });
       navigateTo('projects', null);
     },
@@ -1664,6 +2131,12 @@ export function App() {
     closePalette();
     setUser(null);
     setSelectedTask(null);
+    selectedKanbanTaskIdRef.current = '';
+    setSelectedKanbanTaskId('');
+    kanbanTaskBoardDepthRef.current = 0;
+    kanbanSchedulesOpenRef.current = false;
+    setKanbanSchedulesOpen(false);
+    kanbanSchedulesPushedFromBoardRef.current = false;
     setActiveKanbanSessionId('');
     setChatSelection(null);
     setShellMounted(false);
@@ -1706,7 +2179,7 @@ export function App() {
   const unreadConversationsCount = countUnreadConversations(unreadConversations, sessions, localSessions);
   const totalConversations = sessions.length + localSessions.length;
 
-  const isFixedViewportView = view === 'chat' || view === 'shell' || view === 'workspace';
+  const isFixedViewportView = view === 'chat' || view === 'shell';
   const isChatHistoryVisible = view === 'chat' && isHistorySidebarOpen;
   const showAppBar = (appBarVisible || isOverlayDrawerOpen) && !(view === 'shell' && shellFullscreen);
 
@@ -1744,14 +2217,16 @@ export function App() {
                 if (isWideLandscape) {
                   setDesktopHistoryOpen(true);
                 } else {
-                  setHistoryDrawerOpen(true);
+                  openMobileHistoryDrawer();
                 }
                 return;
               }
               if (isWideLandscape) {
                 setDesktopHistoryOpen((v) => !v);
+              } else if (historyDrawerOpen) {
+                closeMobileHistoryDrawer();
               } else {
-                setHistoryDrawerOpen((v) => !v);
+                openMobileHistoryDrawer();
               }
             }}
             className={`relative inline-flex items-center gap-1.5 px-2 sm:px-2.5 py-1.5 rounded-lg border text-xs transition shrink-0 ${
@@ -1787,7 +2262,7 @@ export function App() {
           <button
             type="button"
             onClick={() => navigateTo('chat', null)}
-            className="flex items-center gap-1.5 font-bold text-white tracking-tight shrink-0"
+            className="hidden sm:flex items-center gap-1.5 font-bold text-white tracking-tight shrink-0"
             title="Vibe Planet Home"
           >
             <div className="w-7 h-7 rounded-lg bg-indigo-600/25 border border-indigo-500/40 flex items-center justify-center text-indigo-400">
@@ -1800,7 +2275,6 @@ export function App() {
             {(
               [
                 ['chat', runningSessionsCount > 0 ? `Chat (${runningSessionsCount})` : 'Chat', MessageSquare],
-                ['workspace', 'Workspace', Sparkles],
                 ['shell', 'Shell', Terminal],
                 ['kanban', 'Kanban', FolderKanban],
                 ['projects', `Projects (${projects.length})`, FolderGit2],
@@ -1858,12 +2332,12 @@ export function App() {
           )}
           <button
             onClick={openPalette}
-            className="inline-flex items-center gap-1.5 px-2 sm:px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-800 text-xs text-slate-400 hover:text-slate-200"
+            className="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-800 text-xs text-slate-400 hover:text-slate-200"
             title="Command Palette (⌘K)"
           >
             <Command className="w-3.5 h-3.5" />
             <span className="hidden xl:inline">Command</span>
-            <kbd className="hidden sm:inline text-[10px] px-1 rounded bg-slate-800">⌘K</kbd>
+            <kbd className="text-[10px] px-1 rounded bg-slate-800">⌘K</kbd>
           </button>
           <NotificationCenter
             notifications={notifications}
@@ -1876,27 +2350,78 @@ export function App() {
             onClearRead={handleClearReadNotifications}
             onOpenSettings={() => navigateTo('settings', null, false, 'notifications')}
           />
-          <button
-            type="button"
-            onClick={() => navigateTo('settings', null, false, settingsTab)}
-            className={`inline-flex items-center gap-1.5 px-2 sm:px-2.5 py-1.5 rounded-lg border text-xs transition ${
-              view === 'settings'
-                ? 'bg-indigo-600 border-indigo-500 text-white font-medium'
-                : 'bg-slate-900 hover:bg-slate-800 border-slate-800 text-slate-300 hover:text-white'
-            }`}
-            title="設定 (アカウント・セキュリティ・MCP・OIDC)"
-          >
-            <Settings className="w-3.5 h-3.5" />
-            <span className="hidden sm:inline">設定</span>
-          </button>
-          <span className="text-xs text-slate-400 hidden xl:inline font-mono">@{user.username}</span>
-          <button
-            onClick={handleLogout}
-            className="p-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-800 text-slate-400 hover:text-rose-300"
-            title="Sign out"
-          >
-            <LogOut className="w-4 h-4" />
-          </button>
+          <div className="relative" ref={appBarMenuRef}>
+            <button
+              type="button"
+              data-testid="appbar-more-menu-btn"
+              aria-label="その他のメニュー"
+              aria-haspopup="menu"
+              aria-expanded={appBarMenuOpen}
+              onClick={() => setAppBarMenuOpen((v) => !v)}
+              className={`inline-flex items-center justify-center p-1.5 rounded-lg border text-xs transition ${
+                appBarMenuOpen || view === 'settings'
+                  ? 'bg-indigo-600/20 border-indigo-500/50 text-indigo-200'
+                  : 'bg-slate-900 hover:bg-slate-800 border-slate-800 text-slate-300 hover:text-white'
+              }`}
+              title="メニュー（設定・その他）"
+            >
+              <MoreVertical className="w-4 h-4" />
+            </button>
+            {appBarMenuOpen && (
+              <div
+                role="menu"
+                data-testid="appbar-more-menu"
+                className="absolute right-0 mt-1.5 w-48 rounded-xl bg-slate-900 border border-slate-700/90 shadow-2xl py-1 z-50"
+              >
+                <div className="px-3 py-1.5 text-[11px] font-mono text-slate-400 border-b border-slate-800 truncate">
+                  @{user.username}
+                </div>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setAppBarMenuOpen(false);
+                    openPalette();
+                  }}
+                  className="sm:hidden w-full flex items-center gap-2 px-3 py-2 text-xs text-slate-200 hover:bg-slate-800 transition text-left"
+                >
+                  <Command className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                  <span>Command Palette</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  data-testid="appbar-settings-btn"
+                  onClick={() => {
+                    setAppBarMenuOpen(false);
+                    navigateTo('settings', null, false, settingsTab);
+                  }}
+                  className={`w-full flex items-center gap-2 px-3 py-2 text-xs transition text-left ${
+                    view === 'settings'
+                      ? 'bg-indigo-600/20 text-indigo-200 font-medium'
+                      : 'text-slate-200 hover:bg-slate-800'
+                  }`}
+                >
+                  <Settings className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                  <span>設定</span>
+                </button>
+                <div className="my-1 border-t border-slate-800" />
+                <button
+                  type="button"
+                  role="menuitem"
+                  data-testid="appbar-logout-btn"
+                  onClick={() => {
+                    setAppBarMenuOpen(false);
+                    void handleLogout();
+                  }}
+                  className="w-full flex items-center gap-2 px-3 py-2 text-xs text-rose-300 hover:bg-rose-950/50 transition text-left"
+                >
+                  <LogOut className="w-3.5 h-3.5 shrink-0" />
+                  <span>ログアウト</span>
+                </button>
+              </div>
+            )}
+          </div>
         </div>
       </header>
 
@@ -1922,35 +2447,59 @@ export function App() {
       {view === 'chat' ? (
         <main className="flex-1 flex flex-col min-h-0 overflow-hidden">
           <ChatPage
-            projects={projects}
+            projects={orderedProjects}
+            projectLastUsedMap={projectLastUsedMap}
             agents={agents}
             workspaces={workspaces}
+            kanbanWorkspaces={kanbanWorkspaces}
+            onKanbanWorkspacesChange={setKanbanWorkspaces}
             tasks={tasks}
             sessions={sessions}
             localSessions={localSessions}
             localLoading={localLoading}
             localErrors={localErrors}
             selection={chatSelection}
-            onSelect={(sel) => navigateTo('chat', sel)}
+            onSelect={openChatSelectionOrWorkspace}
+            subView={chatSubView}
+            onSubViewChange={(sub) => {
+              if (chatSelectionRef.current?.source === 'managed') {
+                navigateTo('chat', chatSelectionRef.current, false, undefined, undefined, undefined, undefined, {
+                  chatSubView: sub,
+                });
+              }
+            }}
             launchProject={chatProjectLaunchRequest}
             onConsumeLaunchProject={() => setChatProjectLaunchRequest(null)}
+            launchWorkspace={chatWorkspaceLaunchRequest}
+            onConsumeLaunchWorkspace={() => setChatWorkspaceLaunchRequest(null)}
             sidebarOpen={isHistorySidebarOpen}
             sidebarDocked={isWideLandscape}
             onSidebarOpenChange={handleHistorySidebarOpenChange}
             onScrollDirection={handleChatScrollDirection}
             onGoBack={() => {
-              if (typeof window !== 'undefined' && window.history.length > 1) {
+              if (typeof window !== 'undefined' && appHistoryIndexRef.current > 0) {
                 window.history.back();
               } else {
-                navigateTo('chat', null);
+                navigateTo('chat', null, true);
               }
             }}
             onRefreshAll={loadData}
             onRefreshLocal={loadLocalHistory}
             onOpenTask={(t) => {
-              setSelectedTask(t);
-              navigateTo('kanban', null);
+              handleSelectKanbanTask(t);
             }}
+            onOpenKanban={(wsId, task) => {
+              selectedKanbanWorkspaceIdRef.current = wsId;
+              setSelectedKanbanWorkspaceId(wsId);
+              if (task) {
+                handleSelectKanbanTask(task);
+              } else {
+                navigateTo('kanban', null, false, undefined, undefined, undefined, undefined, {
+                  kanbanWorkspaceId: wsId || undefined,
+                });
+              }
+            }}
+            onOpenShellTab={openShellFromChat}
             onNavigateAgents={() => navigateTo('agents', null)}
             onOpenReviewSettings={() => navigateTo('settings', null, false, 'review')}
             onOpenWorktreeSettings={() => navigateTo('settings', null, false, 'worktree')}
@@ -1962,34 +2511,11 @@ export function App() {
             onMarkAllRead={handleMarkAllRead}
           />
         </main>
-      ) : view === 'workspace' ? (
-        <main className="flex-1 flex flex-col min-h-0 overflow-hidden">
-          <WorkspaceAutopilotPage
-            projects={projects}
-            agents={agents}
-            tasks={tasks}
-            sessions={sessions}
-            kanbanWorkspaces={kanbanWorkspaces}
-            selectedWorkspaceId={selectedKanbanWorkspaceId}
-            onSelectWorkspace={setSelectedKanbanWorkspaceId}
-            onKanbanWorkspacesChange={setKanbanWorkspaces}
-            onRefresh={loadData}
-            onOpenKanban={(wsId, task) => {
-              setSelectedKanbanWorkspaceId(wsId);
-              if (task) setSelectedTask(task);
-              navigateTo('kanban', null);
-            }}
-            onOpenChatSession={(sid) => navigateTo('chat', { source: 'managed', id: sid })}
-            onOpenModelSettings={() => navigateTo('settings', null, false, 'models')}
-            liveEvents={liveEvents}
-            syncGeneration={syncGeneration}
-          />
-        </main>
       ) : view !== 'shell' ? (
         <main className="flex-1 max-w-[1600px] w-full mx-auto p-3 sm:p-4 md:p-6">
           {view === 'kanban' && (
             <KanbanPage
-              projects={projects}
+              projects={orderedProjects}
               agents={agents}
               tasks={tasks}
               workspaces={workspaces}
@@ -1997,16 +2523,30 @@ export function App() {
               kanbanWorkspaces={kanbanWorkspaces}
               onKanbanWorkspacesChange={setKanbanWorkspaces}
               selectedKanbanWorkspaceId={selectedKanbanWorkspaceId}
-              onSelectKanbanWorkspace={setSelectedKanbanWorkspaceId}
+              onSelectKanbanWorkspace={handleSelectKanbanWorkspace}
+              scheduleDrawerOpen={kanbanSchedulesOpen}
+              onScheduleDrawerOpenChange={handleScheduleDrawerOpenChange}
               initialProjectFilterRequest={kanbanProjectFilterRequest}
               onConsumeInitialProjectFilter={() => setKanbanProjectFilterRequest(null)}
               selectedTask={selectedTask}
-              onSelectTask={setSelectedTask}
+              onSelectTask={handleSelectKanbanTask}
               onViewingSessionChange={setActiveKanbanSessionId}
               onRefresh={loadData}
               onOpenWorkspaceChat={(wsId) => {
                 setSelectedKanbanWorkspaceId(wsId);
-                navigateTo('workspace', null);
+                const ws = kanbanWorkspaces.find((w) => w.id === wsId);
+                const existingSid =
+                  ws?.chat_session_id ||
+                  sessions.find((s) => s.kanban_workspace_id === wsId && s.session_role === 'workspace_chat')?.id;
+                if (existingSid) {
+                  navigateTo('chat', { source: 'managed', id: existingSid });
+                } else {
+                  setChatWorkspaceLaunchRequest({ workspaceId: wsId, nonce: Date.now() });
+                  navigateTo('chat', null);
+                }
+              }}
+              onOpenChatSession={(sessionId) => {
+                navigateTo('chat', { source: 'managed', id: sessionId });
               }}
               onOpenModelSettings={() => navigateTo('settings', null, false, 'models')}
               liveEvents={liveEvents}
@@ -2015,7 +2555,8 @@ export function App() {
           )}
           {view === 'projects' && (
             <ProjectsPage
-              projects={projects}
+              projects={orderedProjects}
+              lastUsedAtById={projectLastUsedMap}
               agents={agents}
               tasks={tasks}
               workspaces={workspaces}
@@ -2079,14 +2620,14 @@ export function App() {
             navigateTo(v as View, null);
           }
         }}
-        projects={projects}
+        projects={orderedProjects}
         onSelectProject={openProjectInProjectsView}
         tasks={tasks}
-        onSelectTask={(t) => setSelectedTask(t)}
+        onSelectTask={handleSelectKanbanTask}
         sessions={sessions}
         localSessions={localSessions}
         unreadConversations={unreadConversations}
-        onSelectChat={(sel) => navigateTo('chat', sel)}
+        onSelectChat={openChatSelectionOrWorkspace}
       />
     </div>
   );

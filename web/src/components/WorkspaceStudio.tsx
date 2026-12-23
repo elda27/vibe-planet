@@ -1,27 +1,38 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
+  Copy,
   FileCode2,
+  Folder,
+  FolderOpen,
   GitBranch,
   GitCommit,
   KeyRound,
   ListPlus,
+  Loader2,
   LogIn,
   MessageSquarePlus,
   Play,
   RefreshCw,
   Save,
+  Search,
   Send,
   ShieldAlert,
   Sparkles,
   Square,
   Terminal as TerminalIcon,
+  X,
   XCircle,
 } from 'lucide-react';
 import {
   AgentCommandsResponse,
   AgentSession,
   AutocompleteTrigger,
+  BrowseDirEntry,
+  BrowseDirResult,
   FileEntry,
   GitDiffResult,
   GitGenerateCommitMessageResult,
@@ -29,6 +40,7 @@ import {
   LiveEvent,
   ProviderCommand,
   ReviewComment,
+  SearchFilesResponse,
   SessionEvent,
   TerminalSession,
   Workspace,
@@ -66,11 +78,59 @@ import {
 import { isProviderAuthErrorText, providerDisplayName, supportsProviderLogin } from '../utils/providerAuth';
 import { mergeSessionEvents } from '../utils/sessionEvents';
 
+function normalizeSlashPath(p: string): string {
+  const s = p.replace(/\\/g, '/').replace(/\/+$/, '');
+  return s || '/';
+}
+
+function toWorkspaceRelPath(rootPath: string, fullPath: string): string {
+  const root = normalizeSlashPath(rootPath);
+  const full = normalizeSlashPath(fullPath);
+  if (root === '/') return full.replace(/^\/+/, '');
+  if (full === root) return '';
+  if (full.startsWith(root + '/')) return full.slice(root.length + 1);
+  return full;
+}
+
+function normalizeGitStatusPath(rawPath: string): string {
+  const trimmed = rawPath.trim();
+  const arrowIdx = trimmed.lastIndexOf(' -> ');
+  const candidate = arrowIdx >= 0 ? trimmed.slice(arrowIdx + 4).trim() : trimmed;
+  return candidate.replace(/^"|"$/g, '').replace(/\\/g, '/').replace(/\/+$/, '');
+}
+
+function gitStatusBadgeInfo(status: string): { label: string; className: string } {
+  const code = (status || 'M').trim();
+  if (code === '??' || code === 'A') {
+    return {
+      label: code === '??' ? 'U' : 'A',
+      className: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/35',
+    };
+  }
+  if (code.includes('D')) {
+    return {
+      label: 'D',
+      className: 'bg-rose-500/20 text-rose-300 border-rose-500/35',
+    };
+  }
+  if (code.includes('R')) {
+    return {
+      label: 'R',
+      className: 'bg-sky-500/20 text-sky-300 border-sky-500/35',
+    };
+  }
+  return {
+    label: code || 'M',
+    className: 'bg-amber-500/20 text-amber-300 border-amber-500/35',
+  };
+}
+
 interface Props {
   workspace: Workspace;
   taskId?: string;
   initialSessionId?: string;
   initialTab?: 'timeline' | 'diff' | 'terminal' | 'files';
+  requestedTab?: { tab: 'timeline' | 'diff' | 'terminal' | 'files'; nonce: number };
   liveEvents: LiveEvent[];
   syncGeneration?: number;
   onActiveSessionChange?: (sessionId: string) => void;
@@ -81,11 +141,17 @@ export function WorkspaceStudio({
   taskId,
   initialSessionId,
   initialTab,
+  requestedTab,
   liveEvents,
   syncGeneration,
   onActiveSessionChange,
 }: Props) {
   const [tab, setTab] = useState<'timeline' | 'diff' | 'terminal' | 'files'>(initialTab || 'timeline');
+  useEffect(() => {
+    if (requestedTab?.tab) {
+      setTab(requestedTab.tab);
+    }
+  }, [requestedTab?.tab, requestedTab?.nonce]);
   const [sessions, setSessions] = useState<AgentSession[]>([]);
   const [activeSessionId, setActiveSessionId] = useState<string>(initialSessionId || '');
   const activeSessionIdRef = useRef<string>(activeSessionId);
@@ -143,11 +209,37 @@ export function WorkspaceStudio({
   const [generatingCommitMsg, setGeneratingCommitMsg] = useState(false);
   const [commitPush, setCommitPush] = useState(false);
 
+  // Header path expand state
+  const [pathExpanded, setPathExpanded] = useState(false);
+  const [pathCopied, setPathCopied] = useState(false);
+
   // Files state
   const [files, setFiles] = useState<FileEntry[]>([]);
+  const [fileViewMode, setFileViewMode] = useState<'all' | 'changed'>('all');
+  const [fileSearch, setFileSearch] = useState('');
+  const [fileSearchResults, setFileSearchResults] = useState<FileEntry[] | null>(null);
+  const [fileSearchLoading, setFileSearchLoading] = useState(false);
+  const [fsRootPath, setFsRootPath] = useState('');
+  const [fsRootEntries, setFsRootEntries] = useState<BrowseDirEntry[] | null>(null);
+  const [fsExpandedDirs, setFsExpandedDirs] = useState<Record<string, boolean>>({});
+  const [fsDirChildren, setFsDirChildren] = useState<Record<string, BrowseDirEntry[]>>({});
+  const [fsDirLoading, setFsDirLoading] = useState<Record<string, boolean>>({});
+  const [filesLoading, setFilesLoading] = useState(false);
   const [selectedFile, setSelectedFile] = useState('');
   const [fileContent, setFileContent] = useState('');
   const [fileDirty, setFileDirty] = useState(false);
+
+  useEffect(() => {
+    setPathExpanded(false);
+    setPathCopied(false);
+    setFsRootPath('');
+    setFsRootEntries(null);
+    setFsExpandedDirs({});
+    setFsDirChildren({});
+    setFsDirLoading({});
+    setFileSearch('');
+    setFileSearchResults(null);
+  }, [workspace.id]);
 
   // Persistent workspace terminal state (stays mounted once opened, reattaches across reloads)
   const [terminalMounted, setTerminalMounted] = useState(initialTab === 'terminal');
@@ -250,13 +342,161 @@ export function WorkspaceStudio({
   }, [workspace.id]);
 
   const loadFiles = useCallback(async () => {
+    setFilesLoading(true);
     try {
-      const res = await apiFetch<{ files: FileEntry[] }>(`/api/v1/workspaces/${workspace.id}/files`);
-      setFiles(res.files || []);
+      // Fetch git status & diff alongside file tree so "全体" and "変更中" are both up to date
+      const gitPromise = Promise.all([
+        apiFetch<GitStatusResult>(`/api/v1/workspaces/${workspace.id}/git/status`).catch(() => null),
+        apiFetch<GitDiffResult>(`/api/v1/workspaces/${workspace.id}/git/diff`).catch(() => null),
+      ]);
+
+      let loadedViaFs = false;
+      if (workspace.agent_id && workspace.worktree_path) {
+        try {
+          const qs = new URLSearchParams({ path: workspace.worktree_path });
+          const fsRes = await apiFetch<BrowseDirResult>(
+            `/api/v1/agents/${workspace.agent_id}/fs/list?${qs.toString()}`
+          );
+          if (fsRes && fsRes.exists !== false && Array.isArray(fsRes.entries)) {
+            const filtered = fsRes.entries.filter((e) => e.name !== '.git');
+            setFsRootPath(fsRes.path || workspace.worktree_path);
+            setFsRootEntries(filtered);
+            setFsDirChildren({});
+            setFsExpandedDirs({});
+            loadedViaFs = true;
+          }
+        } catch {
+          // Fall back to /api/v1/workspaces/:id/files
+        }
+      }
+
+      if (!loadedViaFs) {
+        const res = await apiFetch<{ files: FileEntry[] }>(`/api/v1/workspaces/${workspace.id}/files`);
+        setFsRootEntries(null);
+        setFiles(res.files || []);
+      }
+
+      const [gs, d] = await gitPromise;
+      if (gs) setGitStatus(gs);
+      if (d) setDiff(d);
     } catch (e: any) {
       setNotice(e.message);
+    } finally {
+      setFilesLoading(false);
     }
-  }, [workspace.id]);
+  }, [workspace.id, workspace.agent_id, workspace.worktree_path]);
+
+  const toggleFsDir = useCallback(
+    async (dirPath: string) => {
+      const nextExpanded = !fsExpandedDirs[dirPath];
+      setFsExpandedDirs((prev) => ({ ...prev, [dirPath]: nextExpanded }));
+      if (!nextExpanded || fsDirChildren[dirPath] || !workspace.agent_id) return;
+      setFsDirLoading((prev) => ({ ...prev, [dirPath]: true }));
+      try {
+        const qs = new URLSearchParams({ path: dirPath });
+        const res = await apiFetch<BrowseDirResult>(
+          `/api/v1/agents/${workspace.agent_id}/fs/list?${qs.toString()}`
+        );
+        const filtered = (res.entries || []).filter((e) => e.name !== '.git');
+        setFsDirChildren((prev) => ({ ...prev, [dirPath]: filtered }));
+      } catch (e: any) {
+        setNotice(e.message);
+      } finally {
+        setFsDirLoading((prev) => ({ ...prev, [dirPath]: false }));
+      }
+    },
+    [fsExpandedDirs, fsDirChildren, workspace.agent_id]
+  );
+
+  // Debounced workspace file search when in "all" mode with lazy fs/list tree
+  useEffect(() => {
+    if (tab !== 'files' || fileViewMode !== 'all') return;
+    const q = fileSearch.trim();
+    if (!q) {
+      setFileSearchResults(null);
+      setFileSearchLoading(false);
+      return;
+    }
+    if (fsRootEntries === null || !workspace.agent_id || !workspace.worktree_path) {
+      setFileSearchResults(null);
+      setFileSearchLoading(false);
+      return;
+    }
+    let cancelled = false;
+    setFileSearchLoading(true);
+    const timer = window.setTimeout(async () => {
+      try {
+        const qs = new URLSearchParams({
+          work_dir: fsRootPath || workspace.worktree_path,
+          q,
+          limit: '100',
+        });
+        const res = await apiFetch<SearchFilesResponse>(
+          `/api/v1/agents/${workspace.agent_id}/files?${qs.toString()}`
+        );
+        if (!cancelled) {
+          setFileSearchResults((res.entries || []).filter((f) => !f.is_dir));
+        }
+      } catch {
+        if (!cancelled) {
+          setFileSearchResults([]);
+        }
+      } finally {
+        if (!cancelled) {
+          setFileSearchLoading(false);
+        }
+      }
+    }, 180);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [tab, fileViewMode, fileSearch, fsRootEntries, fsRootPath, workspace.agent_id, workspace.worktree_path]);
+
+  const changedFiles = useMemo(() => {
+    const map = new Map<string, { path: string; status: string; additions?: number; deletions?: number }>();
+    for (const f of gitStatus?.files || []) {
+      const p = normalizeGitStatusPath(f.path);
+      if (!p) continue;
+      map.set(p, { path: p, status: (f.status || 'M').trim() });
+    }
+    for (const df of diff?.files || []) {
+      const p = normalizeGitStatusPath(df.path);
+      if (!p) continue;
+      const existing = map.get(p);
+      if (existing) {
+        existing.additions = df.additions;
+        existing.deletions = df.deletions;
+      } else {
+        map.set(p, {
+          path: p,
+          status: 'M',
+          additions: df.additions,
+          deletions: df.deletions,
+        });
+      }
+    }
+    return Array.from(map.values()).sort((a, b) => a.path.localeCompare(b.path));
+  }, [gitStatus, diff]);
+
+  const changedStatusByPath = useMemo(() => {
+    const map = new Map<string, { status: string; additions?: number; deletions?: number }>();
+    for (const cf of changedFiles) {
+      map.set(cf.path, cf);
+    }
+    return map;
+  }, [changedFiles]);
+
+  const changedAncestorDirs = useMemo(() => {
+    const dirs = new Set<string>();
+    for (const cf of changedFiles) {
+      const parts = cf.path.split('/');
+      for (let i = 1; i < parts.length; i++) {
+        dirs.add(parts.slice(0, i).join('/'));
+      }
+    }
+    return dirs;
+  }, [changedFiles]);
 
   useEffect(() => {
     if (initialTab) setTab(initialTab);
@@ -889,38 +1129,189 @@ export function WorkspaceStudio({
     return out;
   }, [events]);
 
-  return (
-    <div className="flex flex-col h-full gap-3">
-      {/* Header bar */}
-      <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-800">
-        <div className="flex items-center gap-2 text-xs">
-          <span className="inline-flex items-center gap-1 px-2 py-1 rounded bg-indigo-500/15 text-indigo-300 font-mono">
-            <GitBranch className="w-3.5 h-3.5" /> {workspace.branch}
-          </span>
-          <span className="text-slate-500 font-mono truncate max-w-[260px]" title={workspace.worktree_path}>
-            {workspace.worktree_path}
-          </span>
-        </div>
-        <div className="flex items-center gap-1 bg-slate-900 p-1 rounded-lg border border-slate-800 text-xs">
-          {(
-            [
-              ['timeline', 'Timeline', Play],
-              ['diff', `Diff${openCommentsCount ? ` (${openCommentsCount})` : ''}`, GitCommit],
-              ['terminal', 'Terminal', TerminalIcon],
-              ['files', 'Files', FileCode2],
-            ] as const
-          ).map(([id, label, Icon]) => (
+  const renderBrowseEntries = (entries: BrowseDirEntry[], depth: number) => {
+    const effectiveRoot = fsRootPath || workspace.worktree_path;
+    return entries.map((entry) => {
+      const relPath = toWorkspaceRelPath(effectiveRoot, entry.path) || entry.name;
+      if (entry.is_dir) {
+        const isExpanded = Boolean(fsExpandedDirs[entry.path]);
+        const isLoadingDir = Boolean(fsDirLoading[entry.path]);
+        const children = fsDirChildren[entry.path];
+        const hasChangedDescendant = changedAncestorDirs.has(relPath);
+        return (
+          <div key={entry.path}>
             <button
-              key={id}
-              onClick={() => setTab(id)}
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md transition ${
-                tab === id ? 'bg-indigo-600 text-white font-medium' : 'text-slate-400 hover:text-slate-200'
-              }`}
+              type="button"
+              data-testid={`workspace-file-entry-${relPath}`}
+              onClick={() => void toggleFsDir(entry.path)}
+              style={{ paddingLeft: `${6 + depth * 12}px` }}
+              className="w-full flex items-center gap-1.5 pr-2 py-1 rounded text-xs text-slate-300 hover:bg-slate-900 transition text-left"
+              title={relPath}
             >
-              <Icon className="w-3.5 h-3.5" /> {label}
+              {isLoadingDir ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin text-indigo-400 shrink-0" />
+              ) : isExpanded ? (
+                <ChevronDown className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+              ) : (
+                <ChevronRight className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+              )}
+              {isExpanded ? (
+                <FolderOpen className="w-3.5 h-3.5 text-amber-400/90 shrink-0" />
+              ) : (
+                <Folder className="w-3.5 h-3.5 text-amber-400/80 shrink-0" />
+              )}
+              <span className="truncate font-mono">{entry.name}</span>
+              {hasChangedDescendant && (
+                <span
+                  className="ml-auto w-1.5 h-1.5 rounded-full bg-amber-400 shrink-0"
+                  title="変更中のファイルを含みます"
+                />
+              )}
             </button>
-          ))}
+            {isExpanded && children && (
+              <div>
+                {children.length === 0 ? (
+                  <div
+                    style={{ paddingLeft: `${24 + depth * 12}px` }}
+                    className="py-1 pr-2 text-[11px] text-slate-500 italic"
+                  >
+                    (空のフォルダ)
+                  </div>
+                ) : (
+                  renderBrowseEntries(children, depth + 1)
+                )}
+              </div>
+            )}
+          </div>
+        );
+      }
+
+      const change = changedStatusByPath.get(relPath);
+      const badge = change ? gitStatusBadgeInfo(change.status) : null;
+      return (
+        <button
+          key={entry.path}
+          type="button"
+          data-testid={`workspace-file-entry-${relPath}`}
+          onClick={() => handleOpenFile(relPath)}
+          style={{ paddingLeft: `${20 + depth * 12}px` }}
+          className={`w-full flex items-center gap-1.5 pr-2 py-1 rounded text-xs font-mono transition text-left ${
+            selectedFile === relPath
+              ? 'bg-indigo-600/30 text-indigo-200'
+              : 'text-slate-300 hover:bg-slate-900'
+          }`}
+          title={relPath}
+        >
+          <FileCode2 className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+          <span className="truncate flex-1 min-w-0">{entry.name}</span>
+          {badge && (
+            <span
+              className={`px-1 py-0.2 rounded border text-[10px] font-mono leading-tight shrink-0 ${badge.className}`}
+            >
+              {badge.label}
+            </span>
+          )}
+        </button>
+      );
+    });
+  };
+
+  const filteredChangedFiles = useMemo(() => {
+    const q = fileSearch.trim().toLowerCase();
+    if (!q) return changedFiles;
+    return changedFiles.filter((f) => f.path.toLowerCase().includes(q));
+  }, [changedFiles, fileSearch]);
+
+  const filteredFallbackFiles = useMemo(() => {
+    const onlyFiles = files.filter((f) => !f.is_dir);
+    const q = fileSearch.trim().toLowerCase();
+    if (!q) return onlyFiles;
+    return onlyFiles.filter((f) => f.path.toLowerCase().includes(q));
+  }, [files, fileSearch]);
+
+  return (
+    <div className="flex flex-col h-full min-w-0 gap-3">
+      {/* Header bar */}
+      <div className="flex flex-col gap-2 pb-2 border-b border-slate-800 shrink-0 min-w-0">
+        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 min-w-0">
+          <div className="flex items-center gap-2 text-xs min-w-0 w-full sm:w-auto sm:flex-1">
+            <span className="inline-flex items-center gap-1 px-2 py-1 rounded bg-indigo-500/15 text-indigo-300 font-mono shrink-0">
+              <GitBranch className="w-3.5 h-3.5 shrink-0" /> {workspace.branch}
+            </span>
+            <button
+              type="button"
+              data-testid="workspace-path-toggle"
+              aria-expanded={pathExpanded}
+              onClick={() => setPathExpanded((v) => !v)}
+              className="inline-flex items-center gap-1 min-w-0 flex-1 text-left text-slate-400 hover:text-slate-200 font-mono rounded px-1.5 py-1 hover:bg-slate-900/80 transition"
+              title={workspace.worktree_path}
+            >
+              <span className="truncate">{workspace.worktree_path}</span>
+              {pathExpanded ? (
+                <ChevronDown className="w-3.5 h-3.5 shrink-0 text-slate-500" />
+              ) : (
+                <ChevronRight className="w-3.5 h-3.5 shrink-0 text-slate-500" />
+              )}
+            </button>
+          </div>
+          <div className="flex items-center gap-1 bg-slate-900 p-1 rounded-lg border border-slate-800 text-xs max-w-full overflow-x-auto shrink-0 self-start sm:self-auto">
+            {(
+              [
+                ['timeline', 'Timeline', Play],
+                ['diff', `Diff${openCommentsCount ? ` (${openCommentsCount})` : ''}`, GitCommit],
+                ['terminal', 'Terminal', TerminalIcon],
+                ['files', 'Files', FileCode2],
+              ] as const
+            ).map(([id, label, Icon]) => (
+              <button
+                key={id}
+                onClick={() => setTab(id)}
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md transition whitespace-nowrap shrink-0 ${
+                  tab === id ? 'bg-indigo-600 text-white font-medium' : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                <Icon className="w-3.5 h-3.5" /> {label}
+              </button>
+            ))}
+          </div>
         </div>
+        {pathExpanded && (
+          <div
+            data-testid="workspace-path-full"
+            className="flex items-start justify-between gap-2 px-2.5 py-2 rounded-lg bg-slate-900/90 border border-slate-800 text-xs"
+          >
+            <span className="font-mono text-slate-200 break-all select-all min-w-0 flex-1">
+              {workspace.worktree_path}
+            </span>
+            <div className="flex items-center gap-1 shrink-0">
+              <button
+                type="button"
+                onClick={async () => {
+                  try {
+                    await navigator.clipboard.writeText(workspace.worktree_path);
+                    setPathCopied(true);
+                    window.setTimeout(() => setPathCopied(false), 1500);
+                  } catch {
+                    // ignore clipboard error
+                  }
+                }}
+                className="inline-flex items-center gap-1 px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 text-[11px]"
+                title="パスをコピー"
+              >
+                {pathCopied ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
+                <span>{pathCopied ? 'Copied' : 'Copy'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setPathExpanded(false)}
+                className="p-1 rounded text-slate-400 hover:text-white hover:bg-slate-800"
+                aria-label="パス表示を閉じる"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+        )}
       </div>
 
       {notice && (
@@ -1358,40 +1749,227 @@ export function WorkspaceStudio({
 
       {/* TAB 4: WORKSPACE FILE EXPLORER & EDITOR */}
       {tab === 'files' && (
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-3 flex-1 min-h-[340px]">
-          <div className="bg-slate-950 border border-slate-800 rounded-lg p-2 overflow-y-auto max-h-[420px]">
-            <div className="flex items-center justify-between mb-2 px-1">
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-3 flex-1 min-h-0 overflow-y-auto md:overflow-hidden">
+          <div className="flex flex-col bg-slate-950 border border-slate-800 rounded-lg p-2 min-h-[200px] max-h-[340px] md:max-h-none md:min-h-0">
+            <div className="flex items-center justify-between gap-2 mb-2 px-1 shrink-0">
               <span className="text-xs font-semibold text-slate-400">Workspace Files</span>
-              <button onClick={loadFiles} className="text-slate-400 hover:text-white">
-                <RefreshCw className="w-3.5 h-3.5" />
+              <button
+                type="button"
+                onClick={loadFiles}
+                disabled={filesLoading}
+                className="text-slate-400 hover:text-white disabled:opacity-50"
+                title="ファイル一覧を更新"
+                aria-label="ファイル一覧を更新"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${filesLoading ? 'animate-spin text-indigo-400' : ''}`} />
               </button>
             </div>
-            <div className="space-y-0.5">
-              {files
-                .filter((f) => !f.is_dir)
-                .map((f) => (
-                  <button
-                    key={f.path}
-                    onClick={() => handleOpenFile(f.path)}
-                    className={`w-full text-left px-2 py-1 rounded text-xs font-mono truncate ${
-                      selectedFile === f.path
-                        ? 'bg-indigo-600/30 text-indigo-200'
-                        : 'text-slate-300 hover:bg-slate-900'
-                    }`}
-                  >
-                    {f.path}
-                  </button>
-                ))}
+            {/* All / Changed mode toggle */}
+            <div className="grid grid-cols-2 gap-1 p-0.5 mb-2 rounded-md bg-slate-900 border border-slate-800 text-xs shrink-0">
+              <button
+                type="button"
+                data-testid="workspace-files-mode-all"
+                onClick={() => setFileViewMode('all')}
+                className={`px-2 py-1 rounded transition font-medium ${
+                  fileViewMode === 'all'
+                    ? 'bg-indigo-600 text-white'
+                    : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                全体
+              </button>
+              <button
+                type="button"
+                data-testid="workspace-files-mode-changed"
+                onClick={() => setFileViewMode('changed')}
+                className={`inline-flex items-center justify-center gap-1.5 px-2 py-1 rounded transition font-medium ${
+                  fileViewMode === 'changed'
+                    ? 'bg-indigo-600 text-white'
+                    : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                <span>変更中</span>
+                <span
+                  className={`px-1.5 py-0.2 rounded-full text-[10px] font-mono ${
+                    fileViewMode === 'changed'
+                      ? 'bg-indigo-500/50 text-white'
+                      : changedFiles.length > 0
+                        ? 'bg-amber-500/20 text-amber-300'
+                        : 'bg-slate-800 text-slate-400'
+                  }`}
+                >
+                  {changedFiles.length}
+                </span>
+              </button>
+            </div>
+            {/* Quick search */}
+            <div className="relative mb-2 shrink-0">
+              <Search className="w-3.5 h-3.5 text-slate-500 absolute left-2 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                type="text"
+                value={fileSearch}
+                onChange={(e) => setFileSearch(e.target.value)}
+                placeholder={fileViewMode === 'changed' ? '変更ファイルを絞り込み...' : 'ファイル検索...'}
+                className="w-full pl-7 pr-6 py-1 rounded bg-slate-900 border border-slate-800 text-xs text-slate-200 placeholder:text-slate-500 focus:outline-none focus:border-indigo-500/60"
+              />
+              {fileSearch && (
+                <button
+                  type="button"
+                  onClick={() => setFileSearch('')}
+                  className="absolute right-1.5 top-1/2 -translate-y-1/2 text-slate-500 hover:text-slate-200"
+                  aria-label="検索をクリア"
+                >
+                  <X className="w-3 h-3" />
+                </button>
+              )}
+            </div>
+            <div className="flex-1 min-h-0 overflow-y-auto space-y-0.5">
+              {fileViewMode === 'changed' ? (
+                filteredChangedFiles.length === 0 ? (
+                  <div className="text-center text-slate-500 text-xs py-6">
+                    {fileSearch.trim() ? '一致する変更ファイルがありません' : '変更中のファイルはありません'}
+                  </div>
+                ) : (
+                  filteredChangedFiles.map((cf) => {
+                    const badge = gitStatusBadgeInfo(cf.status);
+                    const isDeleted = cf.status.includes('D');
+                    return (
+                      <button
+                        key={cf.path}
+                        type="button"
+                        data-testid={`workspace-changed-entry-${cf.path}`}
+                        onClick={() => {
+                          if (isDeleted) {
+                            setNotice(`${cf.path} は削除されています`);
+                            return;
+                          }
+                          handleOpenFile(cf.path);
+                        }}
+                        className={`w-full flex items-center gap-1.5 px-2 py-1 rounded text-xs font-mono transition text-left ${
+                          selectedFile === cf.path
+                            ? 'bg-indigo-600/30 text-indigo-200'
+                            : 'text-slate-300 hover:bg-slate-900'
+                        }`}
+                        title={cf.path}
+                      >
+                        <span
+                          className={`px-1 py-0.2 rounded border text-[10px] font-mono leading-tight shrink-0 ${badge.className}`}
+                        >
+                          {badge.label}
+                        </span>
+                        <span className={`truncate flex-1 min-w-0 ${isDeleted ? 'line-through text-slate-500' : ''}`}>
+                          {cf.path}
+                        </span>
+                        {(cf.additions !== undefined || cf.deletions !== undefined) && (
+                          <span className="text-[10px] shrink-0 tabular-nums">
+                            {cf.additions ? <span className="text-emerald-400">+{cf.additions}</span> : null}
+                            {cf.deletions ? <span className="text-rose-400 ml-1">-{cf.deletions}</span> : null}
+                          </span>
+                        )}
+                      </button>
+                    );
+                  })
+                )
+              ) : fileSearch.trim() && fsRootEntries !== null ? (
+                fileSearchLoading ? (
+                  <div className="flex items-center justify-center gap-1.5 py-6 text-xs text-slate-500">
+                    <Loader2 className="w-3.5 h-3.5 animate-spin text-indigo-400" />
+                    <span>検索中...</span>
+                  </div>
+                ) : !fileSearchResults || fileSearchResults.length === 0 ? (
+                  <div className="text-center text-slate-500 text-xs py-6">一致するファイルがありません</div>
+                ) : (
+                  fileSearchResults.map((f) => {
+                    const change = changedStatusByPath.get(f.path);
+                    const badge = change ? gitStatusBadgeInfo(change.status) : null;
+                    return (
+                      <button
+                        key={f.path}
+                        type="button"
+                        data-testid={`workspace-file-entry-${f.path}`}
+                        onClick={() => handleOpenFile(f.path)}
+                        className={`w-full flex items-center gap-1.5 px-2 py-1 rounded text-xs font-mono transition text-left ${
+                          selectedFile === f.path
+                            ? 'bg-indigo-600/30 text-indigo-200'
+                            : 'text-slate-300 hover:bg-slate-900'
+                        }`}
+                        title={f.path}
+                      >
+                        <FileCode2 className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                        <span className="truncate flex-1 min-w-0">{f.path}</span>
+                        {badge && (
+                          <span
+                            className={`px-1 py-0.2 rounded border text-[10px] font-mono leading-tight shrink-0 ${badge.className}`}
+                          >
+                            {badge.label}
+                          </span>
+                        )}
+                      </button>
+                    );
+                  })
+                )
+              ) : fsRootEntries !== null ? (
+                fsRootEntries.length === 0 ? (
+                  <div className="text-center text-slate-500 text-xs py-6">ファイルがありません</div>
+                ) : (
+                  renderBrowseEntries(fsRootEntries, 0)
+                )
+              ) : filteredFallbackFiles.length === 0 ? (
+                <div className="text-center text-slate-500 text-xs py-6">
+                  {filesLoading ? '読み込み中...' : 'ファイルがありません'}
+                </div>
+              ) : (
+                filteredFallbackFiles.map((f) => {
+                  const change = changedStatusByPath.get(f.path);
+                  const badge = change ? gitStatusBadgeInfo(change.status) : null;
+                  return (
+                    <button
+                      key={f.path}
+                      type="button"
+                      data-testid={`workspace-file-entry-${f.path}`}
+                      onClick={() => handleOpenFile(f.path)}
+                      className={`w-full flex items-center gap-1.5 px-2 py-1 rounded text-xs font-mono transition text-left ${
+                        selectedFile === f.path
+                          ? 'bg-indigo-600/30 text-indigo-200'
+                          : 'text-slate-300 hover:bg-slate-900'
+                      }`}
+                      title={f.path}
+                    >
+                      <FileCode2 className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                      <span className="truncate flex-1 min-w-0">{f.path}</span>
+                      {badge && (
+                        <span
+                          className={`px-1 py-0.2 rounded border text-[10px] font-mono leading-tight shrink-0 ${badge.className}`}
+                        >
+                          {badge.label}
+                        </span>
+                      )}
+                    </button>
+                  );
+                })
+              )}
             </div>
           </div>
-          <div className="md:col-span-2 flex flex-col bg-slate-950 border border-slate-800 rounded-lg overflow-hidden">
-            <div className="flex items-center justify-between px-3 py-1.5 bg-slate-900 border-b border-slate-800 text-xs">
-              <span className="font-mono text-slate-300">{selectedFile || 'Select a file to view or edit'}</span>
+          <div className="md:col-span-2 flex flex-col bg-slate-950 border border-slate-800 rounded-lg overflow-hidden min-h-[260px] md:min-h-0">
+            <div className="flex items-center justify-between gap-2 px-3 py-1.5 bg-slate-900 border-b border-slate-800 text-xs shrink-0">
+              <div className="flex items-center gap-1.5 min-w-0">
+                <span className="font-mono text-slate-300 truncate" title={selectedFile || undefined}>
+                  {selectedFile || 'Select a file to view or edit'}
+                </span>
+                {selectedFile && changedStatusByPath.has(selectedFile) && (() => {
+                  const badge = gitStatusBadgeInfo(changedStatusByPath.get(selectedFile)!.status);
+                  return (
+                    <span className={`px-1 py-0.2 rounded border text-[10px] font-mono leading-tight shrink-0 ${badge.className}`}>
+                      {badge.label}
+                    </span>
+                  );
+                })()}
+              </div>
               {selectedFile && (
                 <button
                   onClick={handleSaveFile}
                   disabled={busy || !fileDirty}
-                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 text-white"
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 text-white shrink-0"
                 >
                   <Save className="w-3.5 h-3.5" /> Save
                 </button>
@@ -1405,7 +1983,7 @@ export function WorkspaceStudio({
               }}
               disabled={!selectedFile}
               spellCheck={false}
-              className="flex-1 min-h-[300px] p-3 bg-transparent text-xs font-mono text-slate-200 focus:outline-none resize-none"
+              className="flex-1 min-h-[240px] p-3 bg-transparent text-xs font-mono text-slate-200 focus:outline-none resize-none"
             />
           </div>
         </div>

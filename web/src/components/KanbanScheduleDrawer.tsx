@@ -15,12 +15,14 @@ import {
   X,
 } from 'lucide-react';
 import {
+  Agent,
   KanbanScheduleRun,
   KanbanScheduleRunResponse,
   KanbanScheduleTask,
   KanbanScheduleToggleResponse,
   KanbanWorkspace,
   LiveEvent,
+  Project,
   apiFetch,
 } from '../api/client';
 import { describeCronExpression, scheduleCategoryLabel } from '../utils/kanbanPresets';
@@ -28,6 +30,8 @@ import { describeCronExpression, scheduleCategoryLabel } from '../utils/kanbanPr
 interface Props {
   open: boolean;
   workspace: KanbanWorkspace | null;
+  projects?: Project[];
+  agents?: Agent[];
   liveEvents: LiveEvent[];
   onClose: () => void;
   onWorkspaceUpdated: (updated: KanbanWorkspace) => void;
@@ -37,6 +41,8 @@ interface Props {
 export function KanbanScheduleDrawer({
   open,
   workspace,
+  projects = [],
+  agents = [],
   liveEvents,
   onClose,
   onWorkspaceUpdated,
@@ -136,12 +142,17 @@ export function KanbanScheduleDrawer({
           const existingIds = new Set(created.map((r) => r.id));
           return [...created, ...prev.filter((r) => !existingIds.has(r.id))].slice(0, 50);
         });
+        const runningCount = created.filter((r) => r.status === 'running').length;
         const okCount = created.filter((r) => r.status === 'succeeded').length;
         const failCount = created.filter((r) => r.status === 'failed').length;
-        if (failCount > 0 && okCount === 0) {
+        if (failCount > 0 && okCount === 0 && runningCount === 0) {
           setErr(`「${sched.name}」の実行に失敗しました: ${created[0]?.error_message || 'エラー'}`);
         } else {
-          setNotice(`「${sched.name}」を手動実行しました（成功 ${okCount}件${failCount > 0 ? ` / 失敗 ${failCount}件` : ''}）`);
+          const parts: string[] = [];
+          if (runningCount > 0) parts.push(`実行中 ${runningCount}件`);
+          if (okCount > 0) parts.push(`成功 ${okCount}件`);
+          if (failCount > 0) parts.push(`失敗 ${failCount}件`);
+          setNotice(`「${sched.name}」を手動実行しました（${parts.join(' / ')}）`);
         }
       }
     } catch (e: any) {
@@ -305,6 +316,13 @@ export function KanbanScheduleDrawer({
                   const isToggling = togglingId === sched.id;
                   const isRunning = runningId === sched.id;
                   const promptOpen = expandedPromptId === sched.id;
+                  const schedProj = sched.project_id
+                    ? projects.find((p) => p.id === sched.project_id)
+                    : undefined;
+                  const effectiveAgentId = sched.agent_id || schedProj?.agent_id || '';
+                  const schedAgent = effectiveAgentId
+                    ? agents.find((a) => a.id === effectiveAgentId)
+                    : undefined;
                   return (
                     <div
                       key={sched.id}
@@ -368,8 +386,17 @@ export function KanbanScheduleDrawer({
                           {sched.timezone || 'Asia/Tokyo'}
                         </span>
                         <span className="px-1.5 py-0.5 rounded bg-slate-900 border border-slate-800">
-                          {sched.execution_mode === 'per_project' ? 'プロジェクト毎' : 'Workspace全体'}
+                          {schedProj
+                            ? schedProj.name
+                            : sched.execution_mode === 'per_project'
+                              ? 'プロジェクト毎'
+                              : 'Workspace全体'}
                         </span>
+                        {schedAgent && (
+                          <span className="px-1.5 py-0.5 rounded bg-slate-900 border border-slate-800 font-mono text-sky-300">
+                            {schedAgent.name}
+                          </span>
+                        )}
                         <span className="px-1.5 py-0.5 rounded bg-slate-900 border border-slate-800 font-mono">
                           {sched.provider || '自動 (プロジェクト既定)'}
                         </span>
