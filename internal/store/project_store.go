@@ -75,8 +75,33 @@ func (s *Store) ListProjects(ctx context.Context, userID string) ([]Project, err
 	out := []Project{}
 	err := s.WithUserTx(ctx, userID, func(tx pgx.Tx) error {
 		rows, err := tx.Query(ctx, `
-			SELECT id, owner_user_id, COALESCE(agent_id, ''), name, description, repo_path, repo_url, default_branch, setup_script, default_provider, import_source, created_at, updated_at
-			FROM projects WHERE owner_user_id = $1 ORDER BY updated_at DESC
+			SELECT p.id, p.owner_user_id, COALESCE(p.agent_id, ''), p.name, p.description, p.repo_path, p.repo_url, p.default_branch, p.setup_script, p.default_provider, p.import_source, p.created_at, p.updated_at
+			FROM projects p
+			LEFT JOIN (
+				SELECT project_id, MAX(used_at) AS last_used_at
+				FROM (
+					SELECT project_id, updated_at AS used_at
+					FROM tasks
+					WHERE owner_user_id = $1
+					UNION ALL
+					SELECT project_id, updated_at AS used_at
+					FROM workspaces
+					WHERE owner_user_id = $1
+					UNION ALL
+					SELECT w.project_id, s.updated_at AS used_at
+					FROM agent_sessions s
+					JOIN workspaces w ON w.id = s.workspace_id AND w.owner_user_id = $1
+					WHERE s.owner_user_id = $1
+					UNION ALL
+					SELECT t.project_id, s.updated_at AS used_at
+					FROM agent_sessions s
+					JOIN tasks t ON t.id = s.task_id AND t.owner_user_id = $1
+					WHERE s.owner_user_id = $1 AND s.task_id <> ''
+				) usage_events
+				GROUP BY project_id
+			) u ON u.project_id = p.id
+			WHERE p.owner_user_id = $1
+			ORDER BY (u.last_used_at IS NULL) ASC, u.last_used_at DESC, p.updated_at DESC, p.name ASC
 		`, userID)
 		if err != nil {
 			return err

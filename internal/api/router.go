@@ -137,6 +137,9 @@ func NewServer(cfg config.ServerConfig, st *store.Store, authSvc *auth.Service, 
 		h.SetSessionCompletedCallback(func(userID string, sess store.AgentSession) {
 			srv.processWorkspaceSessionActions(userID, sess)
 		})
+		h.SetSessionStatusCallback(func(userID string, sess store.AgentSession, status, detail string) {
+			srv.handleSessionTerminalStatus(userID, sess, status, detail)
+		})
 	}
 	return srv
 }
@@ -282,6 +285,7 @@ func (s *Server) authedMux() *http.ServeMux {
 	authed.HandleFunc("GET /api/v1/agents/{id}/models", requireScope("workspace:read", s.handleListAgentModels))
 	authed.HandleFunc("GET /api/v1/agents/{id}/commands", requireScope("workspace:read", s.handleListAgentCommands))
 	authed.HandleFunc("GET /api/v1/agents/{id}/files", requireScope("workspace:read", s.handleSearchAgentFiles))
+	authed.HandleFunc("GET /api/v1/agents/{id}/file", requireScope("workspace:read", s.handleReadAgentFile))
 	authed.HandleFunc("GET /api/v1/agents/{id}/quota", requireScope("workspace:read", s.handleGetAgentQuota))
 	authed.HandleFunc("GET /api/v1/agents/{id}/fs/list", requireScope("workspace:read", s.handleBrowseAgentDir))
 	authed.HandleFunc("GET /api/v1/agents/{id}/git/changes", requireScope("workspace:read", s.handleAgentGitChanges))

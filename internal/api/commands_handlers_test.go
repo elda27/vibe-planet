@@ -135,3 +135,56 @@ func TestSearchAgentFilesTenantIsolation(t *testing.T) {
 		t.Fatalf("expected 502 for offline agent files search, got %d (body=%s)", recOffline.Code, recOffline.Body.String())
 	}
 }
+
+// @owasp OWASP-A01-02, ASVS-V08-05
+func TestReadAgentFileTenantIsolationAndValidation(t *testing.T) {
+	srv := newTestServer(t)
+	fake := newFakeTenantResourceStore()
+	srv.resources = fake
+
+	alice := auth.Principal{
+		User:       store.User{ID: "user-alice", Username: "alice", Role: "member"},
+		AuthMethod: "session",
+	}
+
+	// 1. Cross-tenant access to Bob's agent must be rejected with 404
+	reqCross := httptest.NewRequest(http.MethodGet, "/api/v1/agents/agent-bob/file?work_dir=/repo&path=README.md", nil)
+	reqCross.SetPathValue("id", "agent-bob")
+	reqCross = reqCross.WithContext(auth.WithPrincipal(reqCross.Context(), alice))
+	recCross := httptest.NewRecorder()
+	srv.handleReadAgentFile(recCross, reqCross)
+	if recCross.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for cross-tenant agent file read, got %d (body=%s)", recCross.Code, recCross.Body.String())
+	}
+
+	// 2. Missing work_dir or path query parameters must be rejected with 400
+	for _, tc := range []struct {
+		name  string
+		query string
+	}{
+		{"missing_work_dir", "path=README.md"},
+		{"missing_path", "work_dir=/repo"},
+		{"missing_both", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "/api/v1/agents/agent-alice/file?"+tc.query, nil)
+			req.SetPathValue("id", "agent-alice")
+			req = req.WithContext(auth.WithPrincipal(req.Context(), alice))
+			rec := httptest.NewRecorder()
+			srv.handleReadAgentFile(rec, req)
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("expected 400 for %s, got %d (body=%s)", tc.name, rec.Code, rec.Body.String())
+			}
+		})
+	}
+
+	// 3. Owner with offline agent gets 502 (ErrAgentOffline)
+	reqOffline := httptest.NewRequest(http.MethodGet, "/api/v1/agents/agent-alice/file?work_dir=/repo&path=README.md", nil)
+	reqOffline.SetPathValue("id", "agent-alice")
+	reqOffline = reqOffline.WithContext(auth.WithPrincipal(reqOffline.Context(), alice))
+	recOffline := httptest.NewRecorder()
+	srv.handleReadAgentFile(recOffline, reqOffline)
+	if recOffline.Code != http.StatusBadGateway {
+		t.Fatalf("expected 502 for offline agent file read, got %d (body=%s)", recOffline.Code, recOffline.Body.String())
+	}
+}

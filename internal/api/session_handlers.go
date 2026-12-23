@@ -19,6 +19,15 @@ import (
 
 func (s *Server) handleListSessionsAPI(w http.ResponseWriter, r *http.Request) {
 	p, _ := auth.PrincipalFrom(r.Context())
+	if taskID := strings.TrimSpace(r.URL.Query().Get("task_id")); taskID != "" {
+		items, err := s.store.ListAgentSessionsByTask(r.Context(), p.User.ID, taskID)
+		if err != nil {
+			handleStoreErr(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"sessions": items})
+		return
+	}
 	items, err := s.store.ListAgentSessions(r.Context(), p.User.ID, r.URL.Query().Get("workspace_id"))
 	if err != nil {
 		handleStoreErr(w, err)
@@ -200,6 +209,7 @@ func (s *Server) handleCreateSessionAPI(w http.ResponseWriter, r *http.Request) 
 	var req struct {
 		WorkspaceID           string                  `json:"workspace_id"`
 		ProjectID             string                  `json:"project_id"`
+		TaskID                string                  `json:"task_id"`
 		AgentID               string                  `json:"agent_id"`
 		WorkDir               string                  `json:"work_dir"`
 		CreateWorktree        bool                    `json:"create_worktree"`
@@ -238,13 +248,21 @@ func (s *Server) handleCreateSessionAPI(w http.ResponseWriter, r *http.Request) 
 		reqEffort = hub.NormalizeEffortValue(*req.ReasoningEffort)
 	}
 
+	taskID := strings.TrimSpace(req.TaskID)
+	if taskID != "" {
+		if _, err := s.resources.GetTask(r.Context(), p.User.ID, taskID); err != nil {
+			handleStoreErr(w, err)
+			return
+		}
+	}
+
 	if strings.TrimSpace(req.WorkspaceID) != "" {
 		ws, err := s.store.GetWorkspace(r.Context(), p.User.ID, req.WorkspaceID)
 		if err != nil {
 			handleStoreErr(w, err)
 			return
 		}
-		sess, err := s.startAgentSession(r.Context(), p.User.ID, ws.ID, ws.AgentID, ws.WorktreePath, "", strings.TrimSpace(req.ExternalSessionID), permMode, req.Provider, reqModel, reqEffort, req.Title, req.Prompt, req.Attachments, req.RequirePermission)
+		sess, err := s.startAgentSession(r.Context(), p.User.ID, ws.ID, ws.AgentID, ws.WorktreePath, taskID, strings.TrimSpace(req.ExternalSessionID), permMode, req.Provider, reqModel, reqEffort, req.Title, req.Prompt, req.Attachments, req.RequirePermission)
 		if err != nil {
 			handleStoreErr(w, err)
 			return
@@ -274,7 +292,7 @@ func (s *Server) handleCreateSessionAPI(w http.ResponseWriter, r *http.Request) 
 		if req.Provider == "" && proj.DefaultProvider != "" {
 			req.Provider = proj.DefaultProvider
 		}
-		sess, err := s.startAgentSession(r.Context(), p.User.ID, ws.ID, ws.AgentID, ws.WorktreePath, "", strings.TrimSpace(req.ExternalSessionID), permMode, req.Provider, reqModel, reqEffort, req.Title, req.Prompt, req.Attachments, req.RequirePermission)
+		sess, err := s.startAgentSession(r.Context(), p.User.ID, ws.ID, ws.AgentID, ws.WorktreePath, taskID, strings.TrimSpace(req.ExternalSessionID), permMode, req.Provider, reqModel, reqEffort, req.Title, req.Prompt, req.Attachments, req.RequirePermission)
 		if err != nil {
 			handleStoreErr(w, err)
 			return
@@ -432,7 +450,7 @@ func (s *Server) handleCreateSessionAPI(w http.ResponseWriter, r *http.Request) 
 		}
 	}
 
-	sess, err := s.startAgentSession(r.Context(), p.User.ID, "", targetAgent.ID, workDir, "", extID, permMode, req.Provider, reqModel, reqEffort, req.Title, req.Prompt, req.Attachments, req.RequirePermission)
+	sess, err := s.startAgentSession(r.Context(), p.User.ID, "", targetAgent.ID, workDir, taskID, extID, permMode, req.Provider, reqModel, reqEffort, req.Title, req.Prompt, req.Attachments, req.RequirePermission)
 	if err != nil {
 		handleStoreErr(w, err)
 		return
@@ -591,6 +609,7 @@ func (s *Server) handlePromptSession(w http.ResponseWriter, r *http.Request) {
 			Kind:    "session.failed",
 			Detail:  err.Error(),
 		})
+		go s.handleSessionTerminalStatus(p.User.ID, sess, "failed", err.Error())
 		handleStoreErr(w, err)
 		return
 	}
@@ -618,6 +637,7 @@ func (s *Server) handleStopSession(w http.ResponseWriter, r *http.Request) {
 				"task_id":    sess.TaskID,
 				"status":     "cancelled",
 			})
+			go s.handleSessionTerminalStatus(p.User.ID, sess, "cancelled", "エージェントがオフラインのため停止しました")
 			writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 			return
 		}
@@ -631,6 +651,7 @@ func (s *Server) handleStopSession(w http.ResponseWriter, r *http.Request) {
 			"task_id":    sess.TaskID,
 			"status":     "cancelled",
 		})
+		go s.handleSessionTerminalStatus(p.User.ID, sess, "cancelled", "セッションが停止されました")
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }

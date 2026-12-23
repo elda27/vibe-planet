@@ -110,6 +110,32 @@ func (s *Store) ListAgentSessions(ctx context.Context, userID, workspaceID strin
 	return out, err
 }
 
+func (s *Store) ListAgentSessionsByTask(ctx context.Context, userID, taskID string) ([]AgentSession, error) {
+	out := []AgentSession{}
+	err := s.WithUserTx(ctx, userID, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, `
+			SELECT `+agentSessionSelectCols+`
+			FROM agent_sessions
+			WHERE owner_user_id = $1 AND task_id = $2
+			ORDER BY updated_at DESC
+			LIMIT 50
+		`, userID, taskID)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var as AgentSession
+			if err := scanAgentSession(rows, &as); err != nil {
+				return err
+			}
+			out = append(out, as)
+		}
+		return rows.Err()
+	})
+	return out, err
+}
+
 func (s *Store) ListAgentSessionsByKanbanWorkspace(ctx context.Context, userID, kanbanWorkspaceID string, limit int) ([]AgentSession, error) {
 	if limit <= 0 || limit > 100 {
 		limit = 30

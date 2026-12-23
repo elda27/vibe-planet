@@ -193,6 +193,41 @@ func (s *Server) handleSearchAgentFiles(w http.ResponseWriter, r *http.Request) 
 	writeJSON(w, http.StatusOK, res)
 }
 
+func (s *Server) handleReadAgentFile(w http.ResponseWriter, r *http.Request) {
+	p, _ := auth.PrincipalFrom(r.Context())
+	agentID := r.PathValue("id")
+	ag, err := s.resources.GetAgent(r.Context(), p.User.ID, agentID)
+	if err != nil {
+		handleStoreErr(w, err)
+		return
+	}
+	workDir := strings.TrimSpace(r.URL.Query().Get("work_dir"))
+	filePath := strings.TrimSpace(r.URL.Query().Get("path"))
+	if workDir == "" {
+		writeError(w, http.StatusBadRequest, "work_dir query parameter is required")
+		return
+	}
+	if filePath == "" {
+		writeError(w, http.StatusBadRequest, "path query parameter is required")
+		return
+	}
+	if ag.Status == "revoked" || s.hub == nil || !s.hub.IsOnline(p.User.ID, ag.ID) {
+		handleStoreErr(w, hub.ErrAgentOffline)
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+	defer cancel()
+	var res hub.ReadFileResult
+	if err := s.hub.Call(ctx, p.User.ID, ag.ID, "files.read", hub.ReadFileParams{
+		WorktreePath: workDir,
+		FilePath:     filePath,
+	}, &res); err != nil {
+		handleStoreErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
 func (s *Server) handleGetAgentQuota(w http.ResponseWriter, r *http.Request) {
 	p, _ := auth.PrincipalFrom(r.Context())
 	agentID := r.PathValue("id")
