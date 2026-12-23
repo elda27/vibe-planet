@@ -75,9 +75,9 @@ const mockTasks = [
   },
 ];
 
-test.describe('Chat-First Autonomous Workspace Tab', () => {
+test.describe('Unified Chat & Autonomous Workspace', () => {
   // @owasp OWASP-A05-05, ASVS-V01-06
-  test('creates a simple workspace with multi-checked registered models, builds automations via chat, manages them in the side panel, and links to Kanban safely', async ({
+  test('unifies Workspace chat into Chat tab: removes Workspace nav tab, creates workspace, sends via unified composer with allowed models, manages automations in collapsible side panel, and hides panel on normal chat', async ({
     page,
   }) => {
     await page.setViewportSize({ width: 1366, height: 860 });
@@ -243,7 +243,6 @@ test.describe('Chat-First Autonomous Workspace Tab', () => {
       };
       sessions.splice(0, sessions.length, sess);
 
-      // AI sets up a schedule (claude/sonnet) and a review trigger (codex/gpt-5.4)
       workspaces[0] = {
         ...workspaces[0],
         chat_session_id: sess.id,
@@ -369,15 +368,14 @@ test.describe('Chat-First Autonomous Workspace Tab', () => {
       return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ workspace: workspaces[0] }) });
     });
 
-    // 1. Open app and click the dedicated Workspace tab
+    // 1. Open app -> Workspace nav tab is gone (unified into Chat); Workspace side panel is hidden on normal chat
     await page.goto('/');
-    const wsNavBtn = page.getByTestId('nav-workspace');
-    await expect(wsNavBtn).toBeVisible();
-    await wsNavBtn.click();
-    await expect(page.getByTestId('workspace-autopilot-page')).toBeVisible();
+    await expect(page.getByTestId('nav-chat')).toBeVisible();
+    await expect(page.getByTestId('nav-workspace')).toHaveCount(0);
+    await expect(page.getByTestId('workspace-side-panel')).toHaveCount(0);
 
-    // 2. Open New Workspace modal -> simple by default, advanced settings collapsed
-    await page.getByTestId('workspace-create-btn').click();
+    // 2. Create a new Workspace directly from unified New Chat screen
+    await page.getByTestId('chat-new-workspace-btn').click();
     await expect(page.getByTestId('kanban-workspace-modal')).toBeVisible();
     await expect(page.getByTestId('workspace-template-selector')).toHaveCount(0);
     await expect(page.getByTestId('workspace-advanced-settings-toggle')).toBeVisible();
@@ -387,7 +385,7 @@ test.describe('Chat-First Autonomous Workspace Tab', () => {
 
     // Multi-check registered harnesses & models (only filtered models shown: claude/sonnet, codex/gpt-5.4)
     await expect(page.getByTestId('model-choice-claude-sonnet')).toBeVisible();
-    await expect(page.getByTestId('model-choice-claude-haiku')).toHaveCount(0); // filtered out by user settings
+    await expect(page.getByTestId('model-choice-claude-haiku')).toHaveCount(0);
     await page.getByTestId('model-choice-claude-sonnet').check();
     await page.getByTestId('model-choice-codex-gpt-5.4').check();
 
@@ -403,10 +401,15 @@ test.describe('Chat-First Autonomous Workspace Tab', () => {
       ])
     );
 
-    // 3. Center chat interface is active; type automation intent and send
-    await expect(page.getByTestId('workspace-chat-input')).toBeVisible();
-    await page.getByTestId('workspace-chat-input').fill('毎朝9時に脆弱性チェック、レビュー待ちでCodex自動レビューを設定して');
-    await page.getByTestId('workspace-chat-send-btn').click();
+    // 3. Created workspace is auto-selected; right Workspace side panel appears and unified composer uses allowed_models
+    await expect(page.getByTestId('workspace-side-panel')).toBeVisible();
+    const modelSelect = page.getByTestId('workspace-chat-model-select');
+    await expect(modelSelect).toBeVisible();
+
+    const composer = page.getByTestId('chat-composer-input');
+    await expect(composer).toBeVisible();
+    await composer.fill('毎朝9時に脆弱性チェック、レビュー待ちでCodex自動レビューを設定して');
+    await page.getByTestId('chat-send-btn').click();
 
     // Assistant prose is rendered WITHOUT raw vp-workspace-actions JSON; structured action card IS rendered safely
     await expect(page.getByText('了解しました！2つの自動化を設定しました。')).toBeVisible();
@@ -438,14 +441,308 @@ test.describe('Chat-First Autonomous Workspace Tab', () => {
     expect(deleteCalls).toContain('vuln-daily');
     await expect(autoList).not.toContainText('毎日の脆弱性チェック');
 
+    // Collapsing & re-expanding right side panel via toggle button works
+    await page.getByTestId('workspace-panel-toggle-btn').click();
+    await expect(page.getByTestId('workspace-side-panel')).toHaveCount(0);
+    await page.getByTestId('workspace-panel-toggle-btn').click();
+    await expect(page.getByTestId('workspace-side-panel')).toBeVisible();
+
     // 5. Kanban summary shows human handoff tasks and jumps to Kanban board
     const kanbanCard = page.getByTestId('workspace-kanban-summary');
     await expect(kanbanCard).toContainText('CVE-2026-1234 パッチ適用確認');
     await page.getByTestId('workspace-open-kanban-btn').click();
     await expect(page.getByTestId('kanban-workspace-bar')).toBeVisible();
 
-    // And Kanban links right back to Workspace chat
+    // And Kanban links right back to unified Chat with that Workspace active
     await page.getByTestId('kanban-open-workspace-chat-btn').click();
-    await expect(page.getByTestId('workspace-autopilot-page')).toBeVisible();
+    await expect(page.getByTestId('workspace-side-panel')).toBeVisible();
+    await expect(page.getByText('了解しました！2つの自動化を設定しました。')).toBeVisible();
+
+    // 6. Switching to a normal project in New Chat hides the Workspace side panel
+    await page.getByRole('button', { name: /New Chat|新しい会話/i }).first().click();
+    await page.getByLabel('Project').selectOption('proj-infra');
+    await expect(page.getByTestId('workspace-side-panel')).toHaveCount(0);
+  });
+
+  test('supports selecting Workspace from New Chat dropdown, legacy #workspace URLs, history drawer, and notification deep-links inside unified Chat', async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+
+    const ws = {
+      id: 'kw-infra-1',
+      name: 'infra-automation',
+      description: 'インフラ自律運用',
+      project_ids: ['proj-infra'],
+      project_cel: '',
+      matched_project_ids: ['proj-infra'],
+      filter_cel: '',
+      group_by_parent: false,
+      columns: [],
+      allowed_models: [{ provider: 'claude', model: 'sonnet' }],
+      schedules: [],
+      schedules_seeded: true,
+      chat_session_id: '',
+      position: 0,
+      created_at: '2026-12-21T09:00:00Z',
+      updated_at: '2026-12-21T09:00:00Z',
+    };
+    const sessions: any[] = [];
+    const sessionEvents: any[] = [];
+
+    await page.route('**/api/v1/auth/config', (route) =>
+      route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(mockAuthConfig) })
+    );
+    await page.route('**/api/v1/auth/me', (route) =>
+      route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ user: mockUser, has_password: true }) })
+    );
+    await page.routeWebSocket('**/api/v1/ws**', () => {});
+    await page.route('**/api/v1/settings/user', (route) =>
+      route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ models: { providers: {} } }) })
+    );
+    await page.route('**/api/v1/projects', (route) =>
+      route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ projects: [infraProject] }) })
+    );
+    await page.route('**/api/v1/agents', (route) =>
+      route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ agents: [mockAgent], releases: [] }) })
+    );
+    await page.route('**/api/v1/workspaces', (route) =>
+      route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ workspaces: [] }) })
+    );
+    await page.route('**/api/v1/tasks', (route) =>
+      route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ tasks: [] }) })
+    );
+    await page.route('**/api/v1/local-history**', (route) =>
+      route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ sessions: [], errors: [] }) })
+    );
+    await page.route('**/api/v1/notifications**', (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          notifications: [
+            {
+              id: 'notif-ws-1',
+              kind: 'session.completed',
+              severity: 'success',
+              title: 'セッション完了: [Workspace] infra-automation',
+              body: '設定しました',
+              session_id: 'sess-ws-only-1',
+              url: '/#workspace/kw-infra-1/s/sess-ws-only-1',
+              created_at: '2026-12-21T09:05:05Z',
+            },
+          ],
+          unread_count: 1,
+        }),
+      })
+    );
+    await page.route('**/api/v1/sessions', (route) =>
+      route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ sessions }) })
+    );
+    await page.route('**/api/v1/sessions/*/events**', (route) =>
+      route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ events: sessionEvents }) })
+    );
+    await page.route('**/api/v1/kanban/workspaces', (route) =>
+      route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ workspaces: [ws] }) })
+    );
+    await page.route('**/api/v1/kanban/workspaces/kw-infra-1/sessions', (route) =>
+      route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ sessions }) })
+    );
+    await page.route('**/api/v1/kanban/workspaces/kw-infra-1/schedule-runs', (route) =>
+      route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ runs: [] }) })
+    );
+    await page.route('**/api/v1/kanban/workspaces/kw-infra-1/chat', async (route) => {
+      const body = route.request().postDataJSON();
+      const sess = {
+        id: 'sess-ws-only-1',
+        kanban_workspace_id: 'kw-infra-1',
+        session_role: 'workspace_chat',
+        agent_id: 'agent-1',
+        provider: 'claude',
+        model: 'sonnet',
+        title: '[Workspace] infra-automation',
+        status: 'completed',
+        prompt: body.prompt,
+        created_at: '2026-12-21T09:05:00Z',
+        updated_at: '2026-12-21T09:05:05Z',
+      };
+      sessions.splice(0, sessions.length, sess);
+      ws.chat_session_id = sess.id;
+      sessionEvents.splice(
+        0,
+        sessionEvents.length,
+        { id: 1, session_id: sess.id, kind: 'user_prompt', payload: { text: body.prompt }, created_at: '2026-12-21T09:05:00Z' },
+        { id: 2, session_id: sess.id, kind: 'assistant_message', payload: { text: '脆弱性チェックを登録しました。' }, created_at: '2026-12-21T09:05:04Z' }
+      );
+      return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ session: sess, workspace: ws }) });
+    });
+
+    // 1. Open unified Chat and select Workspace from the same Project/Workspace dropdown
+    await page.goto('/');
+    await page.getByLabel('Project').selectOption('ws:kw-infra-1');
+    await expect(page.getByTestId('workspace-chat-model-select')).toBeVisible();
+    await page.getByTestId('chat-composer-input').fill('毎朝9時に依存関係の脆弱性を調べて');
+    await page.getByTestId('chat-send-btn').click();
+    await expect(page.getByText('脆弱性チェックを登録しました。')).toBeVisible();
+
+    // 2. Open History drawer and tap the [Workspace] session -> stays in unified Chat with Workspace panel button
+    await page.getByTestId('history-toggle-button').click();
+    await expect(page.getByText('[Workspace] infra-automation').first()).toBeVisible();
+    await page.getByText('[Workspace] infra-automation').first().click();
+    await expect(page.getByText('脆弱性チェックを登録しました。')).toBeVisible();
+    await expect(page.getByTestId('workspace-panel-toggle-btn')).toBeVisible();
+
+    // 3. Clicking notification bell entry with legacy /#workspace/kw-infra-1/s/sess-ws-only-1 lands in unified Chat
+    await page.goto('/#kanban');
+    await page.getByTestId('notification-bell-button').click();
+    await page.getByTestId('notification-popover').getByText('セッション完了: [Workspace] infra-automation').click();
+    await expect(page.getByText('脆弱性チェックを登録しました。')).toBeVisible();
+    await expect(page.getByTestId('workspace-panel-toggle-btn')).toBeVisible();
+
+    // 4. Direct navigation to legacy /#workspace redirects into unified Chat
+    await page.goto('/#workspace');
+    await expect(page.getByTestId('workspace-panel-toggle-btn')).toBeVisible();
+  });
+
+  test('keeps mobile unified Workspace chat clean on schedule run logs with drawer menu and no crushed controls', async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+
+    const ws = {
+      id: 'kw-infra-1',
+      name: 'infra-automation',
+      description: 'インフラ自律運用',
+      project_ids: ['proj-infra'],
+      project_cel: '',
+      matched_project_ids: ['proj-infra'],
+      filter_cel: '',
+      group_by_parent: false,
+      columns: [],
+      allowed_models: [{ provider: 'agy', model: 'gemini-4-neon' }],
+      schedules: [
+        {
+          id: 'sched-vuln',
+          name: '依存関係の脆弱性チェック',
+          enabled: true,
+          cron_expr: '0 9 * * *',
+          timezone: 'Asia/Tokyo',
+          execution_mode: 'per_project',
+          provider: 'agy',
+          model: 'gemini-4-neon',
+          prompt: '脆弱性をチェックしてください',
+        },
+      ],
+      schedules_seeded: true,
+      chat_session_id: 'sess-main-chat',
+      position: 0,
+      created_at: '2026-12-21T09:00:00Z',
+      updated_at: '2026-12-21T09:00:00Z',
+    };
+
+    const sessions = [
+      {
+        id: 'sess-sched-1',
+        kanban_workspace_id: 'kw-infra-1',
+        session_role: 'workspace_schedule',
+        agent_id: 'agent-1',
+        provider: 'agy',
+        model: 'gemini-4-neon',
+        title: '[Schedule: 依存関係の脆弱性チェック]',
+        status: 'completed',
+        prompt: '脆弱性をチェックしてください',
+        created_at: '2026-12-21T09:05:00Z',
+        updated_at: '2026-12-21T09:05:10Z',
+      },
+      {
+        id: 'sess-main-chat',
+        kanban_workspace_id: 'kw-infra-1',
+        session_role: 'workspace_chat',
+        agent_id: 'agent-1',
+        provider: 'agy',
+        model: 'gemini-4-neon',
+        title: '[Workspace] infra-automation',
+        status: 'completed',
+        prompt: '毎朝9時に脆弱性チェックをして',
+        created_at: '2026-12-21T08:00:00Z',
+        updated_at: '2026-12-21T08:00:10Z',
+      },
+    ];
+
+    await page.route('**/api/v1/auth/config', (route) =>
+      route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(mockAuthConfig) })
+    );
+    await page.route('**/api/v1/auth/me', (route) =>
+      route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ user: mockUser, has_password: true }) })
+    );
+    await page.routeWebSocket('**/api/v1/ws**', () => {});
+    await page.route('**/api/v1/settings/user', (route) =>
+      route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ models: { providers: {} } }) })
+    );
+    await page.route('**/api/v1/projects', (route) =>
+      route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ projects: [infraProject] }) })
+    );
+    await page.route('**/api/v1/agents', (route) =>
+      route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ agents: [mockAgent], releases: [] }) })
+    );
+    await page.route('**/api/v1/workspaces', (route) =>
+      route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ workspaces: [] }) })
+    );
+    await page.route('**/api/v1/tasks', (route) =>
+      route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ tasks: [] }) })
+    );
+    await page.route('**/api/v1/local-history**', (route) =>
+      route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ sessions: [], errors: [] }) })
+    );
+    await page.route('**/api/v1/notifications**', (route) =>
+      route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ notifications: [], unread_count: 0 }) })
+    );
+    await page.route('**/api/v1/sessions', (route) =>
+      route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ sessions }) })
+    );
+    await page.route('**/api/v1/sessions/*/events**', (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          events: [
+            { id: 1, session_id: 'sess-sched-1', kind: 'user_prompt', payload: { text: '脆弱性をチェックしてください' }, created_at: '2026-12-21T09:05:00Z' },
+            { id: 2, session_id: 'sess-sched-1', kind: 'assistant_message', payload: { text: '問題は見つかりませんでした。' }, created_at: '2026-12-21T09:05:05Z' },
+          ],
+        }),
+      })
+    );
+    await page.route('**/api/v1/kanban/workspaces', (route) =>
+      route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ workspaces: [ws] }) })
+    );
+    await page.route('**/api/v1/kanban/workspaces/kw-infra-1/sessions', (route) =>
+      route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ sessions }) })
+    );
+    await page.route('**/api/v1/kanban/workspaces/kw-infra-1/schedule-runs', (route) =>
+      route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ runs: [] }) })
+    );
+
+    // Open directly to the schedule run session via legacy /#workspace/.../s/... URL
+    await page.goto('/#workspace/kw-infra-1/s/sess-sched-1');
+    await expect(page.getByText('問題は見つかりませんでした。')).toBeVisible();
+
+    // 1. "チャットに戻る" button is NOT crushed vertically and fits cleanly inside 390px viewport
+    const returnMainBtn = page.getByTestId('workspace-return-main-chat-btn');
+    await expect(returnMainBtn).toBeVisible();
+    const returnBox = await returnMainBtn.boundingBox();
+    expect(returnBox).not.toBeNull();
+    expect(returnBox!.height).toBeLessThanOrEqual(40);
+    expect(returnBox!.x + returnBox!.width).toBeLessThanOrEqual(390);
+
+    // 2. Open mobile Workspace side drawer -> shows automations and 3-dot overflow menu
+    await page.getByTestId('workspace-panel-toggle-btn').click();
+    await expect(page.getByTestId('workspace-side-panel')).toBeVisible();
+    await expect(page.getByTestId('workspace-automations-list')).toContainText('依存関係の脆弱性チェック');
+
+    await page.getByTestId('workspace-more-menu-btn').click();
+    await expect(page.getByTestId('workspace-create-btn')).toBeVisible();
+    await expect(page.getByTestId('workspace-edit-btn')).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(page.getByTestId('workspace-create-btn')).toHaveCount(0);
   });
 });

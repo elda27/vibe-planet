@@ -301,13 +301,12 @@ test.describe('Kanban Workspace Schedules (Default Tasks, Existing Default-OFF, 
         project_id: 'proj-infra',
         project_name: 'infra-k8s',
         trigger: 'manual',
-        status: 'succeeded',
+        status: 'running',
         session_id: 'sess-sched-1',
         agent_id: 'agent-1',
         provider: 'claude',
         summary: 'Agent ops-box (claude) で定期タスクセッションを起動しました <script>window.__xss=1</script>',
         created_at: '2026-12-20T14:15:00Z',
-        finished_at: '2026-12-20T14:15:02Z',
       };
       scheduleRuns.unshift(runRecord);
       await route.fulfill({
@@ -362,10 +361,151 @@ test.describe('Kanban Workspace Schedules (Default Tasks, Existing Default-OFF, 
     await expect.poll(() => runCalls.length).toBe(1);
     expect(runCalls[0]).toBe('default-status-monitor');
 
+    await expect(drawer).toContainText('実行中 1件');
     const runsList = page.getByTestId('schedule-runs-list');
     await expect(runsList).toContainText('ステータス監視');
-    await expect(runsList).toContainText('succeeded');
+    await expect(runsList).toContainText('running');
     await expect(runsList).toContainText('<script>window.__xss=1</script>');
     expect(await page.evaluate(() => (window as any).__xss)).toBeUndefined();
+  });
+
+  test('aligns schedule execution project with its assigned machine in modal and drawer', async ({ page }) => {
+    await page.setViewportSize({ width: 1366, height: 860 });
+
+    const macAgent = {
+      ...mockAgent,
+      id: 'agent-mac',
+      name: 'mac-studio',
+      hostname: 'mac-studio',
+    };
+    const linuxAgent = {
+      ...mockAgent,
+      id: 'agent-linux',
+      name: 'linux-box',
+      hostname: 'linux-box',
+    };
+    const macProject = {
+      ...infraProject,
+      id: 'proj-mac',
+      name: 'mac-app',
+      repo_path: '/Users/dev/mac-app',
+      agent_id: 'agent-mac',
+    };
+    const linuxProject = {
+      ...infraProject,
+      id: 'proj-linux',
+      name: 'linux-api',
+      repo_path: '/workspace/linux-api',
+      agent_id: 'agent-linux',
+    };
+
+    const createdPayloads: any[] = [];
+    const savedWorkspaces: any[] = [];
+
+    await page.route('**/api/v1/auth/config', (route) =>
+      route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(mockAuthConfig) })
+    );
+    await page.route('**/api/v1/auth/me', (route) =>
+      route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ user: mockUser, has_password: true }) })
+    );
+    await page.routeWebSocket('**/api/v1/ws**', () => {});
+    await page.route('**/api/v1/projects/remotes', (route) =>
+      route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ remotes: {} }) })
+    );
+    await page.route('**/api/v1/projects', (route) =>
+      route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ projects: [macProject, linuxProject] }) })
+    );
+    await page.route('**/api/v1/agents', (route) =>
+      route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ agents: [macAgent, linuxAgent], releases: [] }) })
+    );
+    await page.route('**/api/v1/workspaces', (route) =>
+      route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ workspaces: [] }) })
+    );
+    await page.route('**/api/v1/sessions', (route) =>
+      route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ sessions: [] }) })
+    );
+    await page.route('**/api/v1/local-history**', (route) =>
+      route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ sessions: [], errors: [] }) })
+    );
+    await page.route('**/api/v1/notifications**', (route) =>
+      route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ notifications: [], unread_count: 0 }) })
+    );
+    await page.route('**/api/v1/tasks', (route) =>
+      route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ tasks: [] }) })
+    );
+    await page.route('**/api/v1/kanban/workspaces/*/schedule-runs**', (route) =>
+      route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ runs: [] }) })
+    );
+    await page.route('**/api/v1/kanban/workspaces', async (route) => {
+      if (route.request().method() === 'POST') {
+        const body = route.request().postDataJSON();
+        createdPayloads.push(body);
+        const created = {
+          id: 'kw-multi-host',
+          ...body,
+          schedules_seeded: true,
+          position: 0,
+          created_at: '2026-12-21T10:00:00Z',
+          updated_at: '2026-12-21T10:00:00Z',
+        };
+        savedWorkspaces.push(created);
+        await route.fulfill({ status: 201, contentType: 'application/json', body: JSON.stringify(created) });
+        return;
+      }
+      await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ workspaces: savedWorkspaces }) });
+    });
+
+    await page.goto('/#kanban');
+    await page.getByTestId('kanban-new-workspace-btn').click();
+    await expect(page.getByTestId('kanban-workspace-modal')).toBeVisible();
+    await page.getByTestId('workspace-advanced-settings-toggle').click();
+
+    await page.getByTestId('workspace-name-input').fill('マルチマシン運用');
+    await page.getByTestId('workspace-project-checkbox-proj-mac').check();
+    await page.getByTestId('workspace-project-checkbox-proj-linux').check();
+
+    await page.getByTestId('workspace-add-custom-schedule-btn').click();
+    const customRow = page.locator('[data-testid^="workspace-schedule-row-sched_"]').first();
+    await expect(customRow).toBeVisible();
+
+    await customRow.getByTestId('schedule-name-input').fill('Linux API チェック');
+    await customRow.getByTestId('schedule-cron-input').fill('0 8 * * *');
+    await customRow.getByTestId('schedule-prompt-input').fill('Check {{project.name}}');
+
+    // Selecting proj-linux automatically binds schedule-agent-select to agent-linux
+    const projectSelect = customRow.getByTestId('schedule-project-select');
+    const agentSelect = customRow.getByTestId('schedule-agent-select');
+    await projectSelect.selectOption('proj-linux');
+    await expect(agentSelect).toHaveValue('agent-linux');
+
+    // Switching to proj-mac automatically re-binds schedule-agent-select to agent-mac
+    await projectSelect.selectOption('proj-mac');
+    await expect(agentSelect).toHaveValue('agent-mac');
+
+    // Manually choosing a conflicting machine shows validation error and disables save
+    await agentSelect.selectOption('agent-linux');
+    await expect(customRow.getByTestId('schedule-agent-error')).toBeVisible();
+    await expect(page.getByTestId('workspace-save-btn')).toBeDisabled();
+
+    // Restoring the matching machine clears the error and re-enables save
+    await agentSelect.selectOption('agent-mac');
+    await expect(customRow.getByTestId('schedule-agent-error')).toHaveCount(0);
+    await expect(page.getByTestId('workspace-save-btn')).toBeEnabled();
+
+    // Save workspace and verify aligned project_id & agent_id payload
+    await page.getByTestId('workspace-save-btn').click();
+    await expect(page.getByTestId('kanban-workspace-modal')).toHaveCount(0);
+
+    expect(createdPayloads.length).toBe(1);
+    const savedCustom = createdPayloads[0].schedules.find((s: any) => s.name === 'Linux API チェック');
+    expect(savedCustom?.project_id).toBe('proj-mac');
+    expect(savedCustom?.agent_id).toBe('agent-mac');
+
+    // Open schedule drawer and confirm project & machine labels are visible
+    await page.getByTestId('kanban-schedules-btn').click();
+    const drawer = page.getByTestId('kanban-schedule-drawer');
+    await expect(drawer).toBeVisible();
+    await expect(drawer).toContainText('mac-app');
+    await expect(drawer).toContainText('mac-studio');
   });
 });
