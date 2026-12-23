@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -26,25 +27,63 @@ func (s *Server) handleListWorkspaces(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"workspaces": items})
 }
 
-func (s *Server) provisionWorkspace(ctx context.Context, userID string, proj store.Project, agentID, name, branch string) (store.Workspace, error) {
-	if agentID == "" {
-		agentID = proj.AgentID
+func resolveProvisionAgentID(
+	proj store.Project,
+	requestedAgentID string,
+	agents []store.Agent,
+	isOnline func(string) bool,
+	dirExists func(agentID, dir string) bool,
+) (string, error) {
+	projAgentID := strings.TrimSpace(proj.AgentID)
+	reqAgentID := strings.TrimSpace(requestedAgentID)
+	if projAgentID != "" && reqAgentID != "" && projAgentID != reqAgentID {
+		return "", fmt.Errorf("project %q is assigned to agent %s, which conflicts with requested agent %s", proj.Name, projAgentID, reqAgentID)
 	}
-	if agentID == "" {
-		// Pick user's first online agent automatically
-		agents, err := s.store.ListAgents(ctx, userID)
-		if err == nil {
-			for _, a := range agents {
-				if s.hub.IsOnline(userID, a.ID) {
-					agentID = a.ID
-					break
-				}
-			}
+	if target := firstNonEmpty(reqAgentID, projAgentID); target != "" {
+		return target, nil
+	}
+
+	online := make([]store.Agent, 0, len(agents))
+	for _, a := range agents {
+		if a.Status != "revoked" && isOnline(a.ID) {
+			online = append(online, a)
 		}
 	}
-	if agentID == "" {
-		return store.Workspace{}, hub.ErrAgentOffline
+	if len(online) == 0 {
+		return "", hub.ErrAgentOffline
 	}
+
+	if repoPath := strings.TrimSpace(proj.RepoPath); repoPath != "" {
+		for _, a := range online {
+			if dirExists(a.ID, repoPath) {
+				return a.ID, nil
+			}
+		}
+		return "", fmt.Errorf("project %q directory %q does not exist on any online agent", proj.Name, repoPath)
+	}
+	return online[0].ID, nil
+}
+
+func (s *Server) provisionWorkspace(ctx context.Context, userID string, proj store.Project, agentID, name, branch string) (store.Workspace, error) {
+	var agents []store.Agent
+	if strings.TrimSpace(agentID) == "" && strings.TrimSpace(proj.AgentID) == "" {
+		var err error
+		agents, err = s.store.ListAgents(ctx, userID)
+		if err != nil {
+			return store.Workspace{}, err
+		}
+	}
+	resolvedAgentID, err := resolveProvisionAgentID(
+		proj,
+		agentID,
+		agents,
+		func(id string) bool { return s.hub.IsOnline(userID, id) },
+		func(id, dir string) bool { return s.probeAgentDirExists(ctx, userID, id, dir) },
+	)
+	if err != nil {
+		return store.Workspace{}, err
+	}
+	agentID = resolvedAgentID
 	if _, err := s.store.GetAgent(ctx, userID, agentID); err != nil {
 		return store.Workspace{}, err
 	}

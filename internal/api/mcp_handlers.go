@@ -57,11 +57,11 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 	case "tools/list":
 		reply(map[string]any{
 			"tools": []map[string]any{
-				{"name": "list_projects", "description": "List the authenticated user's Paseo/Kanban projects", "inputSchema": map[string]any{"type": "object", "properties": map[string]any{}}},
+				{"name": "list_projects", "description": "List the authenticated user's Paseo/Kanban projects (pass kanban_workspace_id to scope strictly to projects inside that Workspace)", "inputSchema": map[string]any{"type": "object", "properties": map[string]any{"kanban_workspace_id": map[string]any{"type": "string"}}}},
 				{"name": "list_kanban_workspaces", "description": "List Kanban Workspaces (project-aggregating workspaces scoped by Project CEL)", "inputSchema": map[string]any{"type": "object", "properties": map[string]any{}}},
 				{"name": "list_agents", "description": "List the authenticated user's enrolled mTLS agents and online status", "inputSchema": map[string]any{"type": "object", "properties": map[string]any{}}},
 				{"name": "list_tasks", "description": "List Kanban tasks (optionally aggregated by kanban_workspace_id or filtered by project_id/status)", "inputSchema": map[string]any{"type": "object", "properties": map[string]any{"kanban_workspace_id": map[string]any{"type": "string"}, "project_id": map[string]any{"type": "string"}, "status": map[string]any{"type": "string"}}}},
-				{"name": "create_task", "description": "Create a new Kanban task in a project (supports workflow state, labels, parent_task_id, and automation note)", "inputSchema": map[string]any{"type": "object", "required": []string{"project_id", "title"}, "properties": map[string]any{"project_id": map[string]any{"type": "string"}, "title": map[string]any{"type": "string"}, "description": map[string]any{"type": "string"}, "priority": map[string]any{"type": "string"}, "status": map[string]any{"type": "string"}, "labels": map[string]any{"type": "array", "items": map[string]any{"type": "string"}}, "parent_task_id": map[string]any{"type": "string"}, "automation_note": map[string]any{"type": "string"}}}},
+				{"name": "create_task", "description": "Create a new Kanban task in a project (check existing tasks via list_tasks first to avoid duplicates; prefer update_task if an equivalent open task already exists)", "inputSchema": map[string]any{"type": "object", "required": []string{"project_id", "title"}, "properties": map[string]any{"project_id": map[string]any{"type": "string"}, "title": map[string]any{"type": "string"}, "description": map[string]any{"type": "string"}, "priority": map[string]any{"type": "string"}, "status": map[string]any{"type": "string"}, "labels": map[string]any{"type": "array", "items": map[string]any{"type": "string"}}, "parent_task_id": map[string]any{"type": "string"}, "automation_note": map[string]any{"type": "string"}}}},
 				{"name": "update_task", "description": "Update an existing Kanban task's status, priority, labels (replace or add/remove), parent_task_id, or automation note", "inputSchema": map[string]any{"type": "object", "required": []string{"task_id"}, "properties": map[string]any{"task_id": map[string]any{"type": "string"}, "title": map[string]any{"type": "string"}, "description": map[string]any{"type": "string"}, "status": map[string]any{"type": "string"}, "priority": map[string]any{"type": "string"}, "labels": map[string]any{"type": "array", "items": map[string]any{"type": "string"}}, "add_labels": map[string]any{"type": "array", "items": map[string]any{"type": "string"}}, "remove_labels": map[string]any{"type": "array", "items": map[string]any{"type": "string"}}, "parent_task_id": map[string]any{"type": "string"}, "automation_note": map[string]any{"type": "string"}}}},
 				{"name": "move_task", "description": "Move a Kanban task to another workflow state column (e.g. needs_attention, todo, in_progress, in_review, done)", "inputSchema": map[string]any{"type": "object", "required": []string{"task_id", "status"}, "properties": map[string]any{"task_id": map[string]any{"type": "string"}, "status": map[string]any{"type": "string"}}}},
 				{"name": "upsert_workspace_schedule", "description": "Create or update an autonomous recurring schedule in a Workspace (provider/model must match workspace allowed_models)", "inputSchema": map[string]any{"type": "object", "required": []string{"kanban_workspace_id", "name", "cron_expr", "prompt"}, "properties": map[string]any{"kanban_workspace_id": map[string]any{"type": "string"}, "id": map[string]any{"type": "string"}, "name": map[string]any{"type": "string"}, "description": map[string]any{"type": "string"}, "cron_expr": map[string]any{"type": "string"}, "timezone": map[string]any{"type": "string"}, "execution_mode": map[string]any{"type": "string"}, "provider": map[string]any{"type": "string"}, "model": map[string]any{"type": "string"}, "reasoning_effort": map[string]any{"type": "string"}, "enabled": map[string]any{"type": "boolean"}, "prompt": map[string]any{"type": "string"}}}},
@@ -105,7 +105,22 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 		var err error
 		switch call.Name {
 		case "list_projects":
-			data, err = s.resources.ListProjects(r.Context(), p.User.ID)
+			kwID := strings.TrimSpace(strArg("kanban_workspace_id"))
+			if kwID != "" {
+				var kw store.KanbanWorkspace
+				kw, err = s.resources.GetKanbanWorkspace(r.Context(), p.User.ID, kwID)
+				if err == nil {
+					projects, perr := s.resources.ListProjects(r.Context(), p.User.ID)
+					if perr != nil {
+						err = perr
+					} else {
+						agents, _ := s.resources.ListAgents(r.Context(), p.User.ID)
+						data = resolveWorkspaceProjects(kw, projects, agents)
+					}
+				}
+			} else {
+				data, err = s.resources.ListProjects(r.Context(), p.User.ID)
+			}
 		case "list_kanban_workspaces":
 			kws, e := s.resources.ListKanbanWorkspaces(r.Context(), p.User.ID)
 			if e == nil {
@@ -371,6 +386,8 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 						Provider:        strArg("provider"),
 						Model:           strArg("model"),
 						ReasoningEffort: strArg("reasoning_effort"),
+						AgentID:         strArg("agent_id"),
+						ProjectID:       strArg("project_id"),
 						Enabled:         enabled,
 						Prompt:          strArg("prompt"),
 					},

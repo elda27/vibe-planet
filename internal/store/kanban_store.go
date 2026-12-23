@@ -975,6 +975,47 @@ func (s *Store) UpdateKanbanHookRun(ctx context.Context, userID string, run Kanb
 	return run, err
 }
 
+func (s *Store) FinishKanbanHookRunsBySession(ctx context.Context, userID, sessionID, status, summary, errMsg string) ([]KanbanHookRun, error) {
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" {
+		return nil, nil
+	}
+	summary = SanitizeAutomationNote(summary)
+	errMsg = SanitizeAutomationNote(errMsg)
+	var out []KanbanHookRun
+	err := s.WithUserTx(ctx, userID, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, `
+			UPDATE kanban_hook_runs
+			SET status = $3,
+			    summary = COALESCE(NULLIF($4, ''), summary),
+			    error_message = $5,
+			    finished_at = now()
+			WHERE owner_user_id = $1
+			  AND session_id = $2
+			  AND status = 'running'
+			RETURNING id, owner_user_id, workspace_id, workspace_name, column_id, column_label,
+			          hook_id, hook_name, task_id, action, status, session_id, summary, error_message, created_at, finished_at
+		`, userID, sessionID, status, summary, errMsg)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var r KanbanHookRun
+			if err := rows.Scan(
+				&r.ID, &r.OwnerUserID, &r.WorkspaceID, &r.WorkspaceName, &r.ColumnID, &r.ColumnLabel,
+				&r.HookID, &r.HookName, &r.TaskID, &r.Action, &r.Status, &r.SessionID,
+				&r.Summary, &r.ErrorMessage, &r.CreatedAt, &r.FinishedAt,
+			); err != nil {
+				return err
+			}
+			out = append(out, r)
+		}
+		return rows.Err()
+	})
+	return out, err
+}
+
 func (s *Store) ListTaskHookRuns(ctx context.Context, userID, taskID string, limit int) ([]KanbanHookRun, error) {
 	if limit <= 0 || limit > 100 {
 		limit = 30
@@ -1086,6 +1127,48 @@ func (s *Store) UpdateKanbanScheduleRun(ctx context.Context, userID string, run 
 	})
 	run.OwnerUserID = userID
 	return run, err
+}
+
+func (s *Store) FinishKanbanScheduleRunsBySession(ctx context.Context, userID, sessionID, status, summary, errMsg string) ([]KanbanScheduleRun, error) {
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" {
+		return nil, nil
+	}
+	summary = SanitizeAutomationNote(summary)
+	errMsg = SanitizeAutomationNote(errMsg)
+	var out []KanbanScheduleRun
+	err := s.WithUserTx(ctx, userID, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, `
+			UPDATE kanban_schedule_runs
+			SET status = $3,
+			    summary = COALESCE(NULLIF($4, ''), summary),
+			    error_message = $5,
+			    finished_at = now()
+			WHERE owner_user_id = $1
+			  AND session_id = $2
+			  AND status = 'running'
+			RETURNING id, owner_user_id, workspace_id, workspace_name, schedule_id, schedule_name,
+			          project_id, project_name, trigger, scheduled_for, status, session_id, agent_id, provider,
+			          summary, error_message, created_at, finished_at
+		`, userID, sessionID, status, summary, errMsg)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var r KanbanScheduleRun
+			if err := rows.Scan(
+				&r.ID, &r.OwnerUserID, &r.WorkspaceID, &r.WorkspaceName, &r.ScheduleID, &r.ScheduleName,
+				&r.ProjectID, &r.ProjectName, &r.Trigger, &r.ScheduledFor, &r.Status, &r.SessionID,
+				&r.AgentID, &r.Provider, &r.Summary, &r.ErrorMessage, &r.CreatedAt, &r.FinishedAt,
+			); err != nil {
+				return err
+			}
+			out = append(out, r)
+		}
+		return rows.Err()
+	})
+	return out, err
 }
 
 func (s *Store) ListWorkspaceScheduleRuns(ctx context.Context, userID, workspaceID, scheduleID string, limit int) ([]KanbanScheduleRun, error) {

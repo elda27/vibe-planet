@@ -578,6 +578,32 @@ func TestNotificationPreferencesAndTestPushDeliveryWithAutoPrune(t *testing.T) {
 	if testResp.PushSent != 1 || testResp.PushFailed != 0 {
 		t.Fatalf("expected push_sent=1 push_failed=0, got %+v", testResp)
 	}
+
+	// Workspace autopilot session notification routes back to #workspace/<wsId>/s/<sessionId>
+	srv.handleSessionNotification(hub.SessionNotificationEvent{
+		UserID: "u-alice",
+		Session: store.AgentSession{
+			ID:                "sess-ws-1",
+			Title:             "[Workspace] infra-automation",
+			KanbanWorkspaceID: "kw-infra",
+			SessionRole:       "workspace_chat",
+		},
+		Kind:   "session.failed",
+		Detail: "chdir failed",
+	})
+	notifs, _ := ns.ListNotifications(context.Background(), "u-alice", 10, false)
+	foundWSNotif := false
+	for _, n := range notifs {
+		if n.SessionID == "sess-ws-1" {
+			foundWSNotif = true
+			if n.URL != "/#workspace/kw-infra/s/sess-ws-1" {
+				t.Fatalf("expected workspace notification URL /#workspace/kw-infra/s/sess-ws-1, got %q", n.URL)
+			}
+		}
+	}
+	if !foundWSNotif {
+		t.Fatalf("expected workspace notification to be created")
+	}
 }
 
 // @owasp OWASP-A01-02, ASVS-V08-01

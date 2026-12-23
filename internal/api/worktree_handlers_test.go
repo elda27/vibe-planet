@@ -232,3 +232,69 @@ func TestAgentWorktreeHandlersLifecycleAndPR(t *testing.T) {
 		t.Fatalf("expected 404 for cross-tenant worktree list, got %d (%s)", crossRec.Code, crossRec.Body.String())
 	}
 }
+
+func TestResolveProvisionAgentID(t *testing.T) {
+	agents := []store.Agent{
+		{ID: "ag-revoked", Name: "revoked", Status: "revoked"},
+		{ID: "ag-other", Name: "other-box", Status: "online"},
+		{ID: "ag-k8s", Name: "k8s-box", Status: "online"},
+	}
+	isOnline := func(id string) bool {
+		return id == "ag-revoked" || id == "ag-other" || id == "ag-k8s"
+	}
+	dirExists := func(agentID, dir string) bool {
+		return agentID == "ag-k8s" && dir == "/home/dev/workspace/k8s-admin"
+	}
+
+	// 1. Auto-selects the online agent that actually has proj.RepoPath (skips ag-other)
+	got, err := resolveProvisionAgentID(
+		store.Project{Name: "k8s-admin", RepoPath: "/home/dev/workspace/k8s-admin"},
+		"",
+		agents,
+		isOnline,
+		dirExists,
+	)
+	if err != nil {
+		t.Fatalf("expected ag-k8s, got error: %v", err)
+	}
+	if got != "ag-k8s" {
+		t.Fatalf("expected ag-k8s, got %q", got)
+	}
+
+	// 2. Fails when proj.RepoPath does not exist on ANY online agent (refuses blind fallback)
+	if got, err := resolveProvisionAgentID(
+		store.Project{Name: "missing-proj", RepoPath: "/home/dev/workspace/does-not-exist"},
+		"",
+		agents,
+		isOnline,
+		dirExists,
+	); err == nil {
+		t.Fatalf("expected error when RepoPath does not exist on any online agent, got agent %q", got)
+	}
+
+	// 3. Rejects conflicting requestedAgentID when project is pinned to a different AgentID
+	if got, err := resolveProvisionAgentID(
+		store.Project{Name: "k8s-admin", AgentID: "ag-k8s", RepoPath: "/home/dev/workspace/k8s-admin"},
+		"ag-other",
+		agents,
+		isOnline,
+		dirExists,
+	); err == nil {
+		t.Fatalf("expected conflict error when requested agent differs from project agent, got %q", got)
+	}
+
+	// 4. Scratch/URL project without RepoPath picks first online non-revoked agent
+	gotScratch, err := resolveProvisionAgentID(
+		store.Project{Name: "scratch"},
+		"",
+		agents,
+		isOnline,
+		dirExists,
+	)
+	if err != nil {
+		t.Fatalf("expected scratch project to pick online agent, got err: %v", err)
+	}
+	if gotScratch != "ag-other" {
+		t.Fatalf("expected ag-other (skipping revoked), got %q", gotScratch)
+	}
+}

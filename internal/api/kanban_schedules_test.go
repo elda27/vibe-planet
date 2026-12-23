@@ -55,6 +55,25 @@ func (f *fakeScheduleRunStore) UpdateKanbanScheduleRun(_ context.Context, userID
 	return store.KanbanScheduleRun{}, store.ErrNotFound
 }
 
+func (f *fakeScheduleRunStore) FinishKanbanScheduleRunsBySession(_ context.Context, userID, sessionID, status, summary, errMsg string) ([]store.KanbanScheduleRun, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	now := time.Now().UTC()
+	var updated []store.KanbanScheduleRun
+	for i := range f.runs {
+		if f.runs[i].OwnerUserID == userID && f.runs[i].SessionID == sessionID && f.runs[i].Status == "running" {
+			f.runs[i].Status = status
+			if summary != "" {
+				f.runs[i].Summary = summary
+			}
+			f.runs[i].ErrorMessage = errMsg
+			f.runs[i].FinishedAt = &now
+			updated = append(updated, f.runs[i])
+		}
+	}
+	return updated, nil
+}
+
 func (f *fakeScheduleRunStore) ListWorkspaceScheduleRuns(_ context.Context, userID, workspaceID, scheduleID string, limit int) ([]store.KanbanScheduleRun, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -634,5 +653,330 @@ func TestWorkspaceSchedulerTickDeduplicationModesAndManualRun(t *testing.T) {
 	_ = json.Unmarshal(recHistory.Body.Bytes(), &histResp)
 	if len(histResp.Runs) != 4 {
 		t.Fatalf("expected 4 schedule run records, got %d", len(histResp.Runs))
+	}
+}
+
+func TestKanbanScheduleProjectAndAgentAlignment(t *testing.T) {
+	srv := newTestServer(t)
+	fs := newFakeTenantResourceStore()
+	srs := &fakeScheduleRunStore{}
+	srv.resources = fs
+	srv.scheduleRuns = srs
+
+	fs.agents["agent-a"] = store.Agent{
+		ID:          "agent-a",
+		OwnerUserID: "user-alice",
+		Name:        "machine-a",
+		Status:      "online",
+		Providers:   []string{"claude", "codex"},
+	}
+	fs.agents["agent-b"] = store.Agent{
+		ID:          "agent-b",
+		OwnerUserID: "user-alice",
+		Name:        "machine-b",
+		Status:      "online",
+		Providers:   []string{"claude", "codex"},
+	}
+	fs.agents["agent-c"] = store.Agent{
+		ID:          "agent-c",
+		OwnerUserID: "user-alice",
+		Name:        "machine-c",
+		Status:      "online",
+		Providers:   []string{"claude"},
+	}
+	fs.projects["proj-a"] = store.Project{
+		ID:              "proj-a",
+		OwnerUserID:     "user-alice",
+		AgentID:         "agent-a",
+		Name:            "Repo A",
+		RepoPath:        "/workspace/repo-a",
+		DefaultProvider: "claude",
+	}
+	fs.projects["proj-b"] = store.Project{
+		ID:              "proj-b",
+		OwnerUserID:     "user-alice",
+		AgentID:         "agent-b",
+		Name:            "Repo B",
+		RepoPath:        "/workspace/repo-b",
+		DefaultProvider: "claude",
+	}
+
+	authed := srv.authedMux()
+	doReq := func(p auth.Principal, method, path, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, path, bytes.NewBufferString(body))
+		req = req.WithContext(auth.WithPrincipal(req.Context(), p))
+		rec := httptest.NewRecorder()
+		authed.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. Validation rejects a schedule whose project_id belongs to agent-a while agent_id is agent-b
+	recMismatch := doReq(alicePrincipal(), http.MethodPost, "/api/v1/kanban/workspaces", `{
+		"name": "Mismatch Workspace",
+		"project_ids": ["proj-a", "proj-b"],
+		"schedules": [{
+			"id": "sched-mismatch",
+			"name": "Mismatched Schedule",
+			"enabled": false,
+			"cron_expr": "0 9 * * *",
+			"project_id": "proj-a",
+			"agent_id": "agent-b",
+			"prompt": "check repo"
+		}]
+	}`)
+	if recMismatch.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 when schedule project_id and agent_id belong to different machines, got %d body=%s", recMismatch.Code, recMismatch.Body.String())
+	}
+
+	// 2. Execution target selection aligns project with configured schedule agent_id
+	kw := store.KanbanWorkspace{
+		ID:              "kw-multi-host",
+		OwnerUserID:     "user-alice",
+		Name:            "Multi Host Workspace",
+		ProjectIDs:      []string{"proj-a", "proj-b"},
+		SchedulesSeeded: true,
+	}
+	fs.kanbanWorkspaces[kw.ID] = kw
+
+	var launchedProjects []string
+	srv.scheduleLauncher = func(_ context.Context, _ string, _ store.KanbanWorkspace, _ store.KanbanScheduleTask, proj *store.Project, _ string) (string, string, string, string, error) {
+		pid := ""
+		if proj != nil {
+			pid = proj.ID
+		}
+		launchedProjects = append(launchedProjects, pid)
+		return "sess-1", "agent-b", "claude", "ok", nil
+	}
+
+	// 2a. workspace mode with agent_id=agent-b must pick proj-b (not proj-a)
+	launchedProjects = nil
+	wsSched := store.KanbanScheduleTask{
+		ID:            "ws-on-b",
+		Name:          "Workspace Run on B",
+		Enabled:       true,
+		CronExpr:      "0 9 * * *",
+		ExecutionMode: "workspace",
+		AgentID:       "agent-b",
+		Prompt:        "check {{project.name}}",
+	}
+	runs := srv.executeWorkspaceSchedule(context.Background(), "user-alice", kw, wsSched, "manual", nil, time.Now())
+	if len(runs) != 1 || runs[0].Status != "running" || runs[0].FinishedAt != nil {
+		t.Fatalf("expected 1 running run with nil FinishedAt, got %+v", runs)
+	}
+	if len(launchedProjects) != 1 || launchedProjects[0] != "proj-b" {
+		t.Fatalf("expected workspace schedule pinned to agent-b to select proj-b, got %+v", launchedProjects)
+	}
+
+	// 2b. per_project mode with agent_id=agent-b must only run projects on agent-b
+	launchedProjects = nil
+	perProjSched := store.KanbanScheduleTask{
+		ID:            "per-proj-on-b",
+		Name:          "Per Project on B",
+		Enabled:       true,
+		CronExpr:      "0 9 * * *",
+		ExecutionMode: "per_project",
+		AgentID:       "agent-b",
+		Prompt:        "check {{project.name}}",
+	}
+	runsPerProj := srv.executeWorkspaceSchedule(context.Background(), "user-alice", kw, perProjSched, "manual", nil, time.Now())
+	if len(runsPerProj) != 1 || runsPerProj[0].Status != "running" || runsPerProj[0].FinishedAt != nil {
+		t.Fatalf("expected 1 running run with nil FinishedAt for agent-b project, got %+v", runsPerProj)
+	}
+	if len(launchedProjects) != 1 || launchedProjects[0] != "proj-b" {
+		t.Fatalf("expected per_project schedule pinned to agent-b to run only proj-b, got %+v", launchedProjects)
+	}
+
+	// 2c. per_project mode with agent_id=agent-c (no matching projects) fails cleanly without launching mismatched projects
+	launchedProjects = nil
+	noMatchSched := store.KanbanScheduleTask{
+		ID:            "per-proj-on-c",
+		Name:          "Per Project on C",
+		Enabled:       true,
+		CronExpr:      "0 9 * * *",
+		ExecutionMode: "per_project",
+		AgentID:       "agent-c",
+		Prompt:        "check {{project.name}}",
+	}
+	runsNoMatch := srv.executeWorkspaceSchedule(context.Background(), "user-alice", kw, noMatchSched, "manual", nil, time.Now())
+	if len(runsNoMatch) != 1 || runsNoMatch[0].Status != "failed" {
+		t.Fatalf("expected failed run when no workspace project matches configured agent, got %+v", runsNoMatch)
+	}
+	if len(launchedProjects) != 0 {
+		t.Fatalf("expected zero launches when no project matches agent-c, got %+v", launchedProjects)
+	}
+
+	// 3. Direct target agent resolution rejects project/schedule agent mismatch
+	projA := fs.projects["proj-a"]
+	_, err := srv.resolveScheduleTargetAgent(context.Background(), "user-alice", store.KanbanScheduleTask{AgentID: "agent-b"}, &projA, "claude")
+	if err == nil {
+		t.Fatalf("expected error when schedule agent_id (agent-b) conflicts with project agent_id (agent-a)")
+	}
+	// When schedule agent_id is empty, resolves to project's assigned agent (agent-a)
+	srv.hub = nil // treat non-revoked agents as online in unit test
+	ag, err := srv.resolveScheduleTargetAgent(context.Background(), "user-alice", store.KanbanScheduleTask{}, &projA, "claude")
+	if err != nil {
+		t.Fatalf("expected project agent-a to be resolved, got err=%v", err)
+	}
+	if ag.ID != "agent-a" {
+		t.Fatalf("expected agent-a, got %q", ag.ID)
+	}
+}
+
+func TestScheduleRunLifecycleFollowsSessionStatus(t *testing.T) {
+	srv := newTestServer(t)
+	fs := newFakeTenantResourceStore()
+	srs := &fakeScheduleRunStore{}
+	srv.resources = fs
+	srv.scheduleRuns = srs
+
+	kw := store.KanbanWorkspace{
+		ID:          "kw-lifecycle",
+		OwnerUserID: "user-alice",
+		Name:        "Lifecycle WS",
+	}
+	sched := store.KanbanScheduleTask{
+		ID:            "sched-life",
+		Name:          "Lifecycle Schedule",
+		Enabled:       true,
+		CronExpr:      "0 9 * * *",
+		ExecutionMode: "workspace",
+		Prompt:        "run check",
+	}
+
+	var nextSessID string
+	var launchErr error
+	srv.scheduleLauncher = func(_ context.Context, _ string, _ store.KanbanWorkspace, _ store.KanbanScheduleTask, _ *store.Project, _ string) (string, string, string, string, error) {
+		return nextSessID, "agent-1", "claude", "launched", launchErr
+	}
+
+	// 1. Successful launch stays "running" with nil FinishedAt
+	nextSessID = "sess-ok"
+	runs := srv.executeWorkspaceSchedule(context.Background(), "user-alice", kw, sched, "manual", nil, time.Now())
+	if len(runs) != 1 {
+		t.Fatalf("expected 1 run, got %+v", runs)
+	}
+	if runs[0].Status != "running" || runs[0].FinishedAt != nil || runs[0].SessionID != "sess-ok" {
+		t.Fatalf("expected running run with session_id=sess-ok and nil FinishedAt, got %+v", runs[0])
+	}
+
+	// Cross-user completion must not affect user-alice's run
+	srv.handleSessionTerminalStatus("user-bob", store.AgentSession{ID: "sess-ok"}, "completed", "bob done")
+	got, _ := srs.ListWorkspaceScheduleRuns(context.Background(), "user-alice", kw.ID, sched.ID, 10)
+	if got[0].Status != "running" {
+		t.Fatalf("expected cross-user completion to be ignored, got %+v", got[0])
+	}
+
+	// Session completed -> run becomes "succeeded" with FinishedAt set
+	srv.handleSessionTerminalStatus("user-alice", store.AgentSession{ID: "sess-ok"}, "completed", "all checks passed")
+	got, _ = srs.ListWorkspaceScheduleRuns(context.Background(), "user-alice", kw.ID, sched.ID, 10)
+	if got[0].Status != "succeeded" || got[0].FinishedAt == nil || got[0].Summary != "all checks passed" {
+		t.Fatalf("expected succeeded run with summary and FinishedAt, got %+v", got[0])
+	}
+
+	// 2. Session failed -> run becomes "failed" with ErrorMessage and FinishedAt
+	nextSessID = "sess-fail"
+	runsFail := srv.executeWorkspaceSchedule(context.Background(), "user-alice", kw, sched, "manual", nil, time.Now())
+	if runsFail[0].Status != "running" {
+		t.Fatalf("expected running run before session fails, got %+v", runsFail[0])
+	}
+	srv.handleSessionTerminalStatus("user-alice", store.AgentSession{ID: "sess-fail"}, "failed", "provider crashed")
+	got, _ = srs.ListWorkspaceScheduleRuns(context.Background(), "user-alice", kw.ID, sched.ID, 10)
+	if got[0].Status != "failed" || got[0].FinishedAt == nil || got[0].ErrorMessage != "provider crashed" {
+		t.Fatalf("expected failed run with error_message and FinishedAt, got %+v", got[0])
+	}
+
+	// 3. Session cancelled -> run becomes "failed" with non-empty ErrorMessage
+	nextSessID = "sess-cancel"
+	srv.executeWorkspaceSchedule(context.Background(), "user-alice", kw, sched, "manual", nil, time.Now())
+	srv.handleSessionTerminalStatus("user-alice", store.AgentSession{ID: "sess-cancel"}, "cancelled", "")
+	got, _ = srs.ListWorkspaceScheduleRuns(context.Background(), "user-alice", kw.ID, sched.ID, 10)
+	if got[0].Status != "failed" || got[0].FinishedAt == nil || got[0].ErrorMessage == "" {
+		t.Fatalf("expected failed run on session cancel, got %+v", got[0])
+	}
+
+	// 4. Launch error immediately marks run as "failed"
+	nextSessID = ""
+	launchErr = errors.New("agent unreachable")
+	runsErr := srv.executeWorkspaceSchedule(context.Background(), "user-alice", kw, sched, "manual", nil, time.Now())
+	if len(runsErr) != 1 || runsErr[0].Status != "failed" || runsErr[0].FinishedAt == nil || !strings.Contains(runsErr[0].ErrorMessage, "agent unreachable") {
+		t.Fatalf("expected immediate failed run on launch error, got %+v", runsErr)
+	}
+}
+
+// @owasp OWASP-A01-22, ASVS-V08-14
+func TestExecuteWorkspaceScheduleEnforcesProjectScopeAndNoParentRootFallback(t *testing.T) {
+	srv := newTestServer(t)
+	fs := newFakeTenantResourceStore()
+	srs := &fakeScheduleRunStore{}
+	srv.resources = fs
+	srv.scheduleRuns = srs
+
+	fs.projects["proj-in"] = store.Project{
+		ID:          "proj-in",
+		OwnerUserID: "user-alice",
+		Name:        "In Scope Repo",
+		AgentID:     "agent-alice",
+		RepoPath:    "/home/dev/workspace/in-scope",
+	}
+	fs.projects["proj-out"] = store.Project{
+		ID:          "proj-out",
+		OwnerUserID: "user-alice",
+		Name:        "Out Of Scope Repo",
+		AgentID:     "agent-alice",
+		RepoPath:    "/home/dev/workspace/out-of-scope",
+	}
+
+	kw := store.KanbanWorkspace{
+		ID:          "kw-strict",
+		OwnerUserID: "user-alice",
+		Name:        "Strict Security WS",
+		ProjectIDs:  []string{"proj-in"},
+	}
+
+	launchCount := 0
+	srv.scheduleLauncher = func(_ context.Context, _ string, _ store.KanbanWorkspace, _ store.KanbanScheduleTask, _ *store.Project, _ string) (string, string, string, string, error) {
+		launchCount++
+		return "sess-should-not-run", "agent-alice", "claude", "ok", nil
+	}
+
+	// 1. Schedule explicitly targeting a project OUTSIDE workspace scope must fail without launching.
+	outOfScopeSched := store.KanbanScheduleTask{
+		ID:            "sched-out",
+		Name:          "Out of scope vuln scan",
+		Enabled:       true,
+		CronExpr:      "0 9 * * *",
+		ExecutionMode: "per_project",
+		ProjectID:     "proj-out",
+		Prompt:        "vuln scan",
+	}
+	runsOut := srv.executeWorkspaceSchedule(context.Background(), "user-alice", kw, outOfScopeSched, "manual", nil, time.Now())
+	if launchCount != 0 {
+		t.Fatalf("expected 0 launches for out-of-scope project_id, got %d", launchCount)
+	}
+	if len(runsOut) != 1 || runsOut[0].Status != "failed" || !strings.Contains(runsOut[0].ErrorMessage, "outside workspace scope") {
+		t.Fatalf("expected failed run mentioning outside workspace scope, got %+v", runsOut)
+	}
+
+	// 2. per_project schedule on a workspace with NO matched projects must fail cleanly instead of launching with proj=nil.
+	kwEmpty := store.KanbanWorkspace{
+		ID:          "kw-empty",
+		OwnerUserID: "user-alice",
+		Name:        "Empty WS",
+		ProjectCEL:  `project.name == "nonexistent-project"`,
+	}
+	perProjSched := store.KanbanScheduleTask{
+		ID:            "sched-per-proj",
+		Name:          "Per project vuln scan",
+		Enabled:       true,
+		CronExpr:      "0 9 * * *",
+		ExecutionMode: "per_project",
+		Prompt:        "vuln scan",
+	}
+	runsEmpty := srv.executeWorkspaceSchedule(context.Background(), "user-alice", kwEmpty, perProjSched, "manual", nil, time.Now())
+	if launchCount != 0 {
+		t.Fatalf("expected 0 launches when per_project workspace has 0 matched projects, got %d", launchCount)
+	}
+	if len(runsEmpty) != 1 || runsEmpty[0].Status != "failed" {
+		t.Fatalf("expected failed run when per_project workspace has no matched projects, got %+v", runsEmpty)
 	}
 }

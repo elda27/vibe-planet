@@ -42,6 +42,7 @@ var (
 type scheduleRunStore interface {
 	CreateKanbanScheduleRun(ctx context.Context, userID string, run store.KanbanScheduleRun) (store.KanbanScheduleRun, error)
 	UpdateKanbanScheduleRun(ctx context.Context, userID string, run store.KanbanScheduleRun) (store.KanbanScheduleRun, error)
+	FinishKanbanScheduleRunsBySession(ctx context.Context, userID, sessionID, status, summary, errMsg string) ([]store.KanbanScheduleRun, error)
 	ListWorkspaceScheduleRuns(ctx context.Context, userID, workspaceID, scheduleID string, limit int) ([]store.KanbanScheduleRun, error)
 	HasScheduleRunForSlot(ctx context.Context, userID, workspaceID, scheduleID string, slot time.Time) (bool, error)
 	HasRecentScheduleRun(ctx context.Context, userID, workspaceID, scheduleID string, within time.Duration) (bool, error)
@@ -149,8 +150,12 @@ func (s *Server) sanitizeKanbanSchedulesForUser(ctx context.Context, userID stri
 
 		projectID := strings.TrimSpace(raw.ProjectID)
 		if projectID != "" && s.resources != nil {
-			if _, err := s.resources.GetProject(ctx, userID, projectID); err != nil {
+			proj, err := s.resources.GetProject(ctx, userID, projectID)
+			if err != nil {
 				return nil, fmt.Errorf("project not found")
+			}
+			if projAgentID := strings.TrimSpace(proj.AgentID); projAgentID != "" && agentID != "" && agentID != projAgentID {
+				return nil, fmt.Errorf("schedule agent_id does not match project %q assigned agent", proj.Name)
 			}
 		}
 
@@ -347,45 +352,108 @@ func (s *Server) executeWorkspaceSchedule(
 	agents, _ := s.resources.ListAgents(ctx, userID)
 	matchedProjects := resolveWorkspaceProjects(kw, projects, agents)
 
+	schedAgentID := strings.TrimSpace(sched.AgentID)
+	agentByID := make(map[string]store.Agent, len(agents))
+	for _, a := range agents {
+		agentByID[a.ID] = a
+	}
+
 	var targets []*store.Project
 	if strings.TrimSpace(sched.ProjectID) != "" {
-		found := false
-		for i := range projects {
-			if projects[i].ID == strings.TrimSpace(sched.ProjectID) {
-				cp := projects[i]
+		foundInWorkspace := false
+		foundInUserProjects := false
+		for i := range matchedProjects {
+			if matchedProjects[i].ID == strings.TrimSpace(sched.ProjectID) {
+				cp := matchedProjects[i]
 				targets = append(targets, &cp)
-				found = true
+				foundInWorkspace = true
 				break
 			}
 		}
-		if !found {
+		if !foundInWorkspace {
+			for i := range projects {
+				if projects[i].ID == strings.TrimSpace(sched.ProjectID) {
+					foundInUserProjects = true
+					break
+				}
+			}
+			if foundInUserProjects {
+				return s.recordScheduleFailureRun(ctx, userID, kw, sched, nil, trigger, scheduledFor, "configured project is outside workspace scope")
+			}
 			return s.recordScheduleFailureRun(ctx, userID, kw, sched, nil, trigger, scheduledFor, "configured project not found")
 		}
 	} else if strings.EqualFold(strings.TrimSpace(sched.ExecutionMode), "per_project") {
 		if len(matchedProjects) == 0 {
-			targets = []*store.Project{nil}
+			return s.recordScheduleFailureRun(ctx, userID, kw, sched, nil, trigger, scheduledFor, "no projects match this workspace")
 		} else {
-			limit := len(matchedProjects)
+			filtered := matchedProjects
+			if schedAgentID != "" {
+				filtered = make([]store.Project, 0, len(matchedProjects))
+				for _, mp := range matchedProjects {
+					mpAgentID := strings.TrimSpace(mp.AgentID)
+					if mpAgentID == "" || mpAgentID == schedAgentID {
+						filtered = append(filtered, mp)
+					}
+				}
+				if len(filtered) == 0 {
+					return s.recordScheduleFailureRun(ctx, userID, kw, sched, nil, trigger, scheduledFor, "no workspace projects match the configured execution agent")
+				}
+			}
+			limit := len(filtered)
 			if limit > maxScheduledProjectsPerTrigger {
 				limit = maxScheduledProjectsPerTrigger
 			}
 			for i := 0; i < limit; i++ {
-				cp := matchedProjects[i]
+				cp := filtered[i]
 				targets = append(targets, &cp)
 			}
 		}
 	} else {
-		// Workspace-wide single run: attach primary matched project (prefer one with online agent) for repo context.
+		// Workspace-wide single run: attach primary matched project aligned with sched.AgentID (or online + provider-compatible agent).
 		var primary *store.Project
-		for i := range matchedProjects {
-			if primary == nil {
-				cp := matchedProjects[i]
-				primary = &cp
+		if schedAgentID != "" {
+			// Strictly prefer projects assigned to schedAgentID; fallback only to projects without an assigned agent.
+			// Never attach a project pinned to a different machine.
+			for i := range matchedProjects {
+				if strings.TrimSpace(matchedProjects[i].AgentID) == schedAgentID {
+					cp := matchedProjects[i]
+					primary = &cp
+					break
+				}
 			}
-			if s.hub != nil && matchedProjects[i].AgentID != "" && s.hub.IsOnline(userID, matchedProjects[i].AgentID) {
-				cp := matchedProjects[i]
-				primary = &cp
-				break
+			if primary == nil {
+				for i := range matchedProjects {
+					if strings.TrimSpace(matchedProjects[i].AgentID) == "" {
+						cp := matchedProjects[i]
+						primary = &cp
+						break
+					}
+				}
+			}
+		} else {
+			bestScore := -1
+			for i := range matchedProjects {
+				mp := matchedProjects[i]
+				score := 0
+				mpAgentID := strings.TrimSpace(mp.AgentID)
+				if mpAgentID != "" {
+					if ag, ok := agentByID[mpAgentID]; ok && ag.Status != "revoked" && (s.hub == nil || s.hub.IsOnline(userID, ag.ID)) {
+						score = 2
+						if agentSupportsProvider(ag, sched.Provider) {
+							score = 3
+						}
+					}
+				} else {
+					score = 1
+				}
+				if score > bestScore {
+					cp := mp
+					primary = &cp
+					bestScore = score
+					if bestScore == 3 {
+						break
+					}
+				}
 			}
 		}
 		targets = []*store.Project{primary}
@@ -491,16 +559,17 @@ func (s *Server) executeSingleScheduleTarget(
 		launcher = s.launchWorkspaceScheduleSession
 	}
 	sessID, agentID, provider, summary, err := launcher(ctx, userID, kw, sched, proj, prompt)
-	now := time.Now().UTC()
 	run.SessionID = sessID
 	run.AgentID = agentID
 	run.Provider = provider
-	run.FinishedAt = &now
 	if err != nil {
+		now := time.Now().UTC()
 		run.Status = "failed"
 		run.ErrorMessage = err.Error()
+		run.FinishedAt = &now
 	} else {
-		run.Status = "succeeded"
+		run.Status = "running"
+		run.FinishedAt = nil
 		if summary == "" {
 			summary = fmt.Sprintf("Provider %s で定期タスクセッションを起動しました", provider)
 		}
@@ -517,6 +586,126 @@ func (s *Server) executeSingleScheduleTarget(
 	return run
 }
 
+// handleSessionTerminalStatus transitions running schedule runs and hook runs
+// linked to sessionID to succeeded/failed when the session reaches a terminal state.
+func (s *Server) handleSessionTerminalStatus(userID string, sess store.AgentSession, sessionStatus, detail string) {
+	sessionID := strings.TrimSpace(sess.ID)
+	if sessionID == "" {
+		return
+	}
+	var runStatus, summary, errMsg string
+	switch sessionStatus {
+	case "completed":
+		runStatus = "succeeded"
+		summary = strings.TrimSpace(detail)
+	case "failed":
+		runStatus = "failed"
+		errMsg = strings.TrimSpace(detail)
+		if errMsg == "" {
+			errMsg = "セッションが失敗しました"
+		}
+	case "cancelled":
+		runStatus = "failed"
+		errMsg = strings.TrimSpace(detail)
+		if errMsg == "" {
+			errMsg = "セッションがキャンセルされました"
+		}
+	default:
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	if s.scheduleRuns != nil {
+		if updated, err := s.scheduleRuns.FinishKanbanScheduleRunsBySession(ctx, userID, sessionID, runStatus, summary, errMsg); err == nil && s.hub != nil {
+			for _, run := range updated {
+				s.hub.Events().Publish(userID, "schedule.run", run)
+			}
+		}
+	}
+	if s.hookRuns != nil {
+		if updated, err := s.hookRuns.FinishKanbanHookRunsBySession(ctx, userID, sessionID, runStatus, summary, errMsg); err == nil && s.hub != nil {
+			for _, run := range updated {
+				s.hub.Events().Publish(userID, "hook.run", run)
+			}
+		}
+	}
+}
+
+func (s *Server) resolveScheduleTargetAgent(
+	ctx context.Context,
+	userID string,
+	sched store.KanbanScheduleTask,
+	proj *store.Project,
+	provider string,
+) (store.Agent, error) {
+	if s.resources == nil {
+		return store.Agent{}, hub.ErrAgentOffline
+	}
+	isOnline := func(a store.Agent) bool {
+		return a.Status != "revoked" && (s.hub == nil || s.hub.IsOnline(userID, a.ID))
+	}
+
+	schedAgentID := strings.TrimSpace(sched.AgentID)
+	projAgentID := ""
+	if proj != nil {
+		projAgentID = strings.TrimSpace(proj.AgentID)
+	}
+
+	// Never execute a project assigned to one machine on a different machine.
+	if projAgentID != "" && schedAgentID != "" && projAgentID != schedAgentID {
+		return store.Agent{}, fmt.Errorf("project %q is assigned to agent %s, which conflicts with schedule agent %s", proj.Name, projAgentID, schedAgentID)
+	}
+
+	targetAgentID := firstNonEmpty(projAgentID, schedAgentID)
+	if targetAgentID != "" {
+		ag, err := s.resources.GetAgent(ctx, userID, targetAgentID)
+		if err != nil {
+			return store.Agent{}, err
+		}
+		if !isOnline(ag) {
+			return ag, hub.ErrAgentOffline
+		}
+		return ag, nil
+	}
+
+	agents, err := s.resources.ListAgents(ctx, userID)
+	if err != nil {
+		return store.Agent{}, err
+	}
+	online := make([]store.Agent, 0, len(agents))
+	for _, a := range agents {
+		if isOnline(a) {
+			online = append(online, a)
+		}
+	}
+	if len(online) == 0 {
+		return store.Agent{}, hub.ErrAgentOffline
+	}
+
+	// If project has a repo_path without an explicit agent_id, prefer an online agent where the directory exists.
+	if proj != nil && strings.TrimSpace(proj.RepoPath) != "" && s.hub != nil {
+		for _, a := range online {
+			if agentSupportsProvider(a, provider) && s.probeAgentDirExists(ctx, userID, a.ID, proj.RepoPath) {
+				return a, nil
+			}
+		}
+		for _, a := range online {
+			if s.probeAgentDirExists(ctx, userID, a.ID, proj.RepoPath) {
+				return a, nil
+			}
+		}
+	}
+
+	for _, a := range online {
+		if agentSupportsProvider(a, provider) {
+			return a, nil
+		}
+	}
+	return online[0], nil
+}
+
 func (s *Server) launchWorkspaceScheduleSession(
 	ctx context.Context,
 	userID string,
@@ -527,36 +716,6 @@ func (s *Server) launchWorkspaceScheduleSession(
 ) (string, string, string, string, error) {
 	if s.store == nil || s.hub == nil {
 		return "", "", "", "", fmt.Errorf("store or hub unavailable for scheduled session launch")
-	}
-
-	agentID := strings.TrimSpace(sched.AgentID)
-	if agentID == "" && proj != nil {
-		agentID = strings.TrimSpace(proj.AgentID)
-	}
-	var targetAgent store.Agent
-	if agentID != "" {
-		ag, err := s.store.GetAgent(ctx, userID, agentID)
-		if err != nil {
-			return "", "", "", "", err
-		}
-		if ag.Status == "revoked" || !s.hub.IsOnline(userID, ag.ID) {
-			return "", ag.ID, "", "", hub.ErrAgentOffline
-		}
-		targetAgent = ag
-	} else {
-		agents, err := s.store.ListAgents(ctx, userID)
-		if err != nil {
-			return "", "", "", "", err
-		}
-		for _, a := range agents {
-			if a.Status != "revoked" && s.hub.IsOnline(userID, a.ID) {
-				targetAgent = a
-				break
-			}
-		}
-		if targetAgent.ID == "" {
-			return "", "", "", "", hub.ErrAgentOffline
-		}
 	}
 
 	projDefaultProvider := ""
@@ -571,10 +730,20 @@ func (s *Server) launchWorkspaceScheduleSession(
 	}
 	provider, effModel, effEffort, modelErr := resolveAllowedWorkspaceModel(kw.AllowedModels, reqProvider, reqModel, reqEffort)
 	if modelErr != nil {
-		return "", targetAgent.ID, reqProvider, "", modelErr
+		return "", strings.TrimSpace(firstNonEmpty(sched.AgentID, func() string {
+			if proj != nil {
+				return proj.AgentID
+			}
+			return ""
+		}())), reqProvider, "", modelErr
 	}
 	if provider == "" {
 		provider = firstNonEmpty(projDefaultProvider, "claude")
+	}
+
+	targetAgent, err := s.resolveScheduleTargetAgent(ctx, userID, sched, proj, provider)
+	if err != nil {
+		return "", targetAgent.ID, provider, "", err
 	}
 
 	scopeName := kw.Name
@@ -582,7 +751,21 @@ func (s *Server) launchWorkspaceScheduleSession(
 		scopeName = proj.Name
 	}
 	sessionTitle := fmt.Sprintf("[Schedule: %s] %s", sched.Name, scopeName)
-	effectivePrompt := appendAutonomousKanbanHint(prompt, kw, proj)
+	focusProjectID := ""
+	if proj != nil {
+		focusProjectID = proj.ID
+	}
+	var matchedProjects []store.Project
+	if proj != nil {
+		matchedProjects = []store.Project{*proj}
+	} else if s.resources != nil {
+		if allProjs, perr := s.resources.ListProjects(ctx, userID); perr == nil {
+			agents, _ := s.resources.ListAgents(ctx, userID)
+			matchedProjects = resolveWorkspaceProjects(kw, allProjs, agents)
+		}
+	}
+	openTasks := s.listWorkspaceOpenKanbanTasks(ctx, userID, kw, matchedProjects, focusProjectID)
+	effectivePrompt := appendAutonomousKanbanHint(prompt, kw, proj, matchedProjects, openTasks)
 
 	if sched.CreateWorktree && proj != nil {
 		branch := fmt.Sprintf("sched/%s-%s", sched.ID[:min(12, len(sched.ID))], uuid.NewString()[:6])
@@ -610,12 +793,20 @@ func (s *Server) launchWorkspaceScheduleSession(
 		return sess.ID, targetAgent.ID, provider, fmt.Sprintf("Worktree (%s) 上で %s セッションを起動しました", ws.Branch, provider), nil
 	}
 
-	workDir := ""
-	if proj != nil {
-		workDir = strings.TrimSpace(proj.RepoPath)
+	probe := func(dir string) bool {
+		return s.probeAgentDirExists(ctx, userID, targetAgent.ID, dir)
 	}
-	if workDir == "" && len(targetAgent.AllowedRoots) > 0 {
-		workDir = strings.TrimSpace(targetAgent.AllowedRoots[0])
+	var workDir string
+	if proj != nil || len(matchedProjects) > 0 {
+		workDir = selectStrictWorkspaceWorkDir(targetAgent, proj, matchedProjects, probe)
+		if workDir == "" {
+			if proj != nil {
+				return "", targetAgent.ID, provider, "", fmt.Errorf("project %q directory %q does not exist on agent %s (refusing to fall back to parent root)", proj.Name, proj.RepoPath, targetAgent.Name)
+			}
+			return "", targetAgent.ID, provider, "", fmt.Errorf("no workspace project directory exists on agent %s (refusing to fall back to parent root)", targetAgent.Name)
+		}
+	} else {
+		workDir = selectVerifiedWorkspaceWorkDir(targetAgent, nil, nil, probe)
 	}
 
 	sess, err := s.startAgentSessionEx(ctx, userID, agentSessionStartOpts{

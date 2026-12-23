@@ -52,6 +52,25 @@ func (f *fakeHookRunStore) UpdateKanbanHookRun(_ context.Context, userID string,
 	return store.KanbanHookRun{}, store.ErrNotFound
 }
 
+func (f *fakeHookRunStore) FinishKanbanHookRunsBySession(_ context.Context, userID, sessionID, status, summary, errMsg string) ([]store.KanbanHookRun, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	now := time.Now().UTC()
+	var updated []store.KanbanHookRun
+	for i := range f.runs {
+		if f.runs[i].OwnerUserID == userID && f.runs[i].SessionID == sessionID && f.runs[i].Status == "running" {
+			f.runs[i].Status = status
+			if summary != "" {
+				f.runs[i].Summary = summary
+			}
+			f.runs[i].ErrorMessage = errMsg
+			f.runs[i].FinishedAt = &now
+			updated = append(updated, f.runs[i])
+		}
+	}
+	return updated, nil
+}
+
 func (f *fakeHookRunStore) ListTaskHookRuns(_ context.Context, userID, taskID string, limit int) ([]store.KanbanHookRun, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -476,5 +495,101 @@ func TestKanbanColumnHookCooldownLoopProtectionAndSyncGate(t *testing.T) {
 	srv.dispatchKanbanColumnHooks(context.Background(), "user-alice", nil, taskSync, hookDispatchOptions{Source: "github_sync"})
 	if launchCount != 1 {
 		t.Fatalf("expected trigger_on_sync=false hook NOT to fire on github_sync, got %d launches", launchCount)
+	}
+}
+
+func TestResolveHookTargetAgentAlignment(t *testing.T) {
+	projOnA := store.Project{ID: "proj-a", Name: "Repo A", AgentID: "agent-a"}
+	projNoAgent := store.Project{ID: "proj-any", Name: "Repo Any"}
+
+	// 1. Conflicting hook agent_id vs project's assigned agent must error
+	if _, err := resolveHookTargetAgentID(projOnA, store.Task{}, store.KanbanColumnHook{AgentID: "agent-b"}); err == nil {
+		t.Fatalf("expected error when hook agent_id conflicts with project's assigned agent")
+	}
+
+	// 2. When hook has no agent_id, project's assigned agent wins over stale task target_agent_id
+	got, err := resolveHookTargetAgentID(projOnA, store.Task{TargetAgentID: "agent-b"}, store.KanbanColumnHook{})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if got != "agent-a" {
+		t.Fatalf("expected project's assigned agent-a, got %q", got)
+	}
+
+	// 3. Matching hook agent_id succeeds
+	gotMatch, err := resolveHookTargetAgentID(projOnA, store.Task{}, store.KanbanColumnHook{AgentID: "agent-a"})
+	if err != nil || gotMatch != "agent-a" {
+		t.Fatalf("expected agent-a, got %q err=%v", gotMatch, err)
+	}
+
+	// 4. Project without assigned agent falls back to hook -> task
+	gotFallback, err := resolveHookTargetAgentID(projNoAgent, store.Task{TargetAgentID: "agent-b"}, store.KanbanColumnHook{AgentID: "agent-c"})
+	if err != nil || gotFallback != "agent-c" {
+		t.Fatalf("expected agent-c, got %q err=%v", gotFallback, err)
+	}
+}
+
+func TestHookRunLifecycleFollowsSessionStatus(t *testing.T) {
+	srv := newTestServer(t)
+	fs := newFakeTenantResourceStore()
+	hrs := &fakeHookRunStore{}
+	srv.resources = fs
+	srv.hookRuns = hrs
+
+	kw := store.KanbanWorkspace{ID: "kw-life", OwnerUserID: "user-alice", Name: "Hook Life WS"}
+	col := store.KanbanColumnConfig{ID: "in_review", Label: "In Review"}
+	proj := fs.projects["proj-alice"]
+	task := store.Task{ID: "task-life", OwnerUserID: "user-alice", ProjectID: proj.ID, Title: "Review me", Status: "in_review"}
+	fs.tasks[task.ID] = task
+
+	var nextSessID string
+	srv.hookLauncher = func(_ context.Context, _ string, _ store.Task, _ store.Project, _ store.KanbanColumnHook, _ string) (string, string, error) {
+		return nextSessID, "started review", nil
+	}
+
+	// 1. launch_review stays "running" with nil FinishedAt
+	nextSessID = "hsess-ok"
+	hook := store.KanbanColumnHook{ID: "h-rev", Name: "Auto Review", Enabled: true, Action: "launch_review"}
+	srv.executeKanbanColumnHook(context.Background(), "user-alice", kw, col, hook, task, proj, 0, map[string]bool{})
+
+	runs, _ := hrs.ListTaskHookRuns(context.Background(), "user-alice", task.ID, 10)
+	if len(runs) != 1 || runs[0].Status != "running" || runs[0].FinishedAt != nil || runs[0].SessionID != "hsess-ok" {
+		t.Fatalf("expected running hook run with session_id=hsess-ok and nil FinishedAt, got %+v", runs)
+	}
+
+	// Cross-user completion must not affect user-alice's hook run
+	srv.handleSessionTerminalStatus("user-bob", store.AgentSession{ID: "hsess-ok"}, "completed", "bob done")
+	runs, _ = hrs.ListTaskHookRuns(context.Background(), "user-alice", task.ID, 10)
+	if runs[0].Status != "running" {
+		t.Fatalf("expected cross-user completion to be ignored, got %+v", runs[0])
+	}
+
+	// Session completed -> hook run becomes "succeeded"
+	srv.handleSessionTerminalStatus("user-alice", store.AgentSession{ID: "hsess-ok"}, "completed", "review approved")
+	runs, _ = hrs.ListTaskHookRuns(context.Background(), "user-alice", task.ID, 10)
+	if runs[0].Status != "succeeded" || runs[0].FinishedAt == nil || runs[0].Summary != "review approved" {
+		t.Fatalf("expected succeeded hook run with FinishedAt, got %+v", runs[0])
+	}
+
+	// 2. launch_agent session failed -> hook run becomes "failed"
+	nextSessID = "hsess-fail"
+	hookFail := store.KanbanColumnHook{ID: "h-agent", Name: "Run Agent", Enabled: true, Action: "launch_agent"}
+	srv.executeKanbanColumnHook(context.Background(), "user-alice", kw, col, hookFail, task, proj, 0, map[string]bool{})
+	runs, _ = hrs.ListTaskHookRuns(context.Background(), "user-alice", task.ID, 10)
+	if runs[0].Status != "running" {
+		t.Fatalf("expected running hook run before session fails, got %+v", runs[0])
+	}
+	srv.handleSessionTerminalStatus("user-alice", store.AgentSession{ID: "hsess-fail"}, "failed", "oom")
+	runs, _ = hrs.ListTaskHookRuns(context.Background(), "user-alice", task.ID, 10)
+	if runs[0].Status != "failed" || runs[0].FinishedAt == nil || runs[0].ErrorMessage != "oom" {
+		t.Fatalf("expected failed hook run with error_message=oom, got %+v", runs[0])
+	}
+
+	// 3. update_task stays synchronous and finishes immediately
+	hookUpdate := store.KanbanColumnHook{ID: "h-upd", Name: "Add Label", Enabled: true, Action: "update_task", AddLabels: []string{"reviewed"}}
+	srv.executeKanbanColumnHook(context.Background(), "user-alice", kw, col, hookUpdate, task, proj, 0, map[string]bool{})
+	runs, _ = hrs.ListTaskHookRuns(context.Background(), "user-alice", task.ID, 10)
+	if runs[0].Status != "succeeded" || runs[0].FinishedAt == nil {
+		t.Fatalf("expected synchronous update_task hook run to succeed immediately, got %+v", runs[0])
 	}
 }

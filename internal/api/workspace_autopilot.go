@@ -262,9 +262,15 @@ func ExtractWorkspaceActions(text string) ([]WorkspaceAction, error) {
 func buildWorkspaceChatPrompt(
 	kw store.KanbanWorkspace,
 	matchedProjects []store.Project,
+	agents []store.Agent,
 	openTasks []store.Task,
 	userPrompt string,
 ) string {
+	agentNames := make(map[string]string, len(agents))
+	for _, ag := range agents {
+		agentNames[ag.ID] = ag.Name
+	}
+
 	var b strings.Builder
 	b.WriteString("[Vibe Planet Workspace Autopilot Context]\n")
 	fmt.Fprintf(&b, "Workspace: %s (id: %s)\n", kw.Name, kw.ID)
@@ -277,7 +283,16 @@ func buildWorkspaceChatPrompt(
 		b.WriteString("- (未指定)\n")
 	} else {
 		for _, p := range matchedProjects {
-			fmt.Fprintf(&b, "- %s (project_id: %s, path: %s)\n", p.Name, p.ID, p.RepoPath)
+			if agID := strings.TrimSpace(p.AgentID); agID != "" {
+				agName := strings.TrimSpace(agentNames[agID])
+				if agName != "" {
+					fmt.Fprintf(&b, "- %s (project_id: %s, machine: %s [agent_id: %s], path: %s)\n", p.Name, p.ID, agName, agID, p.RepoPath)
+				} else {
+					fmt.Fprintf(&b, "- %s (project_id: %s, agent_id: %s, path: %s)\n", p.Name, p.ID, agID, p.RepoPath)
+				}
+			} else {
+				fmt.Fprintf(&b, "- %s (project_id: %s, machine: auto, path: %s)\n", p.Name, p.ID, p.RepoPath)
+			}
 		}
 	}
 
@@ -332,23 +347,19 @@ func buildWorkspaceChatPrompt(
 		}
 	}
 
-	if len(openTasks) > 0 {
-		b.WriteString("\n現在のカンバンタスク（人との対話ボード・上位10件）:\n")
-		limit := len(openTasks)
-		if limit > 10 {
-			limit = 10
-		}
-		for _, tk := range openTasks[:limit] {
-			fmt.Fprintf(&b, "- task_id=%s status=%s priority=%s title=%q\n", tk.ID, tk.Status, tk.Priority, tk.Title)
-		}
-	}
+	b.WriteString("\n現在のカンバンタスク（人との対話ボード・未完了、重複起票防止のため必ず内容を確認してください）:\n")
+	b.WriteString(formatKanbanTasksForPrompt(openTasks, 50))
 
 	b.WriteString(`
 あなたの役割:
 - あなたは Workspace の自律オーケストレーターです。人が細かい設定をしなくても、やりたいことをチャットで受け取り、必要な自動化（定期スケジュール・カンバン連動トリガー・即時実行・人への確認タスク起票）を自動で組みます。
+- 【スコープ厳守（最重要）】調査・ファイル読み取り・コマンド実行・脆弱性スキャン・報告・タスク起票は、必ず上記の「対象プロジェクト」（およびその path 配下）のみに限定してください。Workspace 外のプロジェクト、親ディレクトリ（..）、隣接する別リポジトリや他ディレクトリのファイルを絶対に読み取り・スキャン・報告・起票してはなりません。
+- MCP list_projects / list_tasks を使用する場合は必ず kanban_workspace_id: "` + kw.ID + `" を指定し、Workspace 内のリソースのみを参照してください。対象プロジェクトが未指定・存在しない場合は他プロジェクトを代わりに調査せず、対象プロジェクトが未設定・未存在である旨のみを報告してください。
 - カンバンは AI と人の対話用ボードです。人の承認・判断・確認が必要なときだけ status="in_review" や "needs_attention" にタスクを起票・更新してください。
+- タスクを新規起票 (create_task) する前に、必ず上記の「現在のカンバンタスク」のタイトル・説明・ラベル・メモを確認して重複を判断してください。同じ課題や同趣旨の未完了タスクが既にある場合は新規起票せず、追加情報や状態変更があるときだけ update_task (task_id 指定) で更新し、変化がなければ起票も更新もしないでください。
 - 自動化の設定変更・追加・削除・即時実行・カンバン操作を行うときは、通常の日本語/ユーザー言語での簡潔な返答に加えて、返答末尾に以下の fenced JSON ブロックを出力してください（サーバーが自動で解釈して即反映します）。
 - provider / model は必ず上記の「人が許可したハーネス & モデル」の中から選んでください。
+- 特定プロジェクト向けのスケジュールでは project_id を指定し、agent_id は省略するかそのプロジェクトの担当マシン (agent_id) と一致させてください（別マシンの agent_id は指定不可です）。
 
 ` + "```vp-workspace-actions" + `
 {
@@ -410,19 +421,10 @@ func defaultColumnsForAutopilot() []store.KanbanColumnConfig {
 	}
 }
 
-func (s *Server) processWorkspaceSessionActions(userID string, sess store.AgentSession) {
-	if s.store == nil || s.resources == nil || strings.TrimSpace(sess.KanbanWorkspaceID) == "" {
-		return
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-
-	events, err := s.store.ListSessionEvents(ctx, userID, sess.ID, 0, 200)
-	if err != nil || len(events) == 0 {
-		return
-	}
-
-	// Collect assistant_message text from the latest turn (after the most recent user_prompt).
+// collectLatestTurnAssistantText reconstructs the assistant response text for the most recent turn
+// (after the last user_prompt event). Streaming delta chunks (delta: true) are concatenated directly
+// without inserting artificial newlines so fenced JSON blocks split across tokens remain valid JSON.
+func collectLatestTurnAssistantText(events []store.SessionEvent) string {
 	lastUserIdx := -1
 	for i := len(events) - 1; i >= 0; i-- {
 		if events[i].Kind == "user_prompt" {
@@ -436,22 +438,65 @@ func (s *Server) processWorkspaceSessionActions(userID string, sess store.AgentS
 			continue
 		}
 		var payload struct {
-			Text string `json:"text"`
+			Text  string `json:"text"`
+			Delta bool   `json:"delta"`
 		}
 		if err := json.Unmarshal(events[i].Payload, &payload); err == nil && payload.Text != "" {
-			if turnText.Len() > 0 {
+			if turnText.Len() > 0 && !payload.Delta {
 				turnText.WriteByte('\n')
 			}
 			turnText.WriteString(payload.Text)
 		}
 	}
+	return turnText.String()
+}
 
-	actions, err := ExtractWorkspaceActions(turnText.String())
-	if err != nil || len(actions) == 0 {
+func (s *Server) processWorkspaceSessionActions(userID string, sess store.AgentSession) {
+	if s.store == nil || s.resources == nil || strings.TrimSpace(sess.KanbanWorkspaceID) == "" {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	// Paginate session events so multi-turn sessions with many streaming delta chunks
+	// never truncate the latest turn's assistant_message or vp-workspace-actions block.
+	const pageSize = 200
+	const maxEvents = 4000
+	var events []store.SessionEvent
+	var afterID int64
+	for len(events) < maxEvents {
+		batch, err := s.store.ListSessionEvents(ctx, userID, sess.ID, afterID, pageSize)
+		if err != nil {
+			slog.Warn("workspace autopilot: failed to list session events", "session_id", sess.ID, "err", err)
+			return
+		}
+		if len(batch) == 0 {
+			break
+		}
+		events = append(events, batch...)
+		afterID = batch[len(batch)-1].ID
+		if len(batch) < pageSize {
+			break
+		}
+	}
+	if len(events) == 0 {
 		return
 	}
 
-	results := s.executeWorkspaceActions(ctx, userID, sess.KanbanWorkspaceID, sess.SessionRole, actions)
+	turnText := collectLatestTurnAssistantText(events)
+	actions, err := ExtractWorkspaceActions(turnText)
+	if err != nil {
+		slog.Warn("workspace autopilot: failed to extract workspace actions", "session_id", sess.ID, "err", err)
+		return
+	}
+	if len(actions) == 0 {
+		if reWorkspaceActionsFence.MatchString(turnText) {
+			slog.Warn("workspace autopilot: vp-workspace-actions fence found but no valid actions parsed", "session_id", sess.ID, "workspace_id", sess.KanbanWorkspaceID)
+		}
+		return
+	}
+
+	results := s.executeWorkspaceActionsWithSession(ctx, userID, sess.KanbanWorkspaceID, sess.SessionRole, sess.ID, actions)
 	if len(results) == 0 {
 		return
 	}
@@ -469,6 +514,17 @@ func (s *Server) executeWorkspaceActions(
 	userID string,
 	workspaceID string,
 	sessionRole string,
+	actions []WorkspaceAction,
+) []WorkspaceActionResult {
+	return s.executeWorkspaceActionsWithSession(ctx, userID, workspaceID, sessionRole, "", actions)
+}
+
+func (s *Server) executeWorkspaceActionsWithSession(
+	ctx context.Context,
+	userID string,
+	workspaceID string,
+	sessionRole string,
+	sourceSessionID string,
 	actions []WorkspaceAction,
 ) []WorkspaceActionResult {
 	if s.resources == nil || len(actions) == 0 {
@@ -499,6 +555,20 @@ func (s *Server) executeWorkspaceActions(
 	workspaceDirty := false
 	schedulesToRun := make([]string, 0)
 	runsToLaunch := make([]WorkspaceActionRun, 0)
+	var openTasksByKey map[string]store.Task
+	ensureOpenTasksIndex := func() {
+		if openTasksByKey != nil {
+			return
+		}
+		openTasks := s.listWorkspaceOpenKanbanTasks(ctx, userID, kw, matchedProjects, "")
+		openTasksByKey = make(map[string]store.Task, len(openTasks))
+		for _, tk := range openTasks {
+			key := tk.ProjectID + "\x00" + normalizeKanbanTaskTitleKey(tk.Title)
+			if _, exists := openTasksByKey[key]; !exists {
+				openTasksByKey[key] = tk
+			}
+		}
+	}
 
 	for _, act := range actions {
 		actType := strings.ToLower(strings.TrimSpace(act.Type))
@@ -846,20 +916,89 @@ func (s *Server) executeWorkspaceActions(
 			if len(kw.AllowedModels) > 0 {
 				defaultProv = kw.AllowedModels[0].Provider
 			}
+			note := store.SanitizeAutomationNote(act.Task.AutomationNote)
+			if note == "" && st == "needs_attention" {
+				note = store.SanitizeAutomationNote(fmt.Sprintf("Workspace AI (%s) が要対応として起票しました（判断内容は会話履歴を参照してください）", kw.Name))
+			}
+
+			// Server-side duplicate guard: if an open task with the same normalized title already exists
+			// in the same project, update it in place instead of creating a duplicate card.
+			ensureOpenTasksIndex()
+			titleTrimmed := strings.TrimSpace(act.Task.Title)
+			dedupeKey := pid + "\x00" + normalizeKanbanTaskTitleKey(titleTrimmed)
+			if existing, dup := openTasksByKey[dedupeKey]; dup {
+				next := existing
+				changed := false
+				if desc := strings.TrimSpace(act.Task.Description); desc != "" && strings.TrimSpace(next.Description) == "" {
+					next.Description = desc
+					changed = true
+				}
+				if note != "" && note != strings.TrimSpace(next.AutomationNote) {
+					next.AutomationNote = note
+					changed = true
+				}
+				if reqSt := strings.TrimSpace(act.Task.Status); reqSt != "" && store.IsValidTaskStatus(reqSt) && reqSt != next.Status {
+					next.Status = reqSt
+					changed = true
+				}
+				if reqPrio := strings.TrimSpace(act.Task.Priority); store.ValidTaskPriorities[reqPrio] && reqPrio != next.Priority {
+					next.Priority = reqPrio
+					changed = true
+				}
+				if len(act.Task.Labels) > 0 {
+					mergedLabels := mergeUniqueLabels(next.Labels, act.Task.Labels, 32)
+					if len(mergedLabels) != len(next.Labels) {
+						next.Labels = mergedLabels
+						changed = true
+					}
+				}
+				if srcSid := strings.TrimSpace(sourceSessionID); srcSid != "" && next.ActiveSessionID != srcSid {
+					next.ActiveSessionID = srcSid
+					changed = true
+				}
+				if changed {
+					updatedTask, uerr := s.resources.UpdateTask(ctx, userID, next)
+					if uerr != nil {
+						results = append(results, WorkspaceActionResult{Type: actType, Status: "error", Summary: "重複タスクの更新に失敗しました", Detail: uerr.Error()})
+						continue
+					}
+					openTasksByKey[dedupeKey] = updatedTask
+					if s.hub != nil {
+						s.hub.Events().Publish(userID, "task.updated", updatedTask)
+					}
+					results = append(results, WorkspaceActionResult{
+						Type:    actType,
+						Status:  "applied",
+						Summary: fmt.Sprintf("既存タスク「%s」と重複するため新規起票せず更新しました (%s)", updatedTask.Title, updatedTask.Status),
+					})
+				} else {
+					results = append(results, WorkspaceActionResult{
+						Type:    actType,
+						Status:  "applied",
+						Summary: fmt.Sprintf("既存タスク「%s」と重複するため新規起票をスキップしました", existing.Title),
+					})
+				}
+				continue
+			}
+
 			created, cerr := s.resources.CreateTask(ctx, userID, store.Task{
-				ProjectID:      pid,
-				Title:          strings.TrimSpace(act.Task.Title),
-				Description:    strings.TrimSpace(act.Task.Description),
-				Status:         st,
-				Priority:       prio,
-				Labels:         cleanStringList(act.Task.Labels, 32),
-				TargetProvider: defaultProv,
-				AutomationNote: store.SanitizeAutomationNote(act.Task.AutomationNote),
-				ParentTaskID:   strings.TrimSpace(act.Task.ParentTaskID),
+				ProjectID:       pid,
+				Title:           titleTrimmed,
+				Description:     strings.TrimSpace(act.Task.Description),
+				Status:          st,
+				Priority:        prio,
+				Labels:          cleanStringList(act.Task.Labels, 32),
+				TargetProvider:  defaultProv,
+				ActiveSessionID: strings.TrimSpace(sourceSessionID),
+				AutomationNote:  note,
+				ParentTaskID:    strings.TrimSpace(act.Task.ParentTaskID),
 			})
 			if cerr != nil {
 				results = append(results, WorkspaceActionResult{Type: actType, Status: "error", Summary: "タスク起票に失敗しました", Detail: cerr.Error()})
 				continue
+			}
+			if !isKanbanTaskClosedStatus(created.Status) {
+				openTasksByKey[dedupeKey] = created
 			}
 			if s.hub != nil {
 				s.hub.Events().Publish(userID, "task.created", created)
@@ -904,6 +1043,13 @@ func (s *Server) executeWorkspaceActions(
 			}
 			if act.Task.AutomationNote != "" {
 				next.AutomationNote = store.SanitizeAutomationNote(act.Task.AutomationNote)
+			} else if next.Status == "needs_attention" && strings.TrimSpace(next.AutomationNote) == "" {
+				next.AutomationNote = store.SanitizeAutomationNote(fmt.Sprintf("Workspace AI (%s) が要対応へ更新しました（判断内容は会話履歴を参照してください）", kw.Name))
+			}
+			if srcSid := strings.TrimSpace(sourceSessionID); srcSid != "" {
+				if strings.TrimSpace(next.ActiveSessionID) == "" || next.Status == "needs_attention" || next.Status == "in_review" {
+					next.ActiveSessionID = srcSid
+				}
 			}
 			if len(act.Task.Labels) > 0 {
 				next.Labels = cleanStringList(act.Task.Labels, 32)
@@ -1059,6 +1205,20 @@ func (s *Server) executeWorkspaceActions(
 	return results
 }
 
+func (s *Server) resolveAutonomousRunAgent(
+	ctx context.Context,
+	userID string,
+	provider string,
+	proj *store.Project,
+) (store.Agent, error) {
+	// If the project is pinned to a specific machine, never silently fall back to another machine.
+	requestedAgentID := ""
+	if proj != nil && strings.TrimSpace(proj.AgentID) != "" {
+		requestedAgentID = strings.TrimSpace(proj.AgentID)
+	}
+	return s.pickOnlineAgentForWorkspaceProvider(ctx, userID, requestedAgentID, provider, proj, nil)
+}
+
 func (s *Server) launchAutonomousWorkspaceRun(
 	ctx context.Context,
 	userID string,
@@ -1070,6 +1230,7 @@ func (s *Server) launchAutonomousWorkspaceRun(
 		return
 	}
 	var taskID string
+	var createdTask store.Task
 	if spec.TrackAsTask && proj != nil {
 		title := strings.TrimSpace(spec.Title)
 		if title == "" {
@@ -1081,32 +1242,70 @@ func (s *Server) launchAutonomousWorkspaceRun(
 			Description:    spec.Prompt,
 			Status:         "in_progress",
 			Priority:       "medium",
+			TargetAgentID:  strings.TrimSpace(proj.AgentID),
 			TargetProvider: spec.Provider,
 			AgentStatus:    "running",
 			AutomationNote: store.SanitizeAutomationNote("Workspace AI が自律実行中 (" + spec.Provider + ")"),
 		}); err == nil {
 			taskID = created.ID
+			createdTask = created
 			s.hub.Events().Publish(userID, "task.created", created)
 		}
 	}
 
-	targetAgent, err := s.pickOnlineAgentForWorkspace(ctx, userID, "", proj)
+	targetAgent, err := s.resolveAutonomousRunAgent(ctx, userID, spec.Provider, proj)
 	if err != nil {
+		if taskID != "" && s.resources != nil {
+			createdTask.AgentStatus = "failed"
+			createdTask.Status = "needs_attention"
+			createdTask.AutomationNote = store.SanitizeAutomationNote("自律実行の開始に失敗: " + err.Error())
+			if updated, uerr := s.resources.UpdateTask(ctx, userID, createdTask); uerr == nil {
+				s.hub.Events().Publish(userID, "task.updated", updated)
+			}
+		}
 		return
 	}
-	workDir := ""
+	var matched []store.Project
 	if proj != nil {
-		workDir = strings.TrimSpace(proj.RepoPath)
+		matched = []store.Project{*proj}
+	} else if s.resources != nil {
+		if allProjs, perr := s.resources.ListProjects(ctx, userID); perr == nil {
+			agents, _ := s.resources.ListAgents(ctx, userID)
+			matched = resolveWorkspaceProjects(kw, allProjs, agents)
+		}
 	}
-	if workDir == "" && len(targetAgent.AllowedRoots) > 0 {
-		workDir = strings.TrimSpace(targetAgent.AllowedRoots[0])
+	var workDir string
+	if proj != nil || len(matched) > 0 {
+		workDir = selectStrictWorkspaceWorkDir(targetAgent, proj, matched, func(dir string) bool {
+			return s.probeAgentDirExists(ctx, userID, targetAgent.ID, dir)
+		})
+		if workDir == "" {
+			if taskID != "" && s.resources != nil {
+				createdTask.AgentStatus = "failed"
+				createdTask.Status = "needs_attention"
+				createdTask.AutomationNote = store.SanitizeAutomationNote("自律実行の開始に失敗: 対象プロジェクトのディレクトリがエージェント上に存在しません（Workspace 外へのフォールバックを防止しました）")
+				if updated, uerr := s.resources.UpdateTask(ctx, userID, createdTask); uerr == nil {
+					s.hub.Events().Publish(userID, "task.updated", updated)
+				}
+			}
+			return
+		}
+	} else {
+		workDir = selectVerifiedWorkspaceWorkDir(targetAgent, nil, nil, func(dir string) bool {
+			return s.probeAgentDirExists(ctx, userID, targetAgent.ID, dir)
+		})
 	}
 	title := strings.TrimSpace(spec.Title)
 	if title == "" {
 		title = fmt.Sprintf("[Auto] %s", kw.Name)
 	}
-	fullPrompt := appendAutonomousKanbanHint(spec.Prompt, kw, proj)
-	_, _ = s.startAgentSessionEx(ctx, userID, agentSessionStartOpts{
+	focusProjectID := ""
+	if proj != nil {
+		focusProjectID = proj.ID
+	}
+	openTasks := s.listWorkspaceOpenKanbanTasks(ctx, userID, kw, matched, focusProjectID)
+	fullPrompt := appendAutonomousKanbanHint(spec.Prompt, kw, proj, matched, openTasks)
+	sess, serr := s.startAgentSessionEx(ctx, userID, agentSessionStartOpts{
 		AgentID:           targetAgent.ID,
 		KanbanWorkspaceID: kw.ID,
 		SessionRole:       "workspace_auto",
@@ -1119,9 +1318,172 @@ func (s *Server) launchAutonomousWorkspaceRun(
 		DisplayPrompt:     spec.Prompt,
 		EffectivePrompt:   fullPrompt,
 	})
+	if taskID != "" && s.resources != nil {
+		if serr != nil {
+			createdTask.AgentStatus = "failed"
+			createdTask.Status = "needs_attention"
+			createdTask.AutomationNote = store.SanitizeAutomationNote("自律実行の起動に失敗: " + serr.Error())
+			if sess.ID != "" {
+				createdTask.ActiveSessionID = sess.ID
+			}
+			if updated, uerr := s.resources.UpdateTask(ctx, userID, createdTask); uerr == nil {
+				s.hub.Events().Publish(userID, "task.updated", updated)
+			}
+		} else if sess.ID != "" {
+			createdTask.ActiveSessionID = sess.ID
+			if updated, uerr := s.resources.UpdateTask(ctx, userID, createdTask); uerr == nil {
+				s.hub.Events().Publish(userID, "task.updated", updated)
+			}
+		}
+	}
 }
 
-func appendAutonomousKanbanHint(prompt string, kw store.KanbanWorkspace, proj *store.Project) string {
+func isKanbanTaskClosedStatus(status string) bool {
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case "done", "completed", "resolved", "cancelled":
+		return true
+	default:
+		return false
+	}
+}
+
+func normalizeKanbanTaskTitleKey(title string) string {
+	s := strings.ReplaceAll(strings.TrimSpace(title), "\u3000", " ")
+	fields := strings.Fields(strings.ToLower(s))
+	return strings.Join(fields, " ")
+}
+
+func mergeUniqueLabels(existing, incoming []string, limit int) []string {
+	seen := make(map[string]bool, len(existing)+len(incoming))
+	out := make([]string, 0, len(existing)+len(incoming))
+	add := func(items []string) {
+		for _, raw := range items {
+			s := strings.TrimSpace(raw)
+			if s == "" {
+				continue
+			}
+			k := strings.ToLower(s)
+			if seen[k] {
+				continue
+			}
+			seen[k] = true
+			out = append(out, s)
+			if limit > 0 && len(out) >= limit {
+				return
+			}
+		}
+	}
+	add(existing)
+	if limit <= 0 || len(out) < limit {
+		add(incoming)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func truncatePromptSnippet(raw string, maxRunes int) string {
+	s := strings.Join(strings.Fields(strings.TrimSpace(raw)), " ")
+	if s == "" || maxRunes <= 0 {
+		return ""
+	}
+	runes := []rune(s)
+	if len(runes) <= maxRunes {
+		return s
+	}
+	return string(runes[:maxRunes]) + "…"
+}
+
+func formatKanbanTasksForPrompt(tasks []store.Task, maxTasks int) string {
+	if len(tasks) == 0 {
+		return "- なし（現在未完了のカンバンタスクはありません）\n"
+	}
+	if maxTasks <= 0 {
+		maxTasks = 50
+	}
+	limit := len(tasks)
+	if limit > maxTasks {
+		limit = maxTasks
+	}
+	var b strings.Builder
+	for _, tk := range tasks[:limit] {
+		fmt.Fprintf(&b, "- task_id=%s project_id=%s status=%s priority=%s title=%q",
+			tk.ID, tk.ProjectID, tk.Status, tk.Priority, tk.Title)
+		if len(tk.Labels) > 0 {
+			fmt.Fprintf(&b, " labels=[%s]", strings.Join(tk.Labels, ", "))
+		}
+		if desc := truncatePromptSnippet(tk.Description, 120); desc != "" {
+			fmt.Fprintf(&b, " desc=%q", desc)
+		}
+		if note := truncatePromptSnippet(tk.AutomationNote, 120); note != "" {
+			fmt.Fprintf(&b, " note=%q", note)
+		}
+		b.WriteString("\n")
+	}
+	if len(tasks) > limit {
+		fmt.Fprintf(&b, "- ... (他 %d 件の未完了タスクあり)\n", len(tasks)-limit)
+	}
+	return b.String()
+}
+
+func (s *Server) listWorkspaceOpenKanbanTasks(
+	ctx context.Context,
+	userID string,
+	kw store.KanbanWorkspace,
+	matchedProjects []store.Project,
+	focusProjectID string,
+) []store.Task {
+	if s.resources == nil || strings.TrimSpace(userID) == "" {
+		return nil
+	}
+	if len(matchedProjects) == 0 {
+		projects, err := s.resources.ListProjects(ctx, userID)
+		if err != nil {
+			return nil
+		}
+		agents, _ := s.resources.ListAgents(ctx, userID)
+		matchedProjects = resolveWorkspaceProjects(kw, projects, agents)
+	}
+	if len(matchedProjects) == 0 {
+		return nil
+	}
+	projByID := make(map[string]store.Project, len(matchedProjects))
+	for _, mp := range matchedProjects {
+		projByID[mp.ID] = mp
+	}
+	allTasks, err := s.resources.ListTasks(ctx, userID, "", "")
+	if err != nil {
+		return nil
+	}
+	focusProjectID = strings.TrimSpace(focusProjectID)
+	focused := make([]store.Task, 0)
+	others := make([]store.Task, 0)
+	filterCEL := strings.TrimSpace(kw.FilterCEL)
+	for _, tk := range allTasks {
+		proj, ok := projByID[tk.ProjectID]
+		if !ok {
+			continue
+		}
+		if isKanbanTaskClosedStatus(tk.Status) {
+			continue
+		}
+		if filterCEL != "" {
+			okCEL, evalErr := kanban.EvalCEL(filterCEL, buildTaskIssueContext(tk, proj))
+			if evalErr != nil || !okCEL {
+				continue
+			}
+		}
+		if focusProjectID != "" && tk.ProjectID == focusProjectID {
+			focused = append(focused, tk)
+		} else {
+			others = append(others, tk)
+		}
+	}
+	return append(focused, others...)
+}
+
+func appendAutonomousKanbanHint(prompt string, kw store.KanbanWorkspace, proj *store.Project, matchedProjects []store.Project, openTasks []store.Task) string {
 	pid := ""
 	if proj != nil {
 		pid = proj.ID
@@ -1133,41 +1495,232 @@ func appendAutonomousKanbanHint(prompt string, kw store.KanbanWorkspace, proj *s
 	if pid != "" {
 		fmt.Fprintf(&b, ", project_id: %s", pid)
 	}
-	b.WriteString("\n人の確認・承認・対応が必要な事項を見つけた場合のみ、MCP ツールまたは返答末尾の `vp-workspace-actions` ブロックでカンバンに起票/更新してください（正常・問題なしの場合は起票不要です）:\n")
+	b.WriteString("\n\n対象プロジェクト（この範囲のみ調査・操作可能）:\n")
+	if proj != nil {
+		fmt.Fprintf(&b, "- %s (project_id: %s, path: %s)\n", proj.Name, proj.ID, strings.TrimSpace(proj.RepoPath))
+	} else if len(matchedProjects) > 0 {
+		for _, mp := range matchedProjects {
+			fmt.Fprintf(&b, "- %s (project_id: %s, path: %s)\n", mp.Name, mp.ID, strings.TrimSpace(mp.RepoPath))
+		}
+	} else {
+		b.WriteString("- (対象プロジェクト未設定)\n")
+	}
+	b.WriteString("\n【スコープ厳守（最重要）】:\n")
+	b.WriteString("- ファイル読み取り・探索・コマンド実行・脆弱性スキャン・報告・タスク起票は、必ず上記の対象プロジェクト（およびその path 配下）のみに限定してください。\n")
+	b.WriteString("- Workspace 外のプロジェクト、親ディレクトリ (`..`)、隣接する別リポジトリや他ディレクトリのファイルは絶対に読み取り・スキャン・報告・起票しないでください。\n")
+	fmt.Fprintf(&b, "- MCP list_projects / list_tasks を呼ぶ場合は必ず `kanban_workspace_id: %q` を指定し、Workspace 内のリソースのみを参照してください。\n", kw.ID)
+	b.WriteString("\n現在のカンバンタスク（未完了・起票前に必ずタイトル・内容・ラベル・メモを確認してください）:\n")
+	b.WriteString(formatKanbanTasksForPrompt(openTasks, 50))
+	b.WriteString("\nカンバン起票・更新の判断ルール（重複防止）:\n")
+	b.WriteString("1. 起票前に必ず上記の既存カンバンタスクの内容を確認し、今回見つけた事項と同一・重複・包含関係にないか判断してください。\n")
+	b.WriteString("2. 既に同じ内容・同趣旨の未完了タスクがある場合は **絶対に `create_task` で重複起票せず**、新しい知見・状態変化があるときだけ `update_task`（該当 `task_id` を指定）で `automation_note` 等を更新してください。変化がなければ起票も更新も不要です。\n")
+	b.WriteString("3. 既存タスクに該当しない新規の要確認・要承認・要対応事項を見つけた場合のみ、MCP ツールまたは返答末尾の `vp-workspace-actions` ブロックで `create_task` してください（正常・問題なしの場合は起票不要です）:\n")
 	b.WriteString("```vp-workspace-actions\n")
-	fmt.Fprintf(&b, "{\"actions\":[{\"type\":\"create_task\",\"task\":{\"project_id\":%q,\"title\":\"...\",\"description\":\"...\",\"status\":\"in_review\",\"priority\":\"high\",\"automation_note\":\"...\"}}]}\n", pid)
+	fmt.Fprintf(&b, "{\"actions\":[{\"type\":\"create_task\",\"task\":{\"project_id\":%q,\"title\":\"...\",\"description\":\"...\",\"status\":\"in_review\",\"priority\":\"high\",\"automation_note\":\"...\"}},{\"type\":\"update_task\",\"task_id\":\"<既存task_id>\",\"task\":{\"status\":\"in_review\",\"automation_note\":\"最新の調査所見\"}}]}\n", pid)
 	b.WriteString("```\n")
 	return b.String()
 }
 
+func agentSupportsProvider(ag store.Agent, provider string) bool {
+	want := normalizeWorkspaceProviderName(provider)
+	if want == "" || want == "shell" {
+		return true
+	}
+	if len(ag.Providers) == 0 {
+		return true
+	}
+	for _, p := range ag.Providers {
+		if normalizeWorkspaceProviderName(p) == want {
+			return true
+		}
+	}
+	return false
+}
+
+func shouldReuseWorkspaceChatSession(existing store.AgentSession, provider, requestedAgentID string) bool {
+	if !strings.EqualFold(existing.Provider, provider) {
+		return false
+	}
+	if requestedAgentID != "" && existing.AgentID != requestedAgentID {
+		return false
+	}
+	// Never keep retrying a failed initial session that never established a native external session;
+	// starting fresh avoids getting stuck on a stale or missing work_dir.
+	if strings.EqualFold(existing.Status, "failed") && strings.TrimSpace(existing.ExternalSessionID) == "" {
+		return false
+	}
+	return true
+}
+
+// selectStrictWorkspaceWorkDir selects a verified work_dir strictly from the targeted project(s)
+// belonging to the workspace on ag, and NEVER falls back to parent ag.AllowedRoots.
+// When primaryProj is non-nil (e.g. per_project schedule or targeted autonomous run), only primaryProj.RepoPath is eligible.
+// When primaryProj is nil (workspace-wide run), any existing matchedProjects repo_path on ag is eligible.
+func selectStrictWorkspaceWorkDir(ag store.Agent, primaryProj *store.Project, matchedProjects []store.Project, dirExists func(string) bool) string {
+	seen := make(map[string]bool)
+	candidates := make([]string, 0, len(matchedProjects)+1)
+	addCandidate := func(raw string) {
+		c := strings.TrimSpace(raw)
+		if c == "" || seen[c] {
+			return
+		}
+		seen[c] = true
+		candidates = append(candidates, c)
+	}
+	if primaryProj != nil {
+		if strings.TrimSpace(primaryProj.AgentID) == "" || primaryProj.AgentID == ag.ID {
+			addCandidate(primaryProj.RepoPath)
+		}
+	} else {
+		for _, mp := range matchedProjects {
+			if strings.TrimSpace(mp.AgentID) == "" || mp.AgentID == ag.ID {
+				addCandidate(mp.RepoPath)
+			}
+		}
+	}
+	for _, cand := range candidates {
+		if dirExists == nil || dirExists(cand) {
+			return cand
+		}
+	}
+	return ""
+}
+
+func isWorkDirWithinMatchedProjects(workDir string, matchedProjects []store.Project) bool {
+	wd := strings.TrimRight(strings.TrimSpace(workDir), `/\`)
+	if wd == "" {
+		return false
+	}
+	for _, mp := range matchedProjects {
+		rp := strings.TrimRight(strings.TrimSpace(mp.RepoPath), `/\`)
+		if rp == "" {
+			continue
+		}
+		if strings.EqualFold(wd, rp) {
+			return true
+		}
+	}
+	return false
+}
+
+func selectVerifiedWorkspaceWorkDir(ag store.Agent, primaryProj *store.Project, matchedProjects []store.Project, dirExists func(string) bool) string {
+	seen := make(map[string]bool)
+	candidates := make([]string, 0, len(matchedProjects)+len(ag.AllowedRoots)+1)
+	addCandidate := func(raw string) {
+		c := strings.TrimSpace(raw)
+		if c == "" || seen[c] {
+			return
+		}
+		seen[c] = true
+		candidates = append(candidates, c)
+	}
+	if primaryProj != nil && (strings.TrimSpace(primaryProj.AgentID) == "" || primaryProj.AgentID == ag.ID) {
+		addCandidate(primaryProj.RepoPath)
+	}
+	for _, mp := range matchedProjects {
+		if strings.TrimSpace(mp.AgentID) == "" || mp.AgentID == ag.ID {
+			addCandidate(mp.RepoPath)
+		}
+	}
+	for _, root := range ag.AllowedRoots {
+		addCandidate(root)
+	}
+	for _, cand := range candidates {
+		if dirExists == nil || dirExists(cand) {
+			return cand
+		}
+	}
+	return ""
+}
+
+func (s *Server) probeAgentDirExists(ctx context.Context, userID, agentID, dir string) bool {
+	dir = strings.TrimSpace(dir)
+	if dir == "" || s.hub == nil || !s.hub.IsOnline(userID, agentID) {
+		return false
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	var res hub.BrowseDirResult
+	if err := s.hub.Call(probeCtx, userID, agentID, "fs.browse", hub.BrowseDirParams{Path: dir}, &res); err != nil {
+		return false
+	}
+	return res.Exists
+}
+
 func (s *Server) pickOnlineAgentForWorkspace(ctx context.Context, userID, requestedAgentID string, primaryProj *store.Project) (store.Agent, error) {
+	return s.pickOnlineAgentForWorkspaceProvider(ctx, userID, requestedAgentID, "", primaryProj, nil)
+}
+
+func (s *Server) pickOnlineAgentForWorkspaceProvider(
+	ctx context.Context,
+	userID, requestedAgentID, provider string,
+	primaryProj *store.Project,
+	matchedProjects []store.Project,
+) (store.Agent, error) {
 	if s.resources == nil {
 		return store.Agent{}, hub.ErrAgentOffline
 	}
-	agentID := strings.TrimSpace(requestedAgentID)
-	if agentID == "" && primaryProj != nil {
-		agentID = strings.TrimSpace(primaryProj.AgentID)
+	isOnline := func(a store.Agent) bool {
+		return a.Status != "revoked" && (s.hub == nil || s.hub.IsOnline(userID, a.ID))
 	}
-	if agentID != "" {
-		ag, err := s.resources.GetAgent(ctx, userID, agentID)
+
+	// Explicit requested agent_id takes strict precedence.
+	if reqID := strings.TrimSpace(requestedAgentID); reqID != "" {
+		ag, err := s.resources.GetAgent(ctx, userID, reqID)
 		if err != nil {
 			return store.Agent{}, err
 		}
-		if ag.Status == "revoked" || (s.hub != nil && !s.hub.IsOnline(userID, ag.ID)) {
+		if !isOnline(ag) {
 			return store.Agent{}, hub.ErrAgentOffline
 		}
 		return ag, nil
 	}
+
 	agents, err := s.resources.ListAgents(ctx, userID)
 	if err != nil {
 		return store.Agent{}, err
 	}
+	onlineByID := make(map[string]store.Agent, len(agents))
+	onlineList := make([]store.Agent, 0, len(agents))
 	for _, a := range agents {
-		if a.Status != "revoked" && (s.hub == nil || s.hub.IsOnline(userID, a.ID)) {
-			return a, nil
+		if isOnline(a) {
+			onlineByID[a.ID] = a
+			onlineList = append(onlineList, a)
 		}
 	}
-	return store.Agent{}, hub.ErrAgentOffline
+	if len(onlineList) == 0 {
+		return store.Agent{}, hub.ErrAgentOffline
+	}
+
+	// 1. Primary project's agent if online and supports the provider
+	if primaryProj != nil && strings.TrimSpace(primaryProj.AgentID) != "" {
+		if ag, ok := onlineByID[primaryProj.AgentID]; ok && agentSupportsProvider(ag, provider) {
+			return ag, nil
+		}
+	}
+	// 2. Any matched project's agent that is online and supports the provider
+	for _, mp := range matchedProjects {
+		if strings.TrimSpace(mp.AgentID) == "" {
+			continue
+		}
+		if ag, ok := onlineByID[mp.AgentID]; ok && agentSupportsProvider(ag, provider) {
+			return ag, nil
+		}
+	}
+	// 3. Any online agent that supports the provider
+	for _, ag := range onlineList {
+		if agentSupportsProvider(ag, provider) {
+			return ag, nil
+		}
+	}
+	// 4. Primary project's agent even if provider list is stale
+	if primaryProj != nil && strings.TrimSpace(primaryProj.AgentID) != "" {
+		if ag, ok := onlineByID[primaryProj.AgentID]; ok {
+			return ag, nil
+		}
+	}
+	// 5. Fallback to first online agent
+	return onlineList[0], nil
 }
 
 // REST Handlers for Chat-First Autonomous Workspaces
@@ -1182,6 +1735,7 @@ func (s *Server) handleWorkspaceChat(w http.ResponseWriter, r *http.Request) {
 		Model           string                  `json:"model"`
 		ReasoningEffort string                  `json:"reasoning_effort"`
 		AgentID         string                  `json:"agent_id"`
+		SessionID       string                  `json:"session_id"`
 		PermissionMode  string                  `json:"permission_mode"`
 		NewSession      bool                    `json:"new_session"`
 		Attachments     []hub.SessionAttachment `json:"attachments"`
@@ -1238,25 +1792,15 @@ func (s *Server) handleWorkspaceChat(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Load open Kanban tasks scoped to this workspace for context
-	allTasks, _ := s.resources.ListTasks(r.Context(), p.User.ID, "", "")
-	matchedIDSet := make(map[string]bool, len(matchedProjects))
-	for _, mp := range matchedProjects {
-		matchedIDSet[mp.ID] = true
-	}
-	openTasks := make([]store.Task, 0)
-	for _, tk := range allTasks {
-		if !matchedIDSet[tk.ProjectID] {
-			continue
-		}
-		if tk.Status == "done" || tk.Status == "completed" || tk.Status == "resolved" || tk.Status == "cancelled" {
-			continue
-		}
-		openTasks = append(openTasks, tk)
-	}
+	// Load open Kanban tasks scoped to this workspace (including FilterCEL) for context
+	openTasks := s.listWorkspaceOpenKanbanTasks(r.Context(), p.User.ID, kw, matchedProjects, "")
 
-	effectivePrompt := buildWorkspaceChatPrompt(kw, matchedProjects, openTasks, req.Prompt)
+	effectivePrompt := buildWorkspaceChatPrompt(kw, matchedProjects, agents, openTasks, req.Prompt)
 
+	existingSessionID := kw.ChatSessionID
+	if sid := strings.TrimSpace(req.SessionID); sid != "" {
+		existingSessionID = sid
+	}
 	launchInput := workspaceChatLaunchInput{
 		AgentID:           strings.TrimSpace(req.AgentID),
 		Provider:          prov,
@@ -1267,20 +1811,20 @@ func (s *Server) handleWorkspaceChat(w http.ResponseWriter, r *http.Request) {
 		EffectivePrompt:   effectivePrompt,
 		Attachments:       req.Attachments,
 		NewSession:        req.NewSession,
-		ExistingSessionID: kw.ChatSessionID,
+		ExistingSessionID: existingSessionID,
 	}
 	if primaryProj != nil {
 		launchInput.WorkDir = strings.TrimSpace(primaryProj.RepoPath)
-		if launchInput.AgentID == "" {
-			launchInput.AgentID = strings.TrimSpace(primaryProj.AgentID)
-		}
 	}
 
 	var sess store.AgentSession
 	if s.workspaceChatLauncher != nil {
+		if launchInput.AgentID == "" && primaryProj != nil {
+			launchInput.AgentID = strings.TrimSpace(primaryProj.AgentID)
+		}
 		sess, err = s.workspaceChatLauncher(r.Context(), p.User.ID, kw, launchInput)
 	} else {
-		sess, err = s.launchWorkspaceChatSession(r.Context(), p.User.ID, kw, primaryProj, launchInput)
+		sess, err = s.launchWorkspaceChatSession(r.Context(), p.User.ID, kw, primaryProj, matchedProjects, launchInput)
 	}
 	if err != nil {
 		handleStoreErr(w, err)
@@ -1316,30 +1860,64 @@ func (s *Server) launchWorkspaceChatSession(
 	userID string,
 	kw store.KanbanWorkspace,
 	primaryProj *store.Project,
+	matchedProjects []store.Project,
 	in workspaceChatLaunchInput,
 ) (store.AgentSession, error) {
 	if s.store == nil || s.hub == nil {
 		return store.AgentSession{}, fmt.Errorf("store or hub unavailable")
 	}
 
-	// Reuse active chat session if requested and compatible with the chosen provider/agent
+	// Reuse active chat session if requested, belongs to this workspace, healthy, and compatible with provider/agent.
 	if !in.NewSession && strings.TrimSpace(in.ExistingSessionID) != "" {
 		if existing, gerr := s.store.GetAgentSession(ctx, userID, in.ExistingSessionID); gerr == nil {
-			sameProvider := strings.EqualFold(existing.Provider, in.Provider)
-			agentMatches := in.AgentID == "" || existing.AgentID == in.AgentID
-			if sameProvider && agentMatches && s.hub.IsOnline(userID, existing.AgentID) {
+			belongsToWorkspace := existing.KanbanWorkspaceID == "" || existing.KanbanWorkspaceID == kw.ID
+			if belongsToWorkspace &&
+				shouldReuseWorkspaceChatSession(existing, in.Provider, in.AgentID) &&
+				s.hub.IsOnline(userID, existing.AgentID) {
+				needsDirFix := strings.TrimSpace(existing.WorkDir) == "" ||
+					!s.probeAgentDirExists(ctx, userID, existing.AgentID, existing.WorkDir) ||
+					(len(matchedProjects) > 0 && !isWorkDirWithinMatchedProjects(existing.WorkDir, matchedProjects))
+				if needsDirFix {
+					if ag, aerr := s.resources.GetAgent(ctx, userID, existing.AgentID); aerr == nil {
+						probe := func(dir string) bool {
+							return s.probeAgentDirExists(ctx, userID, ag.ID, dir)
+						}
+						if len(matchedProjects) > 0 {
+							if strictDir := selectStrictWorkspaceWorkDir(ag, primaryProj, matchedProjects, probe); strictDir != "" {
+								existing.WorkDir = strictDir
+							} else if strictAny := selectStrictWorkspaceWorkDir(ag, nil, matchedProjects, probe); strictAny != "" {
+								existing.WorkDir = strictAny
+							}
+						} else {
+							existing.WorkDir = selectVerifiedWorkspaceWorkDir(ag, primaryProj, matchedProjects, probe)
+						}
+					} else {
+						existing.WorkDir = ""
+					}
+				}
 				return s.continueWorkspaceChatSession(ctx, userID, existing, in)
 			}
 		}
 	}
 
-	targetAgent, err := s.pickOnlineAgentForWorkspace(ctx, userID, in.AgentID, primaryProj)
+	targetAgent, err := s.pickOnlineAgentForWorkspaceProvider(ctx, userID, in.AgentID, in.Provider, primaryProj, matchedProjects)
 	if err != nil {
 		return store.AgentSession{}, err
 	}
-	workDir := strings.TrimSpace(in.WorkDir)
-	if workDir == "" && len(targetAgent.AllowedRoots) > 0 {
-		workDir = strings.TrimSpace(targetAgent.AllowedRoots[0])
+	probe := func(dir string) bool {
+		return s.probeAgentDirExists(ctx, userID, targetAgent.ID, dir)
+	}
+	var workDir string
+	if len(matchedProjects) > 0 {
+		workDir = selectStrictWorkspaceWorkDir(targetAgent, primaryProj, matchedProjects, probe)
+		if workDir == "" {
+			workDir = selectStrictWorkspaceWorkDir(targetAgent, nil, matchedProjects, probe)
+		}
+		if workDir == "" {
+			return store.AgentSession{}, fmt.Errorf("workspace target project directory does not exist on agent %s", targetAgent.Name)
+		}
+	} else {
+		workDir = selectVerifiedWorkspaceWorkDir(targetAgent, primaryProj, matchedProjects, probe)
 	}
 	title := fmt.Sprintf("[Workspace] %s", kw.Name)
 	return s.startAgentSessionEx(ctx, userID, agentSessionStartOpts{

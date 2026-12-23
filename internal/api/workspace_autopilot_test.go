@@ -382,3 +382,548 @@ func TestWorkspaceSimpleAutomationManagementEndpointsAndMCP(t *testing.T) {
 		t.Fatalf("expected MCP upsert_workspace_schedule to succeed, got %s", recMCPOK.Body.String())
 	}
 }
+
+func TestWorkspaceChatWorkDirFallbackAndSessionReuse(t *testing.T) {
+	// 1. Failed session without ExternalSessionID must NOT be reused (prevents sticky broken work_dir)
+	failedNoExt := store.AgentSession{
+		ID:       "sess-fail",
+		AgentID:  "ag-1",
+		Provider: "agy",
+		Status:   "failed",
+		WorkDir:  "/home/dev/workspace/legacy-ops",
+	}
+	if shouldReuseWorkspaceChatSession(failedNoExt, "agy", "ag-1") {
+		t.Fatalf("expected failed session without external_session_id NOT to be reused")
+	}
+
+	// Completed session with matching provider/agent can be reused
+	okSess := store.AgentSession{
+		ID:                "sess-ok",
+		AgentID:           "ag-1",
+		Provider:          "agy",
+		Status:            "completed",
+		ExternalSessionID: "ext-123",
+		WorkDir:           "/home/dev/workspace",
+	}
+	if !shouldReuseWorkspaceChatSession(okSess, "agy", "ag-1") {
+		t.Fatalf("expected healthy completed session to be reused")
+	}
+
+	// 2. WorkDir selection skips projects on different agents and missing dirs, falling back cleanly
+	agA := store.Agent{
+		ID:           "ag-a",
+		Providers:    []string{"agy", "claude"},
+		AllowedRoots: []string{"/home/dev/workspace"},
+	}
+	projects := []store.Project{
+		{ID: "p-other-agent", AgentID: "ag-b", RepoPath: "/other/host/repo"},
+		{ID: "p-missing", AgentID: "ag-a", RepoPath: "/home/dev/workspace/legacy-ops"},
+		{ID: "p-exists", AgentID: "ag-a", RepoPath: "/home/dev/workspace/app-main"},
+	}
+	existsFn := func(dir string) bool {
+		return dir == "/home/dev/workspace/app-main" || dir == "/home/dev/workspace"
+	}
+	// When primary project is missing on ag-a, falls back to another existing matched project on ag-a
+	got := selectVerifiedWorkspaceWorkDir(agA, &projects[1], projects, existsFn)
+	if got != "/home/dev/workspace/app-main" {
+		t.Fatalf("expected fallback to existing project dir, got %q", got)
+	}
+	// When NO project dir exists on ag-a, falls back to existing allowed root (or "")
+	gotRoot := selectVerifiedWorkspaceWorkDir(agA, &projects[1], projects[:2], existsFn)
+	if gotRoot != "/home/dev/workspace" {
+		t.Fatalf("expected fallback to allowed root, got %q", gotRoot)
+	}
+	// When project belongs to a different agent, never returns other agent's repo path
+	gotOther := selectVerifiedWorkspaceWorkDir(agA, &projects[0], projects[:1], func(string) bool { return true })
+	if gotOther == "/other/host/repo" {
+		t.Fatalf("must not use repo_path from another agent, got %q", gotOther)
+	}
+
+	// 3. Provider matching prefers agent that has requested provider installed
+	agNoAgy := store.Agent{ID: "ag-no-agy", Providers: []string{"claude"}}
+	agWithAgy := store.Agent{ID: "ag-with-agy", Providers: []string{"agy", "claude"}}
+	if !agentSupportsProvider(agWithAgy, "agy") {
+		t.Fatalf("expected agWithAgy to support agy")
+	}
+	if agentSupportsProvider(agNoAgy, "agy") {
+		t.Fatalf("expected agNoAgy not to support agy")
+	}
+}
+
+func TestCollectLatestTurnAssistantTextPreservesStreamingDeltas(t *testing.T) {
+	// Simulate ACP/agy streaming assistant_message chunks where JSON keys and strings are split mid-token.
+	events := []store.SessionEvent{
+		{ID: 1, Kind: "user_prompt", Payload: json.RawMessage(`{"text":"毎朝9時に依存関係の脆弱性を調べて"}`)},
+		{ID: 2, Kind: "assistant_message", Payload: json.RawMessage(`{"text":"スケジュールを有効化しました。\n\n` + "```vp-workspace-actions\\n{\\n  \\\"actions\\\": [\\n    {\\n      \\\"type\\\": \\\"upsert_schedule\\\",\\n      \\\"schedule\\\": {\\n        \\\"id\\\": \\\"default-vuln-scan\\\",\\n        \\\"model" + `","delta":true}`)},
+		{ID: 3, Kind: "assistant_message", Payload: json.RawMessage(`{"text":"\": \"gemini-4-neon\",\n        \"provider\": \"agy\",\n        \"name\": \"脆弱性調査\",\n        \"cron_expr\": \"0 9 * * *\",\n        \"enabled\": true,\n        \"prompt\": \"依存関係を調査して","delta":true}`)},
+		{ID: 4, Kind: "assistant_message", Payload: json.RawMessage(`{"text":"問題があれば起票してください\"\n      }\n    }\n  ]\n}\n` + "```" + `","delta":true}`)},
+	}
+
+	merged := collectLatestTurnAssistantText(events)
+	actions, err := ExtractWorkspaceActions(merged)
+	if err != nil {
+		t.Fatalf("ExtractWorkspaceActions failed: %v\nmerged:\n%s", err, merged)
+	}
+	if len(actions) != 1 || actions[0].Type != "upsert_schedule" || actions[0].Schedule == nil {
+		t.Fatalf("expected 1 upsert_schedule action from streamed deltas, got %+v\nmerged:\n%s", actions, merged)
+	}
+	if actions[0].Schedule.ID != "default-vuln-scan" || !actions[0].Schedule.Enabled || actions[0].Schedule.Model != "gemini-4-neon" {
+		t.Fatalf("unexpected parsed schedule: %+v", actions[0].Schedule)
+	}
+
+	// Non-delta assistant messages separated across events should still be newline-separated.
+	nonDelta := []store.SessionEvent{
+		{ID: 10, Kind: "user_prompt", Payload: json.RawMessage(`{"text":"hello"}`)},
+		{ID: 11, Kind: "assistant_message", Payload: json.RawMessage(`{"text":"line1"}`)},
+		{ID: 12, Kind: "assistant_message", Payload: json.RawMessage(`{"text":"line2"}`)},
+	}
+	if got := collectLatestTurnAssistantText(nonDelta); got != "line1\nline2" {
+		t.Fatalf("expected non-delta messages joined with newline, got %q", got)
+	}
+}
+
+func TestWorkspaceAutopilotProjectAgentAlignment(t *testing.T) {
+	// 1. Orchestrator prompt must expose each project's assigned machine (agent name & id)
+	kw := store.KanbanWorkspace{ID: "kw-1", Name: "Ops"}
+	projects := []store.Project{
+		{ID: "proj-a", Name: "Repo A", RepoPath: "/work/a", AgentID: "agent-a"},
+		{ID: "proj-b", Name: "Repo B", RepoPath: "/work/b", AgentID: "agent-b"},
+	}
+	agents := []store.Agent{
+		{ID: "agent-a", Name: "mac-studio"},
+		{ID: "agent-b", Name: "linux-box"},
+	}
+	prompt := buildWorkspaceChatPrompt(kw, projects, agents, nil, "脆弱性を確認して")
+	if !strings.Contains(prompt, "mac-studio") || !strings.Contains(prompt, "agent-a") {
+		t.Fatalf("expected workspace chat prompt to include project A's machine info, got:\n%s", prompt)
+	}
+	if !strings.Contains(prompt, "linux-box") || !strings.Contains(prompt, "agent-b") {
+		t.Fatalf("expected workspace chat prompt to include project B's machine info, got:\n%s", prompt)
+	}
+
+	// 2. Autonomous run pinned to a project with assigned agent must NOT silently fall back to another machine
+	srv := newTestServer(t)
+	fs := newFakeTenantResourceStore()
+	srv.resources = fs
+	fs.agents["agent-a"] = store.Agent{ID: "agent-a", OwnerUserID: "user-alice", Name: "mac-studio", Status: "revoked", Providers: []string{"claude"}}
+	fs.agents["agent-b"] = store.Agent{ID: "agent-b", OwnerUserID: "user-alice", Name: "linux-box", Status: "online", Providers: []string{"claude"}}
+	srv.hub = nil
+
+	projA := projects[0]
+	if _, err := srv.resolveAutonomousRunAgent(context.Background(), "user-alice", "claude", &projA); err == nil {
+		t.Fatalf("expected error instead of falling back to agent-b when proj-a's assigned agent-a is unavailable")
+	}
+}
+
+func TestWorkspaceAutopilotLinksSourceSessionToTasks(t *testing.T) {
+	srv := newTestServer(t)
+	fs := newFakeTenantResourceStore()
+	srv.resources = fs
+
+	kw := store.KanbanWorkspace{
+		ID:              "kw-sec",
+		OwnerUserID:     "user-alice",
+		Name:            "セキュリティ監視",
+		ProjectIDs:      []string{"proj-alice"},
+		SchedulesSeeded: true,
+		AllowedModels: []store.KanbanWorkspaceModelChoice{
+			{Provider: "claude", Model: "sonnet"},
+		},
+	}
+	fs.kanbanWorkspaces[kw.ID] = kw
+
+	// Existing task with no session and no automation_note
+	fs.tasks["task-existing"] = store.Task{
+		ID:          "task-existing",
+		OwnerUserID: "user-alice",
+		ProjectID:   "proj-alice",
+		Title:       "[Security] existing task",
+		Status:      "todo",
+		Priority:    "high",
+	}
+
+	// 1. create_task with status=needs_attention and omitted automation_note links sourceSessionID & populates fallback note
+	createRes := srv.executeWorkspaceActionsWithSession(
+		context.Background(),
+		"user-alice",
+		kw.ID,
+		"workspace_schedule",
+		"sess-sched-123",
+		[]WorkspaceAction{
+			{
+				Type: "create_task",
+				Task: &WorkspaceActionTask{
+					ProjectID: "proj-alice",
+					Title:     "[Security] gh-action 脆弱性対応",
+					Status:    "needs_attention",
+					Priority:  "high",
+				},
+			},
+		},
+	)
+	if len(createRes) != 1 || createRes[0].Status != "applied" {
+		t.Fatalf("expected create_task applied, got %+v", createRes)
+	}
+	var createdTask store.Task
+	for _, tk := range fs.tasks {
+		if tk.Title == "[Security] gh-action 脆弱性対応" {
+			createdTask = tk
+			break
+		}
+	}
+	if createdTask.ID == "" {
+		t.Fatalf("created task not found in store")
+	}
+	if createdTask.ActiveSessionID != "sess-sched-123" {
+		t.Fatalf("expected ActiveSessionID=sess-sched-123, got %q", createdTask.ActiveSessionID)
+	}
+	if strings.TrimSpace(createdTask.AutomationNote) == "" {
+		t.Fatalf("expected non-empty fallback AutomationNote for needs_attention task")
+	}
+
+	// 2. update_task moving existing task to needs_attention links sourceSessionID & populates fallback note
+	updateRes := srv.executeWorkspaceActionsWithSession(
+		context.Background(),
+		"user-alice",
+		kw.ID,
+		"workspace_auto",
+		"sess-auto-456",
+		[]WorkspaceAction{
+			{
+				Type:   "update_task",
+				TaskID: "task-existing",
+				Task: &WorkspaceActionTask{
+					Status: "needs_attention",
+				},
+			},
+		},
+	)
+	if len(updateRes) != 1 || updateRes[0].Status != "applied" {
+		t.Fatalf("expected update_task applied, got %+v", updateRes)
+	}
+	updated := fs.tasks["task-existing"]
+	if updated.ActiveSessionID != "sess-auto-456" {
+		t.Fatalf("expected updated ActiveSessionID=sess-auto-456, got %q", updated.ActiveSessionID)
+	}
+	if strings.TrimSpace(updated.AutomationNote) == "" {
+		t.Fatalf("expected non-empty fallback AutomationNote on needs_attention update")
+	}
+}
+
+func TestWorkspaceAutopilotKanbanContextAndDeduplication(t *testing.T) {
+	// 1. Autonomous hint (used by schedules & autonomous runs) must include existing open Kanban tasks
+	//    (with id, project_id, status, labels, description/note snippets) and deduplication / update_task guidance.
+	kw := store.KanbanWorkspace{
+		ID:          "kw-dedupe",
+		OwnerUserID: "user-alice",
+		Name:        "セキュリティ運用",
+		ProjectIDs:  []string{"proj-alice"},
+	}
+	proj := store.Project{ID: "proj-alice", Name: "Web App", RepoPath: "/work/app"}
+	openTasks := []store.Task{
+		{
+			ID:             "task-cve-1",
+			ProjectID:      "proj-alice",
+			Title:          "[Security] CVE-2026-1234 in golang.org/x/net",
+			Description:    "golang.org/x/net の既知脆弱性。v0.38.0 以降への更新が必要。",
+			Status:         "in_review",
+			Priority:       "high",
+			Labels:         []string{"kind:vuln", "review:triage"},
+			AutomationNote: "初回検知: govulncheck で検出",
+		},
+	}
+
+	hint := appendAutonomousKanbanHint("依存関係の脆弱性を確認してください", kw, &proj, []store.Project{proj}, openTasks)
+	for _, want := range []string{
+		"task-cve-1",
+		"CVE-2026-1234",
+		"kind:vuln",
+		"v0.38.0",
+		"初回検知",
+		"update_task",
+		"重複",
+	} {
+		if !strings.Contains(hint, want) {
+			t.Fatalf("expected autonomous kanban hint to contain %q, got:\n%s", want, hint)
+		}
+	}
+
+	// 2. Workspace chat prompt must include task contents (labels, description, automation_note) and dedupe instructions.
+	chatPrompt := buildWorkspaceChatPrompt(kw, []store.Project{proj}, nil, openTasks, "脆弱性チェックして")
+	for _, want := range []string{
+		"task-cve-1",
+		"proj-alice",
+		"kind:vuln",
+		"v0.38.0",
+		"重複",
+	} {
+		if !strings.Contains(chatPrompt, want) {
+			t.Fatalf("expected workspace chat prompt to contain %q, got:\n%s", want, chatPrompt)
+		}
+	}
+
+	// 3. Server-side create_task guard must deduplicate against existing open tasks in the same project
+	//    (case/whitespace-normalized title) and within the same action batch, while allowing re-creation if closed.
+	srv := newTestServer(t)
+	fs := newFakeTenantResourceStore()
+	srv.resources = fs
+	fs.kanbanWorkspaces[kw.ID] = kw
+	fs.tasks["task-cve-1"] = store.Task{
+		ID:             "task-cve-1",
+		OwnerUserID:    "user-alice",
+		ProjectID:      "proj-alice",
+		Title:          "[Security] CVE-2026-1234 in golang.org/x/net",
+		Description:    "初回説明",
+		Status:         "in_review",
+		Priority:       "high",
+		Labels:         []string{"kind:vuln"},
+		AutomationNote: "初回検知",
+	}
+	fs.tasks["task-closed"] = store.Task{
+		ID:          "task-closed",
+		OwnerUserID: "user-alice",
+		ProjectID:   "proj-alice",
+		Title:       "完了済みの監視アラート",
+		Status:      "done",
+		Priority:    "medium",
+	}
+
+	results := srv.executeWorkspaceActionsWithSession(
+		context.Background(),
+		"user-alice",
+		kw.ID,
+		"workspace_schedule",
+		"sess-sched-dedupe",
+		[]WorkspaceAction{
+			// Duplicate of existing open task (different spacing/casing) -> must update existing, NOT create new
+			{
+				Type: "create_task",
+				Task: &WorkspaceActionTask{
+					ProjectID:      "proj-alice",
+					Title:          "  [security]   CVE-2026-1234 in golang.org/x/net ",
+					Status:         "in_review",
+					Priority:       "urgent",
+					Labels:         []string{"severity:critical"},
+					AutomationNote: "再検知: 未対応のまま残存",
+				},
+			},
+			// Same title as a DONE task -> should be allowed to create a new task
+			{
+				Type: "create_task",
+				Task: &WorkspaceActionTask{
+					ProjectID: "proj-alice",
+					Title:     "完了済みの監視アラート",
+					Status:    "in_review",
+					Priority:  "high",
+				},
+			},
+			// Duplicate within the same batch -> must NOT create a second card
+			{
+				Type: "create_task",
+				Task: &WorkspaceActionTask{
+					ProjectID:      "proj-alice",
+					Title:          "完了済みの監視アラート",
+					Status:         "in_review",
+					Priority:       "high",
+					AutomationNote: "同一バッチでの追記",
+				},
+			},
+		},
+	)
+	if len(results) != 3 {
+		t.Fatalf("expected 3 results, got %d: %+v", len(results), results)
+	}
+	for i, r := range results {
+		if r.Status != "applied" {
+			t.Fatalf("result[%d] expected applied, got %+v", i, r)
+		}
+	}
+	if !strings.Contains(results[0].Summary, "重複") {
+		t.Fatalf("expected result[0] summary to note deduplication, got %q", results[0].Summary)
+	}
+
+	// Total tasks for proj-alice should be 4: seeded task-alice, task-cve-1 (updated), task-closed (done), and 1 newly created task.
+	aliceTaskCount := 0
+	var reopenedTask store.Task
+	for _, tk := range fs.tasks {
+		if tk.ProjectID == "proj-alice" {
+			aliceTaskCount++
+			if tk.Title == "完了済みの監視アラート" && tk.Status != "done" {
+				reopenedTask = tk
+			}
+		}
+	}
+	if aliceTaskCount != 4 {
+		t.Fatalf("expected 4 total tasks (no duplicates), got %d: %+v", aliceTaskCount, fs.tasks)
+	}
+	if !strings.Contains(reopenedTask.AutomationNote, "同一バッチでの追記") {
+		t.Fatalf("expected same-batch duplicate create_task to update the newly created task, got %+v", reopenedTask)
+	}
+	updatedCVE := fs.tasks["task-cve-1"]
+	if !strings.Contains(updatedCVE.AutomationNote, "再検知") {
+		t.Fatalf("expected existing task automation_note updated, got %q", updatedCVE.AutomationNote)
+	}
+	if updatedCVE.ActiveSessionID != "sess-sched-dedupe" {
+		t.Fatalf("expected existing task ActiveSessionID linked to latest session, got %q", updatedCVE.ActiveSessionID)
+	}
+	hasSeverityLabel := false
+	hasVulnLabel := false
+	for _, l := range updatedCVE.Labels {
+		if l == "severity:critical" {
+			hasSeverityLabel = true
+		}
+		if l == "kind:vuln" {
+			hasVulnLabel = true
+		}
+	}
+	if !hasVulnLabel || !hasSeverityLabel {
+		t.Fatalf("expected labels merged without losing existing ones, got %+v", updatedCVE.Labels)
+	}
+
+	// 4. listWorkspaceOpenKanbanTasks excludes closed tasks and prioritizes focus project tasks.
+	fs.projects["proj-alice-2"] = store.Project{ID: "proj-alice-2", OwnerUserID: "user-alice", Name: "API"}
+	kwMulti := store.KanbanWorkspace{
+		ID:          "kw-multi",
+		OwnerUserID: "user-alice",
+		Name:        "Multi",
+		ProjectIDs:  []string{"proj-alice", "proj-alice-2"},
+	}
+	fs.tasks["task-p2"] = store.Task{
+		ID:          "task-p2",
+		OwnerUserID: "user-alice",
+		ProjectID:   "proj-alice-2",
+		Title:       "API task",
+		Status:      "todo",
+	}
+	listed := srv.listWorkspaceOpenKanbanTasks(context.Background(), "user-alice", kwMulti, nil, "proj-alice-2")
+	for _, tk := range listed {
+		if tk.ID == "task-closed" {
+			t.Fatalf("closed task must not be included in open kanban tasks")
+		}
+	}
+	if len(listed) == 0 || listed[0].ID != "task-p2" {
+		t.Fatalf("expected focus project task first, got %+v", listed)
+	}
+}
+
+// @owasp OWASP-A01-22, ASVS-V08-14
+func TestWorkspaceScopeEnforcementBlocksOutOfScopeWorkDirAndPrompts(t *testing.T) {
+	// 1. Strict project/workspace workdir selection must NEVER fall back to parent ag.AllowedRoots
+	// when workspace projects exist, preventing agents from scanning sibling repos outside the workspace.
+	ag := store.Agent{
+		ID:           "ag-a",
+		Name:         "dev-box",
+		Providers:    []string{"claude", "agy"},
+		AllowedRoots: []string{"/home/dev/workspace"},
+	}
+	missingProj := store.Project{
+		ID:       "proj-missing",
+		Name:     "Target App",
+		AgentID:  "ag-a",
+		RepoPath: "/home/dev/workspace/target-app",
+	}
+	otherExistingProj := store.Project{
+		ID:       "proj-other-in-ws",
+		Name:     "Sibling In WS",
+		AgentID:  "ag-a",
+		RepoPath: "/home/dev/workspace/sibling-in-ws",
+	}
+	parentOnlyExists := func(dir string) bool {
+		return dir == "/home/dev/workspace"
+	}
+	if got := selectStrictWorkspaceWorkDir(ag, &missingProj, []store.Project{missingProj}, parentOnlyExists); got != "" {
+		t.Fatalf("selectStrictWorkspaceWorkDir must NOT fall back to parent allowed root when target project dir is missing, got %q", got)
+	}
+	// When a specific primary project is targeted (e.g. per_project schedule), it must NOT fall back to a different project either.
+	siblingExists := func(dir string) bool {
+		return dir == "/home/dev/workspace/sibling-in-ws" || dir == "/home/dev/workspace"
+	}
+	if got := selectStrictWorkspaceWorkDir(ag, &missingProj, nil, siblingExists); got != "" {
+		t.Fatalf("selectStrictWorkspaceWorkDir for single project must return empty when project dir is missing, got %q", got)
+	}
+	// When workspace-wide run has no single primary project (proj == nil), it may select an existing matched project,
+	// but still never falls back to parent allowed root.
+	if got := selectStrictWorkspaceWorkDir(ag, nil, []store.Project{missingProj, otherExistingProj}, siblingExists); got != "/home/dev/workspace/sibling-in-ws" {
+		t.Fatalf("expected existing matched project dir, got %q", got)
+	}
+
+	// 2. buildWorkspaceChatPrompt must explicitly forbid reading/scanning/reporting projects outside the workspace.
+	kw := store.KanbanWorkspace{
+		ID:          "kw-sec",
+		OwnerUserID: "user-alice",
+		Name:        "Security Ops",
+		ProjectIDs:  []string{missingProj.ID},
+	}
+	chatPrompt := buildWorkspaceChatPrompt(kw, []store.Project{missingProj}, []store.Agent{ag}, nil, "脆弱性検査して")
+	for _, want := range []string{
+		"スコープ厳守",
+		"Workspace 外",
+		"/home/dev/workspace/target-app",
+		"kanban_workspace_id",
+	} {
+		if !strings.Contains(chatPrompt, want) {
+			t.Fatalf("expected buildWorkspaceChatPrompt to contain %q, got:\n%s", want, chatPrompt)
+		}
+	}
+
+	// 3. appendAutonomousKanbanHint must include target project path(s) and strict out-of-scope prohibition.
+	hintSingle := appendAutonomousKanbanHint("脆弱性調査", kw, &missingProj, []store.Project{missingProj}, nil)
+	for _, want := range []string{
+		"スコープ厳守",
+		"Target App",
+		"/home/dev/workspace/target-app",
+		"Workspace 外",
+	} {
+		if !strings.Contains(hintSingle, want) {
+			t.Fatalf("expected appendAutonomousKanbanHint(single) to contain %q, got:\n%s", want, hintSingle)
+		}
+	}
+	hintMulti := appendAutonomousKanbanHint("全体監視", kw, nil, []store.Project{missingProj, otherExistingProj}, nil)
+	for _, want := range []string{
+		"/home/dev/workspace/target-app",
+		"/home/dev/workspace/sibling-in-ws",
+		"スコープ厳守",
+	} {
+		if !strings.Contains(hintMulti, want) {
+			t.Fatalf("expected appendAutonomousKanbanHint(multi) to contain %q, got:\n%s", want, hintMulti)
+		}
+	}
+
+	// 4. MCP list_projects with kanban_workspace_id returns ONLY projects inside that workspace.
+	srv := newTestServer(t)
+	fs := newFakeTenantResourceStore()
+	srv.resources = fs
+	fs.projects["proj-in-ws"] = store.Project{ID: "proj-in-ws", OwnerUserID: "user-alice", Name: "In Workspace", RepoPath: "/home/dev/workspace/in-ws"}
+	fs.projects["proj-outside-ws"] = store.Project{ID: "proj-outside-ws", OwnerUserID: "user-alice", Name: "Outside Workspace", RepoPath: "/home/dev/workspace/outside-ws"}
+	fs.kanbanWorkspaces["kw-sec"] = store.KanbanWorkspace{
+		ID:          "kw-sec",
+		OwnerUserID: "user-alice",
+		Name:        "Security Ops",
+		ProjectIDs:  []string{"proj-in-ws"},
+	}
+	fs.kanbanWorkspaces["kw-bob"] = store.KanbanWorkspace{
+		ID:          "kw-bob",
+		OwnerUserID: "user-bob",
+		Name:        "Bob WS",
+		ProjectIDs:  []string{"proj-bob"},
+	}
+
+	authed := srv.authedMux()
+	callMCP := func(body string) string {
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/mcp", bytes.NewBufferString(body))
+		req = req.WithContext(auth.WithPrincipal(req.Context(), alicePrincipal()))
+		rec := httptest.NewRecorder()
+		authed.ServeHTTP(rec, req)
+		return rec.Body.String()
+	}
+
+	scopedBody := callMCP(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_projects","arguments":{"kanban_workspace_id":"kw-sec"}}}`)
+	if !strings.Contains(scopedBody, "proj-in-ws") || strings.Contains(scopedBody, "proj-outside-ws") {
+		t.Fatalf("expected MCP list_projects(kanban_workspace_id=kw-sec) to return only proj-in-ws, got: %s", scopedBody)
+	}
+
+	crossTenantBody := callMCP(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"list_projects","arguments":{"kanban_workspace_id":"kw-bob"}}}`)
+	if !strings.Contains(crossTenantBody, `"error"`) {
+		t.Fatalf("expected MCP list_projects with another user's kanban_workspace_id to fail, got: %s", crossTenantBody)
+	}
+}

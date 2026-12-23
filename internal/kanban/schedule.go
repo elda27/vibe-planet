@@ -357,10 +357,11 @@ func DefaultWorkspaceSchedules(profile string, enabledByDefault bool) []store.Ka
 				Prompt: strings.Join([]string{
 					`Workspace「{{workspace.name}}」({{workspace.id}}) の定期脆弱性調査を実行してください。`,
 					`対象プロジェクト: {{project.name}} ({{project.repo_path}})`,
+					`【スコープ厳守】対象プロジェクト ({{project.repo_path}}) 配下のみを調査してください。親ディレクトリや Workspace 外の他プロジェクト・隣接リポジトリは絶対に調査・記録しないでください。`,
 					``,
 					`手順:`,
 					`1. MCP list_tasks (kanban_workspace_id: "{{workspace.id}}") で既存の未完了 kind:vuln タスクを確認し、重複起票を避けてください。`,
-					`2. 対象リポジトリの依存関係・設定 (go.mod / package.json / Dockerfile / IaC 等) を確認し、利用可能なツール (govulncheck, npm audit, trivy 等) またはマニフェスト調査で既知脆弱性 (CVE) と重大なセキュリティ更新有無を調査してください。`,
+					`2. 対象リポジトリ ({{project.repo_path}}) の依存関係・設定 (go.mod / package.json / Dockerfile / IaC 等) のみを確認し、利用可能なツール (govulncheck, npm audit, trivy 等) またはマニフェスト調査で既知脆弱性 (CVE) と重大なセキュリティ更新有無を調査してください。`,
 					`3. 定常正常（新規検出なし）の場合はカード起票せず、調査結果のみ簡潔に報告してください。`,
 					`4. 新規の脆弱性を検出した場合のみ、MCP create_task で project_id: "{{project.id}}", status: "in_review", labels: ["kind:vuln", "review:triage", "severity:<critical|high|medium|low>"] と適切な priority・影響範囲・推奨対応を記載して起票してください（既存タスクに更新があれば update_task で automation_note を更新）。`,
 				}, "\n"),
@@ -400,10 +401,11 @@ func DefaultWorkspaceSchedules(profile string, enabledByDefault bool) []store.Ka
 				Prompt: strings.Join([]string{
 					`Workspace「{{workspace.name}}」({{workspace.id}}) の構成ドリフト・証明書期限点検を実行してください。`,
 					`対象プロジェクト: {{project.name}} ({{project.repo_path}})`,
+					`【スコープ厳守】対象プロジェクト ({{project.repo_path}}) 配下のみを点検してください。親ディレクトリや Workspace 外の他プロジェクト・隣接リポジトリは絶対に調査・記録しないでください。`,
 					``,
 					`手順:`,
 					`1. MCP list_tasks (kanban_workspace_id: "{{workspace.id}}") で既存の kind:drift / kind:secret タスクを確認してください。`,
-					`2. 対象リポジトリの IaC 設定や証明書・シークレット設定（秘密鍵の中身は出力しないこと）の期限・整合性リスクを点検してください。`,
+					`2. 対象リポジトリ ({{project.repo_path}}) の IaC 設定や証明書・シークレット設定（秘密鍵の中身は出力しないこと）の期限・整合性リスクを点検してください。`,
 					`3. 異常や期限接近を検出した場合のみ、MCP create_task で status: "in_review", labels: ["kind:drift" または "kind:secret", "review:triage"] を付けて起票してください。`,
 				}, "\n"),
 			},
@@ -445,9 +447,10 @@ func DefaultWorkspaceSchedules(profile string, enabledByDefault bool) []store.Ka
 				Prompt: strings.Join([]string{
 					`Workspace「{{workspace.name}}」({{workspace.id}}) の脆弱性調査を実行してください。`,
 					`対象プロジェクト: {{project.name}} ({{project.repo_path}})`,
+					`【スコープ厳守】対象プロジェクト ({{project.repo_path}}) 配下のみを調査してください。親ディレクトリや Workspace 外の他プロジェクト・隣接リポジトリは絶対に調査・記録しないでください。`,
 					``,
-					`1. MCP list_tasks で既存の kind:vuln タスクを確認して重複を避けてください。`,
-					`2. 依存関係・コンテナ・設定の既知脆弱性 (CVE) を調査し、新規検出時のみ MCP create_task で status: "in_review", labels: ["kind:vuln", "review:triage"] として起票してください。`,
+					`1. MCP list_tasks (kanban_workspace_id: "{{workspace.id}}") で既存の kind:vuln タスクを確認して重複を避けてください。`,
+					`2. 対象リポジトリ ({{project.repo_path}}) の依存関係・コンテナ・設定の既知脆弱性 (CVE) を調査し、新規検出時のみ MCP create_task で project_id: "{{project.id}}", status: "in_review", labels: ["kind:vuln", "review:triage"] として起票してください。`,
 				}, "\n"),
 			},
 		}
@@ -468,9 +471,10 @@ func DefaultWorkspaceSchedules(profile string, enabledByDefault bool) []store.Ka
 				Prompt: strings.Join([]string{
 					`Workspace「{{workspace.name}}」({{workspace.id}}) の依存脆弱性調査を実行してください。`,
 					`対象プロジェクト: {{project.name}} ({{project.repo_path}})`,
+					`【スコープ厳守】対象プロジェクト ({{project.repo_path}}) 配下のみを調査してください。親ディレクトリや Workspace 外の他プロジェクト・隣接リポジトリは絶対に調査・記録しないでください。`,
 					``,
 					`1. MCP list_tasks (kanban_workspace_id: "{{workspace.id}}") で既存の type:security タスクを確認して重複を避けてください。`,
-					`2. govulncheck / npm audit 等の利用可能なチェックや依存マニフェスト確認により既知脆弱性 (CVE) を調査してください。`,
+					`2. 対象リポジトリ ({{project.repo_path}}) に対して govulncheck / npm audit 等の利用可能なチェックや依存マニフェスト確認により既知脆弱性 (CVE) を調査してください。`,
 					`3. 新規検出時のみ MCP create_task で project_id: "{{project.id}}", status: "in_review", labels: ["type:security", "review:spec"] を付けて起票してください。`,
 				}, "\n"),
 			},
@@ -511,9 +515,10 @@ func DefaultWorkspaceSchedules(profile string, enabledByDefault bool) []store.Ka
 				Prompt: strings.Join([]string{
 					`Workspace「{{workspace.name}}」({{workspace.id}}) の定期脆弱性調査を実行してください。`,
 					`対象プロジェクト: {{project.name}} ({{project.repo_path}})`,
+					`【スコープ厳守】対象プロジェクト ({{project.repo_path}}) 配下のみを調査してください。親ディレクトリや Workspace 外の他プロジェクト・隣接リポジトリは絶対に調査・記録しないでください。`,
 					``,
 					`1. MCP list_tasks (kanban_workspace_id: "{{workspace.id}}") で既存の未完了脆弱性タスクを確認してください。`,
-					`2. 依存関係や設定の既知脆弱性 (CVE) を調査し、新規検出時のみ MCP create_task で status: "in_review", labels: ["kind:vuln", "review:triage"] を付けて起票してください。`,
+					`2. 対象リポジトリ ({{project.repo_path}}) の依存関係や設定の既知脆弱性 (CVE) を調査し、新規検出時のみ MCP create_task で project_id: "{{project.id}}", status: "in_review", labels: ["kind:vuln", "review:triage"] を付けて起票してください。`,
 				}, "\n"),
 			},
 			{

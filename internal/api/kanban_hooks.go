@@ -45,6 +45,7 @@ var (
 type hookRunStore interface {
 	CreateKanbanHookRun(ctx context.Context, userID string, run store.KanbanHookRun) (store.KanbanHookRun, error)
 	UpdateKanbanHookRun(ctx context.Context, userID string, run store.KanbanHookRun) (store.KanbanHookRun, error)
+	FinishKanbanHookRunsBySession(ctx context.Context, userID, sessionID, status, summary, errMsg string) ([]store.KanbanHookRun, error)
 	ListTaskHookRuns(ctx context.Context, userID, taskID string, limit int) ([]store.KanbanHookRun, error)
 	HasRecentHookRun(ctx context.Context, userID, taskID, workspaceID, columnID, hookID string, within time.Duration) (bool, error)
 }
@@ -481,7 +482,17 @@ func (s *Server) executeKanbanColumnHook(
 				summary = "エージェントセッションを起動しました"
 			}
 		}
-		finish("succeeded", sessID, summary, "")
+		run.Status = "running"
+		run.SessionID = sessID
+		run.Summary = summary
+		run.ErrorMessage = ""
+		run.FinishedAt = nil
+		if s.hookRuns != nil {
+			_, _ = s.hookRuns.UpdateKanbanHookRun(ctx, userID, run)
+		}
+		if s.hub != nil {
+			s.hub.Events().Publish(userID, "hook.run", run)
+		}
 
 	case "update_task":
 		cur, err := s.resources.GetTask(ctx, userID, task.ID)
@@ -555,19 +566,37 @@ func (s *Server) executeKanbanColumnHook(
 	}
 }
 
+func resolveHookTargetAgentID(proj store.Project, task store.Task, hook store.KanbanColumnHook) (string, error) {
+	projAgentID := strings.TrimSpace(proj.AgentID)
+	hookAgentID := strings.TrimSpace(hook.AgentID)
+	taskAgentID := strings.TrimSpace(task.TargetAgentID)
+
+	if projAgentID != "" {
+		if hookAgentID != "" && hookAgentID != projAgentID {
+			return "", fmt.Errorf("project %q is assigned to agent %s, which conflicts with hook agent %s", proj.Name, projAgentID, hookAgentID)
+		}
+		return projAgentID, nil
+	}
+	return firstNonEmpty(hookAgentID, taskAgentID), nil
+}
+
 func (s *Server) launchTaskSessionForHook(ctx context.Context, userID string, task store.Task, proj store.Project, hook store.KanbanColumnHook, prompt string) (string, string, error) {
 	if s.store == nil {
 		return "", "", fmt.Errorf("store unavailable for hook session launch")
 	}
-	agentID := firstNonEmpty(hook.AgentID, task.TargetAgentID, proj.AgentID)
+	agentID, err := resolveHookTargetAgentID(proj, task, hook)
+	if err != nil {
+		return "", "", err
+	}
 	provider := firstNonEmpty(hook.Provider, task.TargetProvider, proj.DefaultProvider, "shell")
 
 	var ws store.Workspace
-	var err error
 	reuse := hook.ReuseWorkspace || hook.Action == "launch_review"
 	if reuse && strings.TrimSpace(task.ActiveWorkspaceID) != "" {
 		if existingWS, gerr := s.store.GetWorkspace(ctx, userID, task.ActiveWorkspaceID); gerr == nil {
-			ws = existingWS
+			if agentID == "" || existingWS.AgentID == agentID {
+				ws = existingWS
+			}
 		}
 	}
 	if ws.ID == "" {

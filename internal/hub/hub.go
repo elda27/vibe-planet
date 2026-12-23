@@ -64,6 +64,7 @@ type Hub struct {
 	onTaskTransition   func(userID string, before, after store.Task)
 	onSessionNotify    func(ev SessionNotificationEvent)
 	onSessionCompleted func(userID string, sess store.AgentSession)
+	onSessionStatus    func(userID string, sess store.AgentSession, status, detail string)
 }
 
 // SessionNotificationEvent describes a user-notifiable agent session milestone
@@ -117,6 +118,21 @@ func (h *Hub) SetSessionCompletedCallback(fn func(userID string, sess store.Agen
 	h.hookMu.Lock()
 	h.onSessionCompleted = fn
 	h.hookMu.Unlock()
+}
+
+func (h *Hub) SetSessionStatusCallback(fn func(userID string, sess store.AgentSession, status, detail string)) {
+	h.hookMu.Lock()
+	h.onSessionStatus = fn
+	h.hookMu.Unlock()
+}
+
+func (h *Hub) emitSessionStatus(userID string, sess store.AgentSession, status, detail string) {
+	h.hookMu.RLock()
+	fn := h.onSessionStatus
+	h.hookMu.RUnlock()
+	if fn != nil {
+		go fn(userID, sess, status, detail)
+	}
 }
 
 func (h *Hub) emitSessionCompleted(userID string, sess store.AgentSession) {
@@ -487,24 +503,33 @@ func (h *Hub) handleSessionEvent(ident vpcrypto.AgentIdentity, raw json.RawMessa
 			}
 		case "completed":
 			if prevStatus != "completed" {
+				detail := extractSessionPayloadNote(f.Payload, "")
 				h.emitSessionNotification(SessionNotificationEvent{
 					UserID:  ident.UserID,
 					Session: sess,
 					Kind:    "session.completed",
-					Detail:  extractSessionPayloadNote(f.Payload, ""),
+					Detail:  detail,
 				})
+				h.emitSessionStatus(ident.UserID, sess, "completed", detail)
 				if strings.TrimSpace(sess.KanbanWorkspaceID) != "" {
 					h.emitSessionCompleted(ident.UserID, sess)
 				}
 			}
 		case "failed":
 			if prevStatus != "failed" {
+				detail := extractSessionPayloadNote(f.Payload, "")
 				h.emitSessionNotification(SessionNotificationEvent{
 					UserID:  ident.UserID,
 					Session: sess,
 					Kind:    "session.failed",
-					Detail:  extractSessionPayloadNote(f.Payload, ""),
+					Detail:  detail,
 				})
+				h.emitSessionStatus(ident.UserID, sess, "failed", detail)
+			}
+		case "cancelled":
+			if prevStatus != "cancelled" {
+				detail := extractSessionPayloadNote(f.Payload, "")
+				h.emitSessionStatus(ident.UserID, sess, "cancelled", detail)
 			}
 		}
 	}

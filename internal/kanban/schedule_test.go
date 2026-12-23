@@ -268,3 +268,22 @@ func TestRenderWorkspaceSkillIncludesEnabledSchedulesOnly(t *testing.T) {
 		t.Errorf("disabled schedule should not be rendered in SKILL.md")
 	}
 }
+
+func TestDefaultVulnScanPromptsEnforceStrictWorkspaceScope(t *testing.T) {
+	for _, profile := range []string{"infra_ops", "incident_triage", "dev_flow", "general"} {
+		schedules := DefaultWorkspaceSchedules(profile, true)
+		foundVuln := false
+		for _, sc := range schedules {
+			if sc.Category != "vulnerability" {
+				continue
+			}
+			foundVuln = true
+			if !strings.Contains(sc.Prompt, "Workspace 外") || !strings.Contains(sc.Prompt, "{{project.repo_path}}") {
+				t.Errorf("profile %q vuln schedule prompt must enforce strict workspace/project scope, got:\n%s", profile, sc.Prompt)
+			}
+		}
+		if !foundVuln {
+			t.Errorf("expected vulnerability schedule for profile %q", profile)
+		}
+	}
+}

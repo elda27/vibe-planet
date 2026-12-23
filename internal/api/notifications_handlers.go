@@ -314,6 +314,9 @@ func (s *Server) handleSessionNotification(ev hub.SessionNotificationEvent) {
 		}
 	}
 	targetURL := "/#chat/s/" + url.PathEscape(ev.Session.ID)
+	if kwID := strings.TrimSpace(ev.Session.KanbanWorkspaceID); kwID != "" {
+		targetURL = "/#workspace/" + url.PathEscape(kwID) + "/s/" + url.PathEscape(ev.Session.ID)
+	}
 
 	var in dispatchNotificationInput
 	in.Kind = ev.Kind
