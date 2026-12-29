@@ -324,7 +324,7 @@ test.describe('Kanban direct task chat without launching an attempt', () => {
     await expect(page).toHaveURL(/#chat\/s\/sess-existing-42$/);
   });
 
-  test('provides a spacious two-column chat layout on desktop even with long descriptions and supports hiding details and expanding drawer', async ({ page }) => {
+  test('provides a spacious chat layout on desktop without a confusing details toggle and supports expanding drawer', async ({ page }) => {
     await page.setViewportSize({ width: 1280, height: 800 });
     const taskTitle = '長文説明付きタスクのチャットレイアウト検証';
     const sid = 'sess-spacious-1';
@@ -409,33 +409,29 @@ test.describe('Kanban direct task chat without launching an attempt', () => {
     await page.getByText(taskTitle).first().click();
 
     const drawer = page.getByTestId('task-detail-drawer');
-    const detailsPanel = page.getByTestId('task-drawer-details-panel');
     const historyPanel = page.getByTestId('task-session-history');
     const messagesPane = page.getByTestId('task-session-history-messages');
 
     await expect(historyPanel).toBeVisible();
-    await expect(detailsPanel).toBeVisible();
     await expect(messagesPane).toBeVisible();
 
-    const detailsBox = await detailsPanel.boundingBox();
+    // Confusing "詳細を表示" toggle and redundant summary/details panel must be removed
+    await expect(page.getByTestId('task-drawer-details-toggle')).toHaveCount(0);
+    await expect(page.getByTestId('task-drawer-details-panel')).toHaveCount(0);
+    await expect(page.getByTestId('task-status-summary')).toHaveCount(0);
+    await expect(page.getByTestId('task-review-summary-card')).toHaveCount(0);
+
+    const drawerBox = await drawer.boundingBox();
     const historyBox = await historyPanel.boundingBox();
     const messagesBox = await messagesPane.boundingBox();
-    expect(detailsBox).not.toBeNull();
+    expect(drawerBox).not.toBeNull();
     expect(historyBox).not.toBeNull();
     expect(messagesBox).not.toBeNull();
 
-    // Two-column layout on desktop: chat sits to the right of the details panel and gets full height
-    expect(historyBox!.x).toBeGreaterThanOrEqual(detailsBox!.x + detailsBox!.width - 2);
-    expect(historyBox!.height).toBeGreaterThanOrEqual(520);
-    expect(messagesBox!.height).toBeGreaterThanOrEqual(380);
-
-    // Collapsing details gives chat even more horizontal width
-    const detailsToggle = page.getByTestId('task-drawer-details-toggle');
-    await detailsToggle.click();
-    await expect(detailsPanel).toBeHidden();
-    const wideHistoryBox = await historyPanel.boundingBox();
-    expect(wideHistoryBox).not.toBeNull();
-    expect(wideHistoryBox!.width).toBeGreaterThan(historyBox!.width + 250);
+    // Chat spans full drawer content width right away without toggling details
+    expect(historyBox!.width).toBeGreaterThanOrEqual(drawerBox!.width - 60);
+    expect(historyBox!.height).toBeGreaterThanOrEqual(480);
+    expect(messagesBox!.height).toBeGreaterThanOrEqual(340);
 
     // Expanding drawer stretches to full viewport width
     const expandToggle = page.getByTestId('task-drawer-expand-toggle');
@@ -444,30 +440,32 @@ test.describe('Kanban direct task chat without launching an attempt', () => {
     expect(expandedDrawerBox).not.toBeNull();
     expect(expandedDrawerBox!.width).toBeGreaterThanOrEqual(1240);
 
-    // Toggling details back restores the details panel
-    await detailsToggle.click();
-    await expect(detailsPanel).toBeVisible();
+    // Edit button always keeps a fixed role/label and opens the dedicated edit modal
+    const editBtn = page.getByTestId('task-edit-toggle-btn');
+    await expect(editBtn).toHaveText(/編集/);
+    await editBtn.click();
+    await expect(page.getByTestId('task-edit-modal')).toBeVisible();
+    await expect(page.getByTestId('task-edit-form')).toBeVisible();
+    await expect(editBtn).toHaveText(/^編集$/);
+    await page.getByTestId('task-edit-modal-close').click();
+    await expect(page.getByTestId('task-edit-modal')).toHaveCount(0);
   });
 
-  test('keeps task chat spacious on mobile viewport and lets user collapse task details', async ({ page }) => {
+  test('keeps mobile drawer header buttons fixed and aligned, removes details toggle, and pins bottom composer cleanly', async ({ page }) => {
     await page.setViewportSize({ width: 390, height: 844 });
-    const taskTitle = 'モバイル長文タスクチャット';
+    const taskTitle = '[Security] vswan Kubernetes 基盤の脆弱性・保守期限対応';
     const sid = 'sess-mobile-spacious-1';
-    const longDescription = Array.from(
-      { length: 20 },
-      (_, i) => `モバイル説明行 ${i + 1}: タスクの詳細情報と確認事項`
-    ).join('\n');
 
     await setupBaseRoutes(page, [
       {
         id: 'task-chat-mobile-spacious',
         project_id: 'proj-1',
         title: taskTitle,
-        description: longDescription,
-        status: 'todo',
+        description: 'K8s v1.31.1 EOL 対応',
+        status: 'needs_attention',
         priority: 'medium',
         position: 0,
-        labels: ['kind:feature'],
+        labels: ['kind:vuln'],
         target_provider: 'claude',
         active_session_id: sid,
         agent_status: 'idle',
@@ -505,15 +503,15 @@ test.describe('Kanban direct task chat without launching an attempt', () => {
         status: 200,
         contentType: 'application/json',
         body: JSON.stringify({
-          events: [
-            {
-              id: 1,
-              session_id: sid,
-              kind: 'assistant_message',
-              payload: { text: '了解しました、確認します。' },
-              created_at: '2026-12-21T00:00:02Z',
+          events: Array.from({ length: 12 }, (_, i) => ({
+            id: i + 1,
+            session_id: sid,
+            kind: 'assistant_message',
+            payload: {
+              text: `定期ステータス監視結果 ${i + 1}: CNPG / PostgreSQL 脆弱性対応と優先度順の是正項目を確認してください。`,
             },
-          ],
+            created_at: `2026-12-21T00:00:${String(i + 1).padStart(2, '0')}Z`,
+          })),
         }),
       })
     );
@@ -521,39 +519,86 @@ test.describe('Kanban direct task chat without launching an attempt', () => {
     await page.goto('/#kanban');
     await page.getByText(taskTitle).first().click();
 
+    const drawer = page.getByTestId('task-detail-drawer');
     const historyPanel = page.getByTestId('task-session-history');
-    await expect(historyPanel).toBeVisible();
-    const initialBox = await historyPanel.boundingBox();
-    expect(initialBox).not.toBeNull();
-    expect(initialBox!.height).toBeGreaterThanOrEqual(480);
+    const overlayComposer = page.getByTestId('task-bottom-overlay-composer');
+    const composerCard = page.getByTestId('task-bottom-overlay-card');
+    const rollbackBtn = page.getByTestId('task-rollback-handoff-btn');
+    const editBtn = page.getByTestId('task-edit-toggle-btn');
+    const closeBtn = page.getByTestId('task-drawer-close');
 
-    // Collapsing details brings the chat panel near the top of the drawer
-    await page.getByTestId('task-drawer-details-toggle').click();
-    await expect(page.getByTestId('task-drawer-details-panel')).toBeHidden();
-    const collapsedBox = await historyPanel.boundingBox();
-    expect(collapsedBox).not.toBeNull();
-    expect(collapsedBox!.y).toBeLessThan(initialBox!.y);
+    await expect(historyPanel).toBeVisible();
+    await expect(overlayComposer).toBeVisible();
+    await expect(composerCard).toBeVisible();
+
+    // 3. No confusing "詳細を表示" toggle or summary/report details panel
+    await expect(page.getByTestId('task-drawer-details-toggle')).toHaveCount(0);
+    await expect(page.getByTestId('task-drawer-details-panel')).toHaveCount(0);
+    await expect(page.getByTestId('task-status-summary')).toHaveCount(0);
+    await expect(page.getByTestId('task-review-summary-card')).toHaveCount(0);
+
+    // 1. Alignment: header action bar, chat panel, and bottom composer card share identical left/right margins
+    const drawerBox = await drawer.boundingBox();
+    const historyBox = await historyPanel.boundingBox();
+    const composerBox = await overlayComposer.boundingBox();
+    const composerCardBox = await composerCard.boundingBox();
+    const rollbackBox = await rollbackBtn.boundingBox();
+    const closeBox = await closeBtn.boundingBox();
+
+    expect(drawerBox).not.toBeNull();
+    expect(historyBox).not.toBeNull();
+    expect(composerBox).not.toBeNull();
+    expect(composerCardBox).not.toBeNull();
+    expect(rollbackBox).not.toBeNull();
+    expect(closeBox).not.toBeNull();
+
+    // Left edge of header actions, chat panel, and composer card align symmetrically
+    expect(Math.abs(rollbackBox!.x - historyBox!.x)).toBeLessThanOrEqual(2);
+    expect(Math.abs(composerCardBox!.x - historyBox!.x)).toBeLessThanOrEqual(2);
+    // Right edge of close button, chat panel, and composer card align symmetrically
+    const historyRight = historyBox!.x + historyBox!.width;
+    const composerCardRight = composerCardBox!.x + composerCardBox!.width;
+    const closeRight = closeBox!.x + closeBox!.width;
+    expect(Math.abs(closeRight - historyRight)).toBeLessThanOrEqual(2);
+    expect(Math.abs(composerCardRight - historyRight)).toBeLessThanOrEqual(2);
+    // Symmetric left and right outer margins (no scrollbar-gutter leftward shift)
+    const leftMargin = historyBox!.x - drawerBox!.x;
+    const rightMargin = drawerBox!.x + drawerBox!.width - historyRight;
+    expect(Math.abs(leftMargin - rightMargin)).toBeLessThanOrEqual(2);
+
+    // Bottom overlay composer sits flush at drawer bottom (no gap where text peeks underneath)
+    expect(Math.abs(composerBox!.y + composerBox!.height - (drawerBox!.y + drawerBox!.height))).toBeLessThanOrEqual(2);
+
+    // Drawer itself does not scroll away the absolute composer; messages pane scrolls cleanly instead
+    const drawerOverflowY = await drawer.evaluate((el) => window.getComputedStyle(el).overflowY);
+    expect(drawerOverflowY).toBe('hidden');
+
+    // 2. Header buttons keep consistent fixed roles & positions
+    await expect(editBtn).toHaveText(/^編集$/);
+    await expect(rollbackBtn).toHaveText(/ロールバック/);
+    await editBtn.click();
+    await expect(page.getByTestId('task-edit-modal')).toBeVisible();
+    await page.getByTestId('task-edit-modal-close').click();
+    await expect(page.getByTestId('task-edit-modal')).toHaveCount(0);
+    await expect(editBtn).toHaveText(/^編集$/);
+    const rollbackBoxAfter = await rollbackBtn.boundingBox();
+    expect(Math.abs(rollbackBoxAfter!.x - rollbackBox!.x)).toBeLessThanOrEqual(1);
   });
 
-  test('shows status summary, review targets with agent report, description expand modal, chat jump button, Delegate to Agent label, and review complete action on mobile', async ({ page }) => {
+  test('opens Worktree workspace studio directly on mobile for tasks with active workspaces without redundant summary cards', async ({ page }) => {
     await page.setViewportSize({ width: 390, height: 844 });
     const taskTitle = '[Security] Sparrow SSO 脆弱性対応';
     const wsId = 'ws-review-1';
     const sid = 'sess-review-1';
-    let movedPayload: Record<string, unknown> | null = null;
-    const longDescription = Array.from(
-      { length: 18 },
-      (_, i) => `脆弱性詳細 ${i + 1}: Keycloak / Vault / Traefik の設定とバージョン更新内容`
-    ).join('\n');
 
     await setupBaseRoutes(page, [
       {
         id: 'task-review-1',
         project_id: 'proj-1',
         title: taskTitle,
-        description: longDescription,
+        description: 'Keycloak / Vault / Traefik の設定とバージョン更新内容',
         automation_note: 'agy session completed cleanly.',
-        status: 'in_review',
+        status: 'in_progress',
         priority: 'high',
         position: 0,
         labels: ['security', 'vulnerability'],
@@ -595,7 +640,6 @@ test.describe('Kanban direct task chat without launching an attempt', () => {
           clean: false,
           files: [
             { status: 'M', path: 'roles/swarm-sso/defaults/main.yml' },
-            { status: 'M', path: 'roles/swarm-sso/templates/realm.json.j2' },
           ],
           commits: [],
         }),
@@ -677,7 +721,7 @@ test.describe('Kanban direct task chat without launching an attempt', () => {
               session_id: sid,
               kind: 'assistant_message',
               payload: {
-                text: 'Keycloak を 26.7.2 に更新し、realm.json.j2 の resetPasswordAllowed を無効化しました。Diff を確認して問題なければレビュー完了してください。',
+                text: 'Keycloak を 26.7.2 に更新し、realm.json.j2 の resetPasswordAllowed を無効化しました。',
               },
               created_at: '2026-12-21T00:01:00Z',
             },
@@ -685,75 +729,14 @@ test.describe('Kanban direct task chat without launching an attempt', () => {
         }),
       })
     );
-    await page.route('**/api/v1/tasks/*/move', async (route) => {
-      movedPayload = route.request().postDataJSON();
-      return route.fulfill({
-        status: 200,
-        contentType: 'application/json',
-        body: JSON.stringify({
-          id: 'task-review-1',
-          project_id: 'proj-1',
-          title: taskTitle,
-          description: longDescription,
-          automation_note: 'agy session completed cleanly.',
-          status: String(movedPayload?.status || 'done'),
-          priority: 'high',
-          position: 0,
-          labels: ['security', 'vulnerability'],
-          target_provider: 'agy',
-          active_workspace_id: wsId,
-          active_session_id: sid,
-          agent_status: 'completed',
-          created_at: '2026-12-21T00:00:00Z',
-          updated_at: '2026-12-21T00:02:00Z',
-        }),
-      });
-    });
 
     await page.goto('/#kanban');
     await page.getByText(taskTitle).first().click();
 
-    // 3. Status summary clearly explains current situation
-    const statusSummary = page.getByTestId('task-status-summary');
-    await expect(statusSummary).toBeVisible();
-    await expect(statusSummary).toContainText('確認・レビュー待ち');
-
-    // 4 & 7. Review target summary shows branch, changed files, and latest agent report excerpt
-    const reviewCard = page.getByTestId('task-review-summary-card');
-    await expect(reviewCard).toBeVisible();
-    await expect(reviewCard).toContainText('task/783e25f1');
-    await expect(reviewCard).toContainText('roles/swarm-sso/defaults/main.yml');
-    await expect(reviewCard).toContainText('Keycloak を 26.7.2 に更新');
-
-    // 6. Delegate to Agent button replaces Launch Agent Attempt
-    const delegateBtn = page.getByTestId('task-delegate-agent-btn');
-    await expect(delegateBtn).toBeVisible();
-    await expect(delegateBtn).toContainText('Delegate to Agent');
-
-    // 1. Description expand button opens a full-screen readable modal on mobile
-    await page.getByTestId('task-desc-expand-btn').click();
-    const descModal = page.getByTestId('task-desc-modal');
-    await expect(descModal).toBeVisible();
-    await expect(descModal).toContainText('脆弱性詳細 18');
-    await page.getByTestId('task-desc-modal-close').click();
-    await expect(descModal).toBeHidden();
-
-    // 2. Chat jump button collapses details on mobile and brings chat/workspace pane to top
-    await page.getByTestId('task-jump-to-chat-btn').click();
-    await expect(page.getByTestId('task-drawer-details-panel')).toBeHidden();
+    await expect(page.getByTestId('task-drawer-details-toggle')).toHaveCount(0);
+    await expect(page.getByTestId('task-status-summary')).toHaveCount(0);
+    await expect(page.getByTestId('task-review-summary-card')).toHaveCount(0);
     await expect(page.getByTestId('task-chat-pane')).toBeVisible();
-
-    // Restore details and test "Diff を確認" jump button
-    await page.getByTestId('task-drawer-details-toggle').click();
-    await expect(reviewCard).toBeVisible();
-    await page.getByTestId('task-review-open-diff-btn').click();
-    await expect(page.getByTestId('task-chat-pane')).toContainText('keycloak_version: 26.7.2');
-
-    // 5. Review complete button moves the task to done
-    await page.getByTestId('task-drawer-details-toggle').click();
-    const reviewCompleteBtn = page.getByTestId('task-review-complete-btn');
-    await expect(reviewCompleteBtn).toBeVisible();
-    await reviewCompleteBtn.click();
-    await expect.poll(() => movedPayload?.status).toBe('done');
+    await expect(page.getByTestId('task-chat-pane')).toContainText('task/783e25f1');
   });
 });

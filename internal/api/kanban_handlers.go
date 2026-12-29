@@ -323,10 +323,14 @@ func (s *Server) handleUpdateTask(w http.ResponseWriter, r *http.Request) {
 		GitHubIssueNumber *int      `json:"github_issue_number"`
 		GitHubIssueURL    *string   `json:"github_issue_url"`
 		GitHubIssueState  *string   `json:"github_issue_state"`
-		ParentTaskID      *string   `json:"parent_task_id"`
-		ParentIssueNumber *int      `json:"parent_issue_number"`
-		ParentIssueTitle  *string   `json:"parent_issue_title"`
-		ParentIssueURL    *string   `json:"parent_issue_url"`
+		ParentTaskID      *string                  `json:"parent_task_id"`
+		ParentIssueNumber *int                     `json:"parent_issue_number"`
+		ParentIssueTitle  *string                  `json:"parent_issue_title"`
+		ParentIssueURL    *string                  `json:"parent_issue_url"`
+		PlaybookID        *string                  `json:"playbook_id"`
+		PlaybookStepID    *string                  `json:"playbook_step_id"`
+		PlaybookGateState *string                  `json:"playbook_gate_state"`
+		DecisionBrief     *store.TaskDecisionBrief `json:"decision_brief"`
 	}
 	if !readJSON(w, r, &patch) {
 		return
@@ -409,6 +413,18 @@ func (s *Server) handleUpdateTask(w http.ResponseWriter, r *http.Request) {
 	}
 	if patch.ParentIssueURL != nil {
 		req.ParentIssueURL = strings.TrimSpace(*patch.ParentIssueURL)
+	}
+	if patch.PlaybookID != nil {
+		req.PlaybookID = strings.TrimSpace(*patch.PlaybookID)
+	}
+	if patch.PlaybookStepID != nil {
+		req.PlaybookStepID = strings.TrimSpace(*patch.PlaybookStepID)
+	}
+	if patch.PlaybookGateState != nil {
+		req.PlaybookGateState = strings.TrimSpace(*patch.PlaybookGateState)
+	}
+	if patch.DecisionBrief != nil {
+		req.DecisionBrief = *patch.DecisionBrief
 	}
 
 	if errMsg := s.validateTaskReferences(r.Context(), p.User.ID, &req, &existing); errMsg != "" {
@@ -757,8 +773,12 @@ func (s *Server) handleListKanbanWorkspaces(w http.ResponseWriter, r *http.Reque
 	}
 	for i := range items {
 		s.ensureWorkspaceDefaultSchedulesLoaded(r.Context(), p.User.ID, &items[i])
+		items[i] = s.ensureWorkspacePlaybooksSeeded(r.Context(), p.User.ID, items[i])
 		if items[i].Schedules == nil {
 			items[i].Schedules = []store.KanbanScheduleTask{}
+		}
+		if items[i].Playbooks == nil {
+			items[i].Playbooks = []store.KanbanPlaybook{}
 		}
 		if items[i].AllowedModels == nil {
 			items[i].AllowedModels = []store.KanbanWorkspaceModelChoice{}
@@ -859,6 +879,19 @@ func (s *Server) handleCreateKanbanWorkspace(w http.ResponseWriter, r *http.Requ
 		req.SchedulesSeeded = true
 	}
 
+	if req.Playbooks == nil {
+		req.Playbooks = kanban.DefaultPlaybooksForProfile(inferPlaybookProfile(req))
+		req.PlaybooksSeeded = true
+	} else {
+		sanitizedPBs, pbErr := kanban.SanitizePlaybooks(req.Playbooks)
+		if pbErr != nil {
+			writeError(w, http.StatusBadRequest, pbErr.Error())
+			return
+		}
+		req.Playbooks = sanitizedPBs
+		req.PlaybooksSeeded = true
+	}
+
 	created, err := s.resources.CreateKanbanWorkspace(r.Context(), p.User.ID, req)
 	if err != nil {
 		handleStoreErr(w, err)
@@ -903,6 +936,7 @@ func (s *Server) handleUpdateKanbanWorkspace(w http.ResponseWriter, r *http.Requ
 		LabelCatalog  *[]store.KanbanLabelDef             `json:"label_catalog"`
 		SkillConfig   *store.KanbanSkillConfig            `json:"skill_config"`
 		Schedules     *[]store.KanbanScheduleTask         `json:"schedules"`
+		Playbooks     *[]store.KanbanPlaybook             `json:"playbooks"`
 		AllowedModels *[]store.KanbanWorkspaceModelChoice `json:"allowed_models"`
 		Position      *int                                `json:"position"`
 	}
@@ -975,6 +1009,15 @@ func (s *Server) handleUpdateKanbanWorkspace(w http.ResponseWriter, r *http.Requ
 		}
 		next.Schedules = sanitizedScheds
 		next.SchedulesSeeded = true
+	}
+	if patch.Playbooks != nil {
+		sanitizedPBs, pbErr := kanban.SanitizePlaybooks(*patch.Playbooks)
+		if pbErr != nil {
+			writeError(w, http.StatusBadRequest, pbErr.Error())
+			return
+		}
+		next.Playbooks = sanitizedPBs
+		next.PlaybooksSeeded = true
 	}
 	if patch.AllowedModels != nil {
 		sanitizedAllowed, allowedErr := sanitizeWorkspaceAllowedModels(*patch.AllowedModels)

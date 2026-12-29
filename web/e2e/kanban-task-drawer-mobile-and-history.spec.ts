@@ -257,4 +257,102 @@ test.describe('Kanban task drawer mobile layout and needs_attention conversation
     await expect(emptyNotice).toBeVisible();
     await expect(emptyNotice).toContainText('判断メモ・会話履歴が記録されていません');
   });
+
+  test('keeps bottom chat composer pinned flush at the bottom of the drawer when scrolling on mobile', async ({ page }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    const title = '[Security] vswan Kubernetes 基盤の脆弱性・保守期限対応';
+    const sid = 'sess-scroll-pin-1';
+    const longDescription = Array.from(
+      { length: 24 },
+      (_, i) => `詳細項目 ${i + 1}: Kubernetes クラスターおよび付随コンポーネントのアップグレード手順と影響範囲の確認`
+    ).join('\n');
+    const longNote = Array.from(
+      { length: 12 },
+      (_, i) => `未処理詳細 ${i + 1}: 既存設定ファイルのバージョン確認と移行スケジュールの調整待ち`
+    ).join('\n');
+    const longReport = Array.from(
+      { length: 16 },
+      (_, i) => `- 確認ポイント ${i + 1}: roles/k8s-component-${i + 1}/defaults/main.yaml のバージョンが未更新`
+    ).join('\n');
+
+    await setupRoutes(page, {
+      tasks: [
+        {
+          id: 'task-scroll-pin-1',
+          project_id: 'proj-1',
+          title,
+          description: longDescription,
+          automation_note: longNote,
+          status: 'needs_attention',
+          priority: 'medium',
+          position: 0,
+          labels: ['kind:vuln', 'env:prod'],
+          target_provider: 'claude',
+          active_session_id: sid,
+          agent_status: 'completed',
+          created_at: '2026-12-28T00:00:00Z',
+          updated_at: '2026-12-28T00:00:00Z',
+        },
+      ],
+      sessionEvents: {
+        [sid]: [
+          {
+            id: 1,
+            session_id: sid,
+            kind: 'assistant_message',
+            payload: { text: longReport },
+            created_at: '2026-12-28T00:01:00Z',
+          },
+        ],
+      },
+    });
+
+    await page.goto('/#kanban');
+    await page.getByText(title).first().click();
+
+    const drawer = page.getByTestId('task-detail-drawer');
+    const composer = page.getByTestId('task-bottom-overlay-composer');
+    await expect(drawer).toBeVisible();
+    await expect(composer).toBeVisible();
+
+    // Flush at the bottom of the drawer before scrolling (no gap underneath where content peeks out)
+    const drawerBoxBefore = await drawer.boundingBox();
+    const composerBoxBefore = await composer.boundingBox();
+    expect(drawerBoxBefore).not.toBeNull();
+    expect(composerBoxBefore).not.toBeNull();
+    expect(Math.abs(composerBoxBefore!.y + composerBoxBefore!.height - (drawerBoxBefore!.y + drawerBoxBefore!.height))).toBeLessThanOrEqual(2);
+
+    // Scroll down inside the drawer's active scroll container
+    const scrolledTop = await drawer.evaluate((drawerEl) => {
+      const scrollEl =
+        drawerEl.querySelector<HTMLElement>('[data-testid="task-detail-drawer-scroll"]') ||
+        (drawerEl as HTMLElement);
+      scrollEl.scrollTop = 450;
+      return scrollEl.scrollTop;
+    });
+    expect(scrolledTop).toBeGreaterThanOrEqual(300);
+
+    // Composer must remain pinned flush at the bottom of the drawer after scrolling
+    const drawerBoxAfter = await drawer.boundingBox();
+    const composerBoxAfter = await composer.boundingBox();
+    expect(drawerBoxAfter).not.toBeNull();
+    expect(composerBoxAfter).not.toBeNull();
+    expect(Math.abs(composerBoxAfter!.y + composerBoxAfter!.height - (drawerBoxAfter!.y + drawerBoxAfter!.height))).toBeLessThanOrEqual(2);
+
+    // Minimized expand button must also stay pinned near the bottom while scrolled
+    await composer.getByRole('button', { name: '最小化' }).click();
+    const expandBtn = page.getByTestId('task-bottom-overlay-expand');
+    await expect(expandBtn).toBeVisible();
+    const expandBox = await expandBtn.boundingBox();
+    expect(expandBox).not.toBeNull();
+    expect(expandBox!.y + expandBox!.height).toBeGreaterThanOrEqual(drawerBoxAfter!.y + drawerBoxAfter!.height - 24);
+    expect(expandBox!.y + expandBox!.height).toBeLessThanOrEqual(drawerBoxAfter!.y + drawerBoxAfter!.height);
+
+    // Re-expanding returns the composer flush to the bottom
+    await expandBtn.click();
+    await expect(composer).toBeVisible();
+    const composerBoxReopened = await composer.boundingBox();
+    expect(composerBoxReopened).not.toBeNull();
+    expect(Math.abs(composerBoxReopened!.y + composerBoxReopened!.height - (drawerBoxAfter!.y + drawerBoxAfter!.height))).toBeLessThanOrEqual(2);
+  });
 });

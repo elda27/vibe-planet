@@ -320,6 +320,60 @@ func RenderWorkspaceSkill(kw store.KanbanWorkspace, projects []store.Project) (R
 		b.WriteString("\n")
 	}
 
+	enabledPlaybooks := make([]store.KanbanPlaybook, 0, len(kw.Playbooks))
+	for _, pb := range kw.Playbooks {
+		if pb.Enabled && strings.TrimSpace(pb.Name) != "" {
+			enabledPlaybooks = append(enabledPlaybooks, pb)
+		}
+	}
+	if len(enabledPlaybooks) > 0 {
+		b.WriteString("## Playbook（自動化ワークフローと承認ゲート規約）\n\n")
+		b.WriteString("以下の Playbook に一致するタスクでは、ステップ順に進め、ゲート条件に該当するときだけ `in_review` で人承認を求め、判断材料（副作用・バックアップ手順・推奨アクション・停止理由・コード解析で特定した環境と根拠）を `decision_brief` / `automation_note` に必ず記載してください。\n")
+		b.WriteString("- **環境区分の原則（Fail-Closed）**: `env:prod` / `env:staging` / `env:dev` はコード・設定・マニフェスト解析で明確に特定できた場合のみ付与し、特定できない場合は推測で非本番・低リスク扱いにせず不明のまま人承認へ回してください。\n")
+		b.WriteString("- **動的な承認選択肢 (`decision_brief.questions`)**: 人に判断を求める際は、抽象的な選択肢ではなく、そのタスク固有の判断ポイント（具体的なバックアップコマンド・対象リソース・切り替え方式など）を `decision_brief.questions` (`id`, `title`, `context`, `options[{id, label, description, command, recommended}]`) として `update_task` に構造化出力してください。\n\n")
+		for _, pb := range enabledPlaybooks {
+			fmt.Fprintf(&b, "### %s (`%s`)\n\n", sanitizeMarkdownInline(pb.Name), sanitizeMarkdownInline(pb.ID))
+			if strings.TrimSpace(pb.TemplateID) != "" {
+				fmt.Fprintf(&b, "- **テンプレート**: `%s`\n", sanitizeMarkdownInline(pb.TemplateID))
+			}
+			if strings.TrimSpace(pb.MatchCEL) != "" {
+				fmt.Fprintf(&b, "- **適用条件 (CEL)**: `%s`\n", sanitizeMarkdownInline(pb.MatchCEL))
+			}
+			if len(pb.Steps) > 0 {
+				b.WriteString("\n| # | ステップ | ゲート | 条件 / 学習済み自動通過 | 必須チェック項目 |\n")
+				b.WriteString("| :---: | :--- | :--- | :--- | :--- |\n")
+				for i, st := range pb.Steps {
+					gateDesc := st.GateMode
+					condDesc := strings.TrimSpace(st.GateCEL)
+					if len(st.AutoApprovePatterns) > 0 {
+						learned := "自動通過: " + strings.Join(st.AutoApprovePatterns, "; ")
+						if condDesc != "" {
+							condDesc += " / " + learned
+						} else {
+							condDesc = learned
+						}
+					}
+					if condDesc == "" {
+						condDesc = "-"
+					}
+					checks := strings.Join(st.RequiredChecks, "・")
+					if checks == "" {
+						checks = "-"
+					}
+					fmt.Fprintf(&b, "| %d | %s (`%s`) | `%s` | %s | %s |\n",
+						i+1,
+						sanitizeMarkdownInline(st.Name),
+						sanitizeMarkdownInline(st.ID),
+						sanitizeMarkdownInline(gateDesc),
+						sanitizeMarkdownInline(condDesc),
+						sanitizeMarkdownInline(checks),
+					)
+				}
+			}
+			b.WriteString("\n")
+		}
+	}
+
 	b.WriteString("## 6. Vibe Planet MCP ツール操作リファレンス\n\n")
 	fmt.Fprintf(&b, "- タスク一覧取得: `list_tasks` に `kanban_workspace_id: %q` を指定して優先度上位から確認する。\n", wsID)
 	b.WriteString("- ラベル・状態・メモ更新: `update_task` で `add_labels` / `remove_labels` / `status` / `automation_note` を更新する（例：`phase:investigating` を外し `review:pre-update` を付けて `status: \"in_review\"` へ遷移）。\n")

@@ -12,32 +12,63 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
+type TaskDecisionOption struct {
+	ID          string `json:"id"`
+	Label       string `json:"label"`
+	Description string `json:"description,omitempty"`
+	Command     string `json:"command,omitempty"`
+	Recommended bool   `json:"recommended,omitempty"`
+}
+
+type TaskDecisionQuestion struct {
+	ID      string               `json:"id"`
+	Title   string               `json:"title"`
+	Context string               `json:"context,omitempty"`
+	Options []TaskDecisionOption `json:"options"`
+}
+
+type TaskDecisionBrief struct {
+	Summary         string                 `json:"summary,omitempty"`
+	SideEffects     string                 `json:"side_effects,omitempty"`
+	BackupPlan      string                 `json:"backup_plan,omitempty"`
+	ProposedAction  string                 `json:"proposed_action,omitempty"`
+	StopReason      string                 `json:"stop_reason,omitempty"`
+	DetectedEnv     string                 `json:"detected_env,omitempty"` // "prod" | "staging" | "dev" | "unknown" (from code analysis only)
+	EnvEvidence     string                 `json:"env_evidence,omitempty"` // code/config path or rationale for DetectedEnv
+	ChecksCompleted []string               `json:"checks_completed,omitempty"`
+	Questions       []TaskDecisionQuestion `json:"questions,omitempty"`
+}
+
 type Task struct {
-	ID                string    `json:"id"`
-	OwnerUserID       string    `json:"owner_user_id"`
-	ProjectID         string    `json:"project_id"`
-	Title             string    `json:"title"`
-	Description       string    `json:"description"`
-	Status            string    `json:"status"`
-	Priority          string    `json:"priority"`
-	Position          int       `json:"position"`
-	Labels            []string  `json:"labels"`
-	TargetAgentID     string    `json:"target_agent_id,omitempty"`
-	TargetProvider    string    `json:"target_provider"`
-	ActiveWorkspaceID string    `json:"active_workspace_id,omitempty"`
-	ActiveSessionID   string    `json:"active_session_id,omitempty"`
-	AgentStatus       string    `json:"agent_status,omitempty"`
-	AutomationNote    string    `json:"automation_note,omitempty"`
-	GitHubRepo        string    `json:"github_repo,omitempty"`
-	GitHubIssueNumber int       `json:"github_issue_number,omitempty"`
-	GitHubIssueURL    string    `json:"github_issue_url,omitempty"`
-	GitHubIssueState  string    `json:"github_issue_state,omitempty"`
-	ParentTaskID      string    `json:"parent_task_id,omitempty"`
-	ParentIssueNumber int       `json:"parent_issue_number,omitempty"`
-	ParentIssueTitle  string    `json:"parent_issue_title,omitempty"`
-	ParentIssueURL    string    `json:"parent_issue_url,omitempty"`
-	CreatedAt         time.Time `json:"created_at"`
-	UpdatedAt         time.Time `json:"updated_at"`
+	ID                string            `json:"id"`
+	OwnerUserID       string            `json:"owner_user_id"`
+	ProjectID         string            `json:"project_id"`
+	Title             string            `json:"title"`
+	Description       string            `json:"description"`
+	Status            string            `json:"status"`
+	Priority          string            `json:"priority"`
+	Position          int               `json:"position"`
+	Labels            []string          `json:"labels"`
+	TargetAgentID     string            `json:"target_agent_id,omitempty"`
+	TargetProvider    string            `json:"target_provider"`
+	ActiveWorkspaceID string            `json:"active_workspace_id,omitempty"`
+	ActiveSessionID   string            `json:"active_session_id,omitempty"`
+	AgentStatus       string            `json:"agent_status,omitempty"`
+	AutomationNote    string            `json:"automation_note,omitempty"`
+	GitHubRepo        string            `json:"github_repo,omitempty"`
+	GitHubIssueNumber int               `json:"github_issue_number,omitempty"`
+	GitHubIssueURL    string            `json:"github_issue_url,omitempty"`
+	GitHubIssueState  string            `json:"github_issue_state,omitempty"`
+	ParentTaskID      string            `json:"parent_task_id,omitempty"`
+	ParentIssueNumber int               `json:"parent_issue_number,omitempty"`
+	ParentIssueTitle  string            `json:"parent_issue_title,omitempty"`
+	ParentIssueURL    string            `json:"parent_issue_url,omitempty"`
+	PlaybookID        string            `json:"playbook_id,omitempty"`
+	PlaybookStepID    string            `json:"playbook_step_id,omitempty"`
+	PlaybookGateState string            `json:"playbook_gate_state,omitempty"`
+	DecisionBrief     TaskDecisionBrief `json:"decision_brief,omitempty"`
+	CreatedAt         time.Time         `json:"created_at"`
+	UpdatedAt         time.Time         `json:"updated_at"`
 }
 
 type KanbanColumnHook struct {
@@ -202,6 +233,40 @@ type KanbanWorkspaceModelChoice struct {
 	Label           string `json:"label,omitempty"`
 }
 
+type KanbanPlaybookStep struct {
+	ID                  string   `json:"id"`
+	Name                string   `json:"name"`
+	Description         string   `json:"description,omitempty"`
+	Phase               string   `json:"phase,omitempty"`
+	Prompt              string   `json:"prompt,omitempty"`
+	RequiredChecks      []string `json:"required_checks,omitempty"`
+	GateMode            string   `json:"gate_mode"` // "auto" | "gate_if" | "human"
+	GateCEL             string   `json:"gate_cel,omitempty"`
+	AutoApprovePatterns []string `json:"auto_approve_patterns,omitempty"`
+	TargetStatus        string   `json:"target_status,omitempty"`
+}
+
+type KanbanPlaybookApprovalStat struct {
+	StepID         string `json:"step_id"`
+	ConditionCEL   string `json:"condition_cel"`
+	ApprovedCount  int    `json:"approved_count"`
+	LastApprovedAt string `json:"last_approved_at,omitempty"`
+}
+
+type KanbanPlaybook struct {
+	ID              string                       `json:"id"`
+	Name            string                       `json:"name"`
+	Description     string                       `json:"description,omitempty"`
+	TemplateID      string                       `json:"template_id,omitempty"`
+	MatchCEL        string                       `json:"match_cel,omitempty"`
+	Enabled         bool                         `json:"enabled"`
+	IsDefault       bool                         `json:"is_default,omitempty"`
+	Steps           []KanbanPlaybookStep         `json:"steps"`
+	ApprovalCount   int                          `json:"approval_count,omitempty"`
+	AutoPassCount   int                          `json:"auto_pass_count,omitempty"`
+	ApprovalHistory []KanbanPlaybookApprovalStat `json:"approval_history,omitempty"`
+}
+
 type KanbanWorkspace struct {
 	ID                string                       `json:"id"`
 	OwnerUserID       string                       `json:"owner_user_id"`
@@ -221,6 +286,8 @@ type KanbanWorkspace struct {
 	SyncState         KanbanWorkspaceSyncState     `json:"sync_state"`
 	Schedules         []KanbanScheduleTask         `json:"schedules"`
 	SchedulesSeeded   bool                         `json:"schedules_seeded"`
+	Playbooks         []KanbanPlaybook             `json:"playbooks"`
+	PlaybooksSeeded   bool                         `json:"playbooks_seeded"`
 	AllowedModels     []KanbanWorkspaceModelChoice `json:"allowed_models"`
 	ChatSessionID     string                       `json:"chat_session_id,omitempty"`
 	Position          int                          `json:"position"`
@@ -303,17 +370,34 @@ var ValidTaskPriorities = map[string]bool{
 	"urgent": true,
 }
 
-const taskSelectCols = `id, owner_user_id, project_id, title, description, status, priority, position, labels, target_agent_id, target_provider, active_workspace_id, active_session_id, agent_status, automation_note, github_repo, github_issue_number, github_issue_url, github_issue_state, parent_task_id, parent_issue_number, parent_issue_title, parent_issue_url, created_at, updated_at`
+const taskSelectCols = `id, owner_user_id, project_id, title, description, status, priority, position, labels, target_agent_id, target_provider, active_workspace_id, active_session_id, agent_status, automation_note, github_repo, github_issue_number, github_issue_url, github_issue_state, parent_task_id, parent_issue_number, parent_issue_title, parent_issue_url, playbook_id, playbook_step_id, playbook_gate_state, decision_brief, created_at, updated_at`
+
+func decodeTaskDecisionBrief(raw []byte) TaskDecisionBrief {
+	if len(raw) == 0 {
+		return TaskDecisionBrief{}
+	}
+	var out TaskDecisionBrief
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return TaskDecisionBrief{}
+	}
+	return out
+}
 
 func scanTask(row pgx.Row, t *Task) error {
-	return row.Scan(
+	var rawBrief []byte
+	if err := row.Scan(
 		&t.ID, &t.OwnerUserID, &t.ProjectID, &t.Title, &t.Description, &t.Status, &t.Priority, &t.Position,
 		&t.Labels, &t.TargetAgentID, &t.TargetProvider, &t.ActiveWorkspaceID, &t.ActiveSessionID,
 		&t.AgentStatus, &t.AutomationNote,
 		&t.GitHubRepo, &t.GitHubIssueNumber, &t.GitHubIssueURL, &t.GitHubIssueState,
 		&t.ParentTaskID, &t.ParentIssueNumber, &t.ParentIssueTitle, &t.ParentIssueURL,
+		&t.PlaybookID, &t.PlaybookStepID, &t.PlaybookGateState, &rawBrief,
 		&t.CreatedAt, &t.UpdatedAt,
-	)
+	); err != nil {
+		return err
+	}
+	t.DecisionBrief = decodeTaskDecisionBrief(rawBrief)
+	return nil
 }
 
 func (s *Store) CreateTask(ctx context.Context, userID string, t Task) (Task, error) {
@@ -351,6 +435,10 @@ func (s *Store) CreateTask(ctx context.Context, userID string, t Task) (Task, er
 				return err
 			}
 		}
+		rawBrief, err := json.Marshal(t.DecisionBrief)
+		if err != nil {
+			rawBrief = []byte("{}")
+		}
 		var maxPos int
 		_ = tx.QueryRow(ctx, `SELECT COALESCE(MAX(position), -1) FROM tasks WHERE owner_user_id = $1 AND project_id = $2 AND status = $3`, userID, t.ProjectID, t.Status).Scan(&maxPos)
 		t.Position = maxPos + 1
@@ -360,15 +448,17 @@ func (s *Store) CreateTask(ctx context.Context, userID string, t Task) (Task, er
 				target_agent_id, target_provider, active_workspace_id, active_session_id,
 				agent_status, automation_note,
 				github_repo, github_issue_number, github_issue_url, github_issue_state,
-				parent_task_id, parent_issue_number, parent_issue_title, parent_issue_url
+				parent_task_id, parent_issue_number, parent_issue_title, parent_issue_url,
+				playbook_id, playbook_step_id, playbook_gate_state, decision_brief
 			)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27)
 			RETURNING created_at, updated_at
 		`, t.ID, userID, t.ProjectID, t.Title, t.Description, t.Status, t.Priority, t.Position, t.Labels,
 			t.TargetAgentID, t.TargetProvider, t.ActiveWorkspaceID, t.ActiveSessionID,
 			t.AgentStatus, t.AutomationNote,
 			t.GitHubRepo, t.GitHubIssueNumber, t.GitHubIssueURL, t.GitHubIssueState,
-			t.ParentTaskID, t.ParentIssueNumber, t.ParentIssueTitle, t.ParentIssueURL).
+			t.ParentTaskID, t.ParentIssueNumber, t.ParentIssueTitle, t.ParentIssueURL,
+			t.PlaybookID, t.PlaybookStepID, t.PlaybookGateState, rawBrief).
 			Scan(&t.CreatedAt, &t.UpdatedAt)
 	})
 	return t, err
@@ -431,6 +521,10 @@ func (s *Store) UpdateTask(ctx context.Context, userID string, t Task) (Task, er
 				return err
 			}
 		}
+		rawBrief, merr := json.Marshal(t.DecisionBrief)
+		if merr != nil {
+			rawBrief = []byte("{}")
+		}
 		err := tx.QueryRow(ctx, `
 			UPDATE tasks
 			SET title = $3, description = $4, status = $5, priority = $6, position = $7,
@@ -439,6 +533,7 @@ func (s *Store) UpdateTask(ctx context.Context, userID string, t Task) (Task, er
 			    agent_status = $13, automation_note = $14,
 			    github_repo = $15, github_issue_number = $16, github_issue_url = $17, github_issue_state = $18,
 			    parent_task_id = $19, parent_issue_number = $20, parent_issue_title = $21, parent_issue_url = $22,
+			    playbook_id = $23, playbook_step_id = $24, playbook_gate_state = $25, decision_brief = $26,
 			    updated_at = NOW()
 			WHERE id = $1 AND owner_user_id = $2
 			RETURNING created_at, updated_at
@@ -446,7 +541,8 @@ func (s *Store) UpdateTask(ctx context.Context, userID string, t Task) (Task, er
 			t.Labels, t.TargetAgentID, t.TargetProvider, t.ActiveWorkspaceID, t.ActiveSessionID,
 			t.AgentStatus, t.AutomationNote,
 			t.GitHubRepo, t.GitHubIssueNumber, t.GitHubIssueURL, t.GitHubIssueState,
-			t.ParentTaskID, t.ParentIssueNumber, t.ParentIssueTitle, t.ParentIssueURL).
+			t.ParentTaskID, t.ParentIssueNumber, t.ParentIssueTitle, t.ParentIssueURL,
+			t.PlaybookID, t.PlaybookStepID, t.PlaybookGateState, rawBrief).
 			Scan(&t.CreatedAt, &t.UpdatedAt)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrNotFound
@@ -493,15 +589,15 @@ func (s *Store) DeleteTask(ctx context.Context, userID, taskID string) error {
 
 // Kanban Workspaces (Saved board views with CEL filter, column config, label catalog, skill config, schedules, allowed models, and parent-issue aggregation)
 
-const kanbanWorkspaceSelectCols = `id, owner_user_id, project_id, project_ids, project_cel, name, description, github_repo, filter_cel, group_by_parent, default_sort, columns, label_catalog, skill_config, sync_state, schedules, schedules_seeded, allowed_models, chat_session_id, position, created_at, updated_at`
+const kanbanWorkspaceSelectCols = `id, owner_user_id, project_id, project_ids, project_cel, name, description, github_repo, filter_cel, group_by_parent, default_sort, columns, label_catalog, skill_config, sync_state, schedules, schedules_seeded, playbooks, playbooks_seeded, allowed_models, chat_session_id, position, created_at, updated_at`
 
 func scanKanbanWorkspace(row pgx.Row, kw *KanbanWorkspace) error {
-	var rawCols, rawLabels, rawSkill, rawSync, rawSchedules, rawAllowedModels []byte
+	var rawCols, rawLabels, rawSkill, rawSync, rawSchedules, rawPlaybooks, rawAllowedModels []byte
 	if err := row.Scan(
 		&kw.ID, &kw.OwnerUserID, &kw.ProjectID, &kw.ProjectIDs, &kw.ProjectCEL,
 		&kw.Name, &kw.Description, &kw.GitHubRepo, &kw.FilterCEL, &kw.GroupByParent,
 		&kw.DefaultSort, &rawCols, &rawLabels, &rawSkill, &rawSync, &rawSchedules,
-		&kw.SchedulesSeeded, &rawAllowedModels, &kw.ChatSessionID,
+		&kw.SchedulesSeeded, &rawPlaybooks, &kw.PlaybooksSeeded, &rawAllowedModels, &kw.ChatSessionID,
 		&kw.Position, &kw.CreatedAt, &kw.UpdatedAt,
 	); err != nil {
 		return err
@@ -511,6 +607,7 @@ func scanKanbanWorkspace(row pgx.Row, kw *KanbanWorkspace) error {
 	kw.SkillConfig = decodeKanbanSkillConfig(rawSkill)
 	kw.SyncState = decodeKanbanSyncState(rawSync)
 	kw.Schedules = decodeKanbanSchedules(rawSchedules)
+	kw.Playbooks = decodeKanbanPlaybooks(rawPlaybooks)
 	kw.AllowedModels = decodeKanbanAllowedModels(rawAllowedModels)
 	return nil
 }
@@ -573,6 +670,9 @@ func (s *Store) CreateKanbanWorkspace(ctx context.Context, userID string, kw Kan
 	if kw.Schedules == nil {
 		kw.Schedules = []KanbanScheduleTask{}
 	}
+	if kw.Playbooks == nil {
+		kw.Playbooks = []KanbanPlaybook{}
+	}
 	if kw.AllowedModels == nil {
 		kw.AllowedModels = []KanbanWorkspaceModelChoice{}
 	}
@@ -593,6 +693,10 @@ func (s *Store) CreateKanbanWorkspace(ctx context.Context, userID string, kw Kan
 		return KanbanWorkspace{}, err
 	}
 	rawSchedules, err := json.Marshal(kw.Schedules)
+	if err != nil {
+		return KanbanWorkspace{}, err
+	}
+	rawPlaybooks, err := json.Marshal(kw.Playbooks)
 	if err != nil {
 		return KanbanWorkspace{}, err
 	}
@@ -615,10 +719,10 @@ func (s *Store) CreateKanbanWorkspace(ctx context.Context, userID string, kw Kan
 		_ = tx.QueryRow(ctx, `SELECT COALESCE(MAX(position), -1) FROM kanban_workspaces WHERE owner_user_id = $1`, userID).Scan(&maxPos)
 		kw.Position = maxPos + 1
 		return tx.QueryRow(ctx, `
-			INSERT INTO kanban_workspaces (id, owner_user_id, project_id, project_ids, project_cel, name, description, github_repo, filter_cel, group_by_parent, default_sort, columns, label_catalog, skill_config, sync_state, schedules, schedules_seeded, allowed_models, chat_session_id, position)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)
+			INSERT INTO kanban_workspaces (id, owner_user_id, project_id, project_ids, project_cel, name, description, github_repo, filter_cel, group_by_parent, default_sort, columns, label_catalog, skill_config, sync_state, schedules, schedules_seeded, playbooks, playbooks_seeded, allowed_models, chat_session_id, position)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22)
 			RETURNING created_at, updated_at
-		`, kw.ID, userID, kw.ProjectID, kw.ProjectIDs, kw.ProjectCEL, kw.Name, kw.Description, kw.GitHubRepo, kw.FilterCEL, kw.GroupByParent, kw.DefaultSort, rawCols, rawLabels, rawSkill, rawSync, rawSchedules, kw.SchedulesSeeded, rawAllowedModels, kw.ChatSessionID, kw.Position).
+		`, kw.ID, userID, kw.ProjectID, kw.ProjectIDs, kw.ProjectCEL, kw.Name, kw.Description, kw.GitHubRepo, kw.FilterCEL, kw.GroupByParent, kw.DefaultSort, rawCols, rawLabels, rawSkill, rawSync, rawSchedules, kw.SchedulesSeeded, rawPlaybooks, kw.PlaybooksSeeded, rawAllowedModels, kw.ChatSessionID, kw.Position).
 			Scan(&kw.CreatedAt, &kw.UpdatedAt)
 	})
 	return kw, err
@@ -638,6 +742,9 @@ func (s *Store) UpdateKanbanWorkspace(ctx context.Context, userID string, kw Kan
 	}
 	if kw.Schedules == nil {
 		kw.Schedules = []KanbanScheduleTask{}
+	}
+	if kw.Playbooks == nil {
+		kw.Playbooks = []KanbanPlaybook{}
 	}
 	if kw.AllowedModels == nil {
 		kw.AllowedModels = []KanbanWorkspaceModelChoice{}
@@ -659,6 +766,10 @@ func (s *Store) UpdateKanbanWorkspace(ctx context.Context, userID string, kw Kan
 		return KanbanWorkspace{}, err
 	}
 	rawSchedules, err := json.Marshal(kw.Schedules)
+	if err != nil {
+		return KanbanWorkspace{}, err
+	}
+	rawPlaybooks, err := json.Marshal(kw.Playbooks)
 	if err != nil {
 		return KanbanWorkspace{}, err
 	}
@@ -682,10 +793,11 @@ func (s *Store) UpdateKanbanWorkspace(ctx context.Context, userID string, kw Kan
 			SET project_id = $3, project_ids = $4, project_cel = $5, name = $6, description = $7, github_repo = $8,
 			    filter_cel = $9, group_by_parent = $10, default_sort = $11, columns = $12, label_catalog = $13,
 			    skill_config = $14, sync_state = $15, schedules = $16, schedules_seeded = $17,
-			    allowed_models = $18, chat_session_id = $19, position = $20, updated_at = NOW()
+			    playbooks = $18, playbooks_seeded = $19,
+			    allowed_models = $20, chat_session_id = $21, position = $22, updated_at = NOW()
 			WHERE id = $1 AND owner_user_id = $2
 			RETURNING created_at, updated_at
-		`, kw.ID, userID, kw.ProjectID, kw.ProjectIDs, kw.ProjectCEL, kw.Name, kw.Description, kw.GitHubRepo, kw.FilterCEL, kw.GroupByParent, kw.DefaultSort, rawCols, rawLabels, rawSkill, rawSync, rawSchedules, kw.SchedulesSeeded, rawAllowedModels, kw.ChatSessionID, kw.Position).
+		`, kw.ID, userID, kw.ProjectID, kw.ProjectIDs, kw.ProjectCEL, kw.Name, kw.Description, kw.GitHubRepo, kw.FilterCEL, kw.GroupByParent, kw.DefaultSort, rawCols, rawLabels, rawSkill, rawSync, rawSchedules, kw.SchedulesSeeded, rawPlaybooks, kw.PlaybooksSeeded, rawAllowedModels, kw.ChatSessionID, kw.Position).
 			Scan(&kw.CreatedAt, &kw.UpdatedAt)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrNotFound
@@ -785,6 +897,17 @@ func decodeKanbanSchedules(raw []byte) []KanbanScheduleTask {
 	var out []KanbanScheduleTask
 	if err := json.Unmarshal(raw, &out); err != nil || out == nil {
 		return []KanbanScheduleTask{}
+	}
+	return out
+}
+
+func decodeKanbanPlaybooks(raw []byte) []KanbanPlaybook {
+	if len(raw) == 0 {
+		return []KanbanPlaybook{}
+	}
+	var out []KanbanPlaybook
+	if err := json.Unmarshal(raw, &out); err != nil || out == nil {
+		return []KanbanPlaybook{}
 	}
 	return out
 }

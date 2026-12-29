@@ -278,6 +278,14 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 			if _, ok := call.Arguments["automation_note"]; ok {
 				next.AutomationNote = store.SanitizeAutomationNote(strArg("automation_note"))
 			}
+			if rawBrief, ok := call.Arguments["decision_brief"]; ok && rawBrief != nil {
+				if b, err := json.Marshal(rawBrief); err == nil {
+					var parsed store.TaskDecisionBrief
+					if err := json.Unmarshal(b, &parsed); err == nil {
+						next.DecisionBrief = parsed
+					}
+				}
+			}
 			if _, ok := call.Arguments["parent_task_id"]; ok {
 				pid := strings.TrimSpace(strArg("parent_task_id"))
 				if pid == existing.ID {

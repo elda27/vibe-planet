@@ -868,8 +868,12 @@ export function KanbanWorkspaceModal({
   };
 
   const targetProjects = useMemo(() => {
-    const selectedSet = selectedProjectIds.length > 0 ? new Set(selectedProjectIds) : null;
-    let scoped = selectedSet ? projects.filter((p) => selectedSet.has(p.id)) : projects;
+    let scoped =
+      selectedProjectIds.length > 0
+        ? selectedProjectIds
+            .map((id) => projectById.get(id))
+            .filter((p): p is Project => Boolean(p))
+        : projects;
     if (projectCEL.trim()) {
       if (compiledProject.error) return [];
       scoped = scoped.filter((p) =>
@@ -877,7 +881,7 @@ export function KanbanWorkspaceModal({
       );
     }
     return scoped;
-  }, [projects, selectedProjectIds, projectCEL, compiledProject, agentNameById]);
+  }, [projects, projectById, selectedProjectIds, projectCEL, compiledProject, agentNameById]);
 
   const previewTasks = useMemo(() => {
     const projectIds = new Set(targetProjects.map((p) => p.id));
