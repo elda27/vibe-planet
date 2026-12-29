@@ -326,6 +326,7 @@ func (s *Server) handleSessionNotification(ev hub.SessionNotificationEvent) {
 	in.URL = targetURL
 	in.Metadata = map[string]any{
 		"provider":   ev.Session.Provider,
+		"model":      ev.Session.Model,
 		"tool_name":  ev.ToolName,
 		"request_id": ev.RequestID,
 	}
@@ -348,10 +349,10 @@ func (s *Server) handleSessionNotification(ev hub.SessionNotificationEvent) {
 		in.Severity = "success"
 		in.Urgency = "normal"
 		in.Title = fmt.Sprintf("セッション完了: %s", sessLabel)
-		if ev.Detail != "" {
-			in.Body = ev.Detail
+		if detail := strings.TrimSpace(ev.Detail); detail != "" && !hub.IsGenericSessionCompletionNote(detail) {
+			in.Body = detail
 		} else {
-			in.Body = "エージェントの処理が完了しました"
+			in.Body = buildCompletedSessionFallbackBody(ev.Session, sessLabel)
 		}
 	case "session.failed":
 		in.Severity = "error"
@@ -369,6 +370,28 @@ func (s *Server) handleSessionNotification(ev hub.SessionNotificationEvent) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	s.dispatchNotification(ctx, ev.UserID, in)
+}
+
+func buildCompletedSessionFallbackBody(sess store.AgentSession, sessLabel string) string {
+	prov := strings.TrimSpace(sess.Provider)
+	model := strings.TrimSpace(sess.Model)
+	provLabel := prov
+	if provLabel != "" && model != "" {
+		provLabel = prov + " / " + model
+	} else if model != "" {
+		provLabel = model
+	}
+	promptSummary := store.SanitizeNotificationText(sess.Prompt, 120)
+	if promptSummary != "" && promptSummary != strings.TrimSpace(sessLabel) {
+		if provLabel != "" {
+			return fmt.Sprintf("「%s」の処理が完了しました（%s）", promptSummary, provLabel)
+		}
+		return fmt.Sprintf("「%s」の処理が完了しました", promptSummary)
+	}
+	if provLabel != "" {
+		return fmt.Sprintf("%s の処理が完了しました", provLabel)
+	}
+	return "エージェントの処理が完了しました"
 }
 
 func (s *Server) handleListNotifications(w http.ResponseWriter, r *http.Request) {

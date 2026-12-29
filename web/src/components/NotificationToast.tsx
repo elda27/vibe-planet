@@ -55,7 +55,7 @@ export function NotificationToast({ items, onDismiss, onOpen }: Props) {
               className="flex-1 min-w-0 text-left"
             >
               <div className="text-xs font-semibold text-white truncate">{n.title}</div>
-              {n.body && <div className="text-[11px] text-slate-300 mt-0.5 line-clamp-2 break-words">{n.body}</div>}
+              {n.body && <div className="text-[11px] text-slate-300 mt-0.5 line-clamp-3 break-words">{n.body}</div>}
             </button>
             <button
               type="button"

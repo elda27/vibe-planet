@@ -463,7 +463,7 @@ func TestHubTaskAutomationStateTransitions(t *testing.T) {
 	}
 
 	// 1. waiting_permission -> moves to in_review (unified human review queue) with extracted reason
-	h.applyTaskAutomationTransition(context.Background(), fs, "user-alice", "task-1", "sess-1", "waiting_permission", json.RawMessage(`{"tool":"bash","command":"terraform apply"}`))
+	h.applyTaskAutomationTransition(context.Background(), fs, "user-alice", "task-1", "sess-1", "waiting_permission", json.RawMessage(`{"tool":"bash","command":"terraform apply"}`), "")
 	got := fs.tasks["task-1"]
 	if got.Status != "in_review" || got.AgentStatus != "waiting_permission" || !strings.Contains(got.AutomationNote, "terraform apply") {
 		t.Fatalf("after waiting_permission: got %+v", got)
@@ -474,7 +474,7 @@ func TestHubTaskAutomationStateTransitions(t *testing.T) {
 	}
 
 	// 2. running (resumed after approval) -> moves back to in_progress & clears blocking note
-	h.applyTaskAutomationTransition(context.Background(), fs, "user-alice", "task-1", "sess-1", "running", nil)
+	h.applyTaskAutomationTransition(context.Background(), fs, "user-alice", "task-1", "sess-1", "running", nil, "")
 	got = fs.tasks["task-1"]
 	if got.Status != "in_progress" || got.AgentStatus != "running" || got.AutomationNote != "" {
 		t.Fatalf("after resume running: got %+v", got)
@@ -482,7 +482,7 @@ func TestHubTaskAutomationStateTransitions(t *testing.T) {
 	<-ch
 
 	// 3. failed -> moves to needs_attention with error note & finishes attempt as failed
-	h.applyTaskAutomationTransition(context.Background(), fs, "user-alice", "task-1", "sess-1", "failed", json.RawMessage(`{"error":"exit status 1: VPC limit exceeded"}`))
+	h.applyTaskAutomationTransition(context.Background(), fs, "user-alice", "task-1", "sess-1", "failed", json.RawMessage(`{"error":"exit status 1: VPC limit exceeded"}`), "")
 	got = fs.tasks["task-1"]
 	if got.Status != "needs_attention" || got.AgentStatus != "failed" || !strings.Contains(got.AutomationNote, "VPC limit exceeded") {
 		t.Fatalf("after failed: got %+v", got)
@@ -501,7 +501,7 @@ func TestHubTaskAutomationStateTransitions(t *testing.T) {
 		Status:      "in_progress",
 		AgentStatus: "running",
 	}
-	h.applyTaskAutomationTransition(context.Background(), fs, "user-alice", "task-1", "sess-2", "completed", nil)
+	h.applyTaskAutomationTransition(context.Background(), fs, "user-alice", "task-1", "sess-2", "completed", nil, "")
 	got = fs.tasks["task-1"]
 	if got.Status != "in_review" || got.AgentStatus != "completed" {
 		t.Fatalf("after completed: got %+v", got)

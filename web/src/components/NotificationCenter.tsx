@@ -5,6 +5,8 @@ import {
   BellRing,
   CheckCheck,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Settings,
   ShieldAlert,
   Trash2,
@@ -66,7 +68,12 @@ export function NotificationCenter({
   onOpenSettings,
 }: Props) {
   const [open, setOpen] = useState(false);
+  const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({});
   const containerRef = useRef<HTMLDivElement>(null);
+
+  const toggleExpanded = (id: string) => {
+    setExpandedIds((prev) => ({ ...prev, [id]: !prev[id] }));
+  };
 
   useEffect(() => {
     if (!open) return;
@@ -195,6 +202,12 @@ export function NotificationCenter({
               notifications.map((n) => {
                 const isUnread = !n.read_at;
                 const safeURL = sanitizeNotificationURL(n.url);
+                const isExpanded = Boolean(expandedIds[n.id]);
+                const isLongBody = Boolean(n.body && n.body.length > 100);
+                const providerMeta =
+                  typeof n.metadata?.provider === 'string' ? n.metadata.provider.trim() : '';
+                const modelMeta =
+                  typeof n.metadata?.model === 'string' ? n.metadata.model.trim() : '';
                 return (
                   <div
                     key={n.id}
@@ -203,25 +216,69 @@ export function NotificationCenter({
                     }`}
                   >
                     <NotificationIcon kind={n.kind} severity={n.severity} />
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setOpen(false);
-                        onSelectNotification(n, safeURL);
-                      }}
-                      className="flex-1 min-w-0 text-left"
-                    >
-                      <div className="flex items-center gap-1.5">
-                        {isUnread && <span className="w-1.5 h-1.5 rounded-full bg-indigo-400 shrink-0" />}
-                        <span className="text-xs font-medium text-slate-100 truncate">{n.title}</span>
+                    <div className="flex-1 min-w-0">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setOpen(false);
+                          onSelectNotification(n, safeURL);
+                        }}
+                        className="w-full text-left"
+                      >
+                        <div className="flex items-center gap-1.5">
+                          {isUnread && <span className="w-1.5 h-1.5 rounded-full bg-indigo-400 shrink-0" />}
+                          <span className="text-xs font-medium text-slate-100 truncate">{n.title}</span>
+                        </div>
+                        {n.body && (
+                          <p
+                            data-testid={`notification-body-${n.id}`}
+                            className={`text-[11px] text-slate-300 mt-1 leading-relaxed break-words ${
+                              isExpanded ? 'whitespace-pre-wrap' : 'line-clamp-3'
+                            }`}
+                          >
+                            {n.body}
+                          </p>
+                        )}
+                      </button>
+                      <div className="flex flex-wrap items-center gap-1.5 mt-1.5">
+                        <span className="text-[10px] text-slate-500">
+                          {formatRelativeNotificationTime(n.created_at)}
+                        </span>
+                        {providerMeta && (
+                          <span className="text-[10px] px-1.5 py-0.2 rounded bg-slate-800/90 border border-slate-700/70 text-slate-300 font-mono">
+                            {providerMeta}
+                          </span>
+                        )}
+                        {modelMeta && (
+                          <span className="text-[10px] px-1.5 py-0.2 rounded bg-slate-800/70 border border-slate-700/50 text-slate-400 font-mono truncate max-w-[160px]">
+                            {modelMeta}
+                          </span>
+                        )}
+                        {isLongBody && (
+                          <button
+                            type="button"
+                            data-testid={`notification-expand-${n.id}`}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              toggleExpanded(n.id);
+                            }}
+                            className="ml-auto inline-flex items-center gap-0.5 text-[10px] text-indigo-400 hover:text-indigo-300 transition"
+                          >
+                            {isExpanded ? (
+                              <>
+                                <ChevronUp className="w-3 h-3" />
+                                <span>折りたたむ</span>
+                              </>
+                            ) : (
+                              <>
+                                <ChevronDown className="w-3 h-3" />
+                                <span>全文を表示</span>
+                              </>
+                            )}
+                          </button>
+                        )}
                       </div>
-                      {n.body && (
-                        <p className="text-[11px] text-slate-400 mt-0.5 line-clamp-2 break-words">{n.body}</p>
-                      )}
-                      <div className="text-[10px] text-slate-500 mt-1">
-                        {formatRelativeNotificationTime(n.created_at)}
-                      </div>
-                    </button>
+                    </div>
                     <button
                       type="button"
                       onClick={(e) => {

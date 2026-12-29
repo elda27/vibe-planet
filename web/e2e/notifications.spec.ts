@@ -989,3 +989,50 @@ test('marks unread session notifications read when clicking "すべて既読" in
   await expect(page.getByTestId('notification-unread-badge')).toHaveText('1');
   await expect.poll(() => readTargetCalls.some((c) => Array.isArray(c.session_ids) && c.session_ids.includes('sess-alpha'))).toBe(true);
 });
+
+test('displays provider/model metadata and allows expanding long notification detail without navigating away', async ({ page }) => {
+  const longBody =
+    '通知詳細の抽出ロジックを改善し、セッション完了時に agy session completed cleanly ではなく最新ターンの最終回答サマリーと実行結果を表示するようにしました。さらにマークダウン記号の整形、vp-workspace-actions 制御ブロックの除外、ユニットテストおよび E2E テストの追加も完了しています。';
+
+  await setupBaseRoutes(page, {
+    initialNotifications: [
+      {
+        id: 'notif-rich-1',
+        kind: 'session.completed',
+        severity: 'success',
+        title: 'セッション完了: 通知詳細の改善',
+        body: longBody,
+        session_id: 'sess-rich-1',
+        url: '/#chat/s/sess-rich-1',
+        metadata: {
+          provider: 'agy',
+          model: 'gemini-4-neon',
+        },
+        created_at: '2026-12-16T10:15:00Z',
+      },
+    ],
+  });
+
+  await page.goto('/#kanban');
+  await page.getByTestId('notification-bell-button').click();
+
+  const popover = page.getByTestId('notification-popover');
+  await expect(popover).toBeVisible();
+  await expect(popover).toContainText('agy');
+  await expect(popover).toContainText('gemini-4-neon');
+
+  const bodyEl = popover.getByTestId('notification-body-notif-rich-1');
+  await expect(bodyEl).toHaveClass(/line-clamp-3/);
+
+  // Expand full detail without closing popover or navigating
+  const toggleBtn = popover.getByTestId('notification-expand-notif-rich-1');
+  await expect(toggleBtn).toBeVisible();
+  await toggleBtn.click();
+  await expect(page).toHaveURL(/#kanban/);
+  await expect(bodyEl).not.toHaveClass(/line-clamp-3/);
+  await expect(bodyEl).toContainText('ユニットテストおよび E2E テストの追加も完了しています。');
+
+  // Collapse back
+  await toggleBtn.click();
+  await expect(bodyEl).toHaveClass(/line-clamp-3/);
+});

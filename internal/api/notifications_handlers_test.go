@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -777,5 +778,71 @@ func TestMarkNotificationsReadByTargetAndTenantIsolation(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("timed out waiting for alice task-2 notification.read_batch event")
+	}
+}
+
+func TestHandleSessionNotificationCompletedDetailQuality(t *testing.T) {
+	srv, ns, _ := newNotificationTestServer(t, false)
+
+	// 1. Generic "agy session completed cleanly." should NOT be surfaced verbatim as notification body
+	srv.handleSessionNotification(hub.SessionNotificationEvent{
+		UserID: "u-alice",
+		Session: store.AgentSession{
+			ID:       "sess-agy-generic",
+			Title:    "通知仕様の確認",
+			Provider: "agy",
+			Model:    "gemini-4-neon",
+			Prompt:   "通知の詳細表示を確認して改善案をまとめてください",
+		},
+		Kind:   "session.completed",
+		Detail: "agy session completed cleanly.",
+	})
+
+	// 2. Rich final assistant summary should be preserved verbatim with provider/model metadata
+	richDetail := "通知本文に最新ターンの最終回答サマリーを反映し、Go ユニットテストと Playwright E2E をすべてパスさせました。"
+	srv.handleSessionNotification(hub.SessionNotificationEvent{
+		UserID: "u-alice",
+		Session: store.AgentSession{
+			ID:       "sess-agy-rich",
+			Title:    "通知詳細の改善",
+			Provider: "agy",
+			Model:    "gemini-4-neon",
+		},
+		Kind:   "session.completed",
+		Detail: richDetail,
+	})
+
+	notifs, err := ns.ListNotifications(context.Background(), "u-alice", 10, false)
+	if err != nil {
+		t.Fatalf("ListNotifications: %v", err)
+	}
+	var genericNotif, richNotif *store.Notification
+	for i := range notifs {
+		switch notifs[i].SessionID {
+		case "sess-agy-generic":
+			genericNotif = &notifs[i]
+		case "sess-agy-rich":
+			richNotif = &notifs[i]
+		}
+	}
+	if genericNotif == nil || richNotif == nil {
+		t.Fatalf("expected both notifications to be created, got %+v", notifs)
+	}
+	if strings.Contains(strings.ToLower(genericNotif.Body), "completed cleanly") {
+		t.Fatalf("generic completion boilerplate leaked into notification body: %q", genericNotif.Body)
+	}
+	if !strings.Contains(genericNotif.Body, "通知の詳細表示を確認して改善案をまとめてください") {
+		t.Fatalf("expected fallback notification body to include prompt context, got %q", genericNotif.Body)
+	}
+	if richNotif.Body != richDetail {
+		t.Fatalf("expected rich summary body %q, got %q", richDetail, richNotif.Body)
+	}
+
+	var meta map[string]any
+	if err := json.Unmarshal(richNotif.Metadata, &meta); err != nil {
+		t.Fatalf("unmarshal metadata: %v", err)
+	}
+	if meta["provider"] != "agy" || meta["model"] != "gemini-4-neon" {
+		t.Fatalf("expected provider/model in notification metadata, got %+v", meta)
 	}
 }
