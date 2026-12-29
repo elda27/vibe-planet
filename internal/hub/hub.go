@@ -485,8 +485,16 @@ func (h *Hub) handleSessionEvent(ident vpcrypto.AgentIdentity, raw json.RawMessa
 			"status":     f.Status,
 		})
 		// Agent automation state management: automatically track running, waiting_permission, failed, cancelled, and completed transitions on the Kanban task.
+		var completedDetail string
+		if f.Status == "completed" {
+			var evStore sessionEventLister
+			if h.store != nil {
+				evStore = h.store
+			}
+			completedDetail = resolveCompletedSessionDetail(ctx, evStore, ident.UserID, sess, f.Payload)
+		}
 		if sess.TaskID != "" {
-			h.applyTaskAutomationTransition(ctx, h.store, ident.UserID, sess.TaskID, f.SessionID, f.Status, f.Payload)
+			h.applyTaskAutomationTransition(ctx, h.store, ident.UserID, sess.TaskID, f.SessionID, f.Status, f.Payload, completedDetail)
 		}
 		switch f.Status {
 		case "waiting_permission":
@@ -503,14 +511,13 @@ func (h *Hub) handleSessionEvent(ident vpcrypto.AgentIdentity, raw json.RawMessa
 			}
 		case "completed":
 			if prevStatus != "completed" {
-				detail := extractSessionPayloadNote(f.Payload, "")
 				h.emitSessionNotification(SessionNotificationEvent{
 					UserID:  ident.UserID,
 					Session: sess,
 					Kind:    "session.completed",
-					Detail:  detail,
+					Detail:  completedDetail,
 				})
-				h.emitSessionStatus(ident.UserID, sess, "completed", detail)
+				h.emitSessionStatus(ident.UserID, sess, "completed", completedDetail)
 				if strings.TrimSpace(sess.KanbanWorkspaceID) != "" {
 					h.emitSessionCompleted(ident.UserID, sess)
 				}
@@ -609,7 +616,7 @@ func extractSessionPayloadNote(payload json.RawMessage, fallback string) string 
 	return store.SanitizeAutomationNote(fallback)
 }
 
-func (h *Hub) applyTaskAutomationTransition(ctx context.Context, ts taskAutomationStore, userID, taskID, sessionID, sessionStatus string, payload json.RawMessage) {
+func (h *Hub) applyTaskAutomationTransition(ctx context.Context, ts taskAutomationStore, userID, taskID, sessionID, sessionStatus string, payload json.RawMessage, resolvedDetail string) {
 	if ts == nil || strings.TrimSpace(taskID) == "" {
 		return
 	}
@@ -642,7 +649,20 @@ func (h *Hub) applyTaskAutomationTransition(ctx context.Context, ts taskAutomati
 			h.notifyTaskTransition(userID, before, updated)
 		}
 	case "completed":
-		summary := extractSessionPayloadNote(payload, "Agent completed attempt and is ready for review")
+		summary := strings.TrimSpace(resolvedDetail)
+		if summary == "" {
+			if cand := extractSessionPayloadNote(payload, ""); cand != "" && !IsGenericSessionCompletionNote(cand) {
+				summary = cand
+			}
+		}
+		if summary == "" {
+			if existing := strings.TrimSpace(t.AutomationNote); existing != "" && !IsGenericSessionCompletionNote(existing) {
+				summary = existing
+			} else {
+				summary = "Agent completed attempt and is ready for review"
+			}
+		}
+		summary = store.SanitizeAutomationNote(summary)
 		_ = ts.FinishTaskAttemptBySession(ctx, userID, sessionID, "review", summary)
 		t.AgentStatus = "completed"
 		t.AutomationNote = summary
