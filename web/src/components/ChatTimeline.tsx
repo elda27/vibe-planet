@@ -69,6 +69,7 @@ interface Props {
   hasQueuedPrompt?: boolean;
   onScrollDirection?: (dir: ScrollDirection) => void;
   emptyMessage?: string;
+  scrollTestId?: string;
 }
 
 interface SingleEntry {
@@ -476,6 +477,7 @@ export function ChatTimeline({
   hasQueuedPrompt,
   onScrollDirection,
   emptyMessage,
+  scrollTestId = 'chat-timeline-scroll',
 }: Props) {
   const { settings: userChatSettings, loaded: chatSettingsLoaded } = useUserChatSettingsState();
   const resolvedInitialPos = initialScrollPosition ?? userChatSettings.initial_scroll_position;
@@ -680,7 +682,7 @@ export function ChatTimeline({
   return (
     <div
       ref={scrollRef}
-      data-testid="chat-timeline-scroll"
+      data-testid={scrollTestId}
       onWheel={beginUserScroll}
       onTouchMove={beginUserScroll}
       onPointerDown={beginUserScroll}

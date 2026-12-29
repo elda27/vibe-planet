@@ -5,20 +5,19 @@ import {
   ArrowUpDown,
   BookOpen,
   CalendarClock,
+  CheckCheck,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
   ChevronsDownUp,
   ChevronsUpDown,
-  Clock,
-  Cpu,
   Download,
   ExternalLink,
   Eye,
-  FileDiff,
   Filter,
   FolderPlus,
   GitBranch,
+  Hand,
   Layers,
   LayoutGrid,
   List,
@@ -27,8 +26,6 @@ import {
   MessageSquare,
   Minimize2,
   MoreHorizontal,
-  PanelLeftClose,
-  PanelLeftOpen,
   Pencil,
   Play,
   Plus,
@@ -42,6 +39,7 @@ import {
   Sparkles,
   Square,
   Trash2,
+  Workflow,
   X,
   Zap,
 } from 'lucide-react';
@@ -50,7 +48,6 @@ import {
   AgentAutomationStatus,
   AgentSession,
   GitHubSyncResponse,
-  GitStatusResult,
   KanbanColumnConfig,
   KanbanHookRun,
   KanbanLabelDef,
@@ -69,10 +66,18 @@ import {
   Workspace,
   apiFetch,
 } from '../api/client';
+import { ChatReviewPanel } from '../components/ChatReviewPanel';
+import { ChatTimeline } from '../components/ChatTimeline';
 import { GitHubSyncModal } from '../components/GitHubSyncModal';
 import { ImportProjectsModal } from '../components/ImportProjectsModal';
 import { KanbanCelBuilder } from '../components/KanbanCelBuilder';
+import { KanbanBatchDecisionModal } from '../components/KanbanBatchDecisionModal';
+import { KanbanPlaybookDrawer } from '../components/KanbanPlaybookDrawer';
 import { KanbanScheduleDrawer } from '../components/KanbanScheduleDrawer';
+import { TaskExecutionPlanReview } from '../components/TaskExecutionPlanReview';
+import { WorktreeActionModal, WorktreeModalTab } from '../components/WorktreeActionModal';
+import { extractApprovalSnapshot, resolveTaskPlaybook } from '../utils/playbooks';
+import { extractInferredWriteTargets } from '../utils/reviewInference';
 import {
   CEL_DOCS_URL,
   DEFAULT_KANBAN_COLUMNS,
@@ -82,8 +87,6 @@ import {
   resolveWorkspaceColumns,
 } from '../components/KanbanWorkspaceModal';
 import { LocalPathPicker } from '../components/LocalPathPicker';
-import { MarkdownContent } from '../components/MarkdownContent';
-import { ModelSelect } from '../components/ModelSelect';
 import { SearchableProjectSelect, buildProjectSelectOptions } from '../components/SearchableProjectSelect';
 import { recordProjectUsage } from '../utils/projectUsage';
 import { WorkspaceStudio } from '../components/WorkspaceStudio';
@@ -227,6 +230,11 @@ export function KanbanPage({
     [onScheduleDrawerOpenChange]
   );
   const [showGitHubSync, setShowGitHubSync] = useState(false);
+  const [showPlaybookDrawer, setShowPlaybookDrawer] = useState(false);
+  const [showBatchDecisionModal, setShowBatchDecisionModal] = useState(false);
+  const [quickApprovingId, setQuickApprovingId] = useState<string | null>(null);
+  const [overlayComposerMinimized, setOverlayComposerMinimized] = useState(false);
+  const taskChatInputRef = useRef<HTMLTextAreaElement | null>(null);
   const [notice, setNotice] = useState('');
 
   const [dragTaskId, setDragTaskId] = useState<string | null>(null);
@@ -282,22 +290,20 @@ export function KanbanPage({
   // Launch attempt controls
   const [runAgentId, setRunAgentId] = useState('');
   const [runProvider, setRunProvider] = useState('shell');
-  const [runModel, setRunModel] = useState('');
-  const [runEffort, setRunEffort] = useState('');
-  const [runPermGate, setRunPermGate] = useState(false);
 
   // Direct task chat (without creating a worktree / attempt)
   const [chatPrompt, setChatPrompt] = useState('');
   const [chatBusy, setChatBusy] = useState(false);
   const [chatStartingNew, setChatStartingNew] = useState(false);
-  const [drawerDetailsCollapsed, setDrawerDetailsCollapsed] = useState(false);
   const [drawerExpanded, setDrawerExpanded] = useState(false);
-  const [showDescModal, setShowDescModal] = useState(false);
-  const [workspaceGitStatus, setWorkspaceGitStatus] = useState<GitStatusResult | null>(null);
-  const [studioTabRequest, setStudioTabRequest] = useState<
-    { tab: 'timeline' | 'diff' | 'terminal' | 'files'; nonce: number } | undefined
-  >(undefined);
-  const chatPaneRef = useRef<HTMLDivElement | null>(null);
+  const [drawerWorkspaceMode, setDrawerWorkspaceMode] = useState<'chat' | 'studio'>('chat');
+  const [hookRunsExpanded, setHookRunsExpanded] = useState(false);
+  const [worktreeModal, setWorktreeModal] = useState<{
+    agentId: string;
+    workDir: string;
+    initialTab: WorktreeModalTab;
+    defaultTitle: string;
+  } | null>(null);
 
   const activeKanbanWorkspace = useMemo(
     () => kanbanWorkspaces.find((w) => w.id === activeKanbanWorkspaceId) || null,
@@ -589,6 +595,8 @@ export function KanbanPage({
     }
     setChatPrompt('');
     setChatStartingNew(false);
+    setDrawerWorkspaceMode('chat');
+    setHookRunsExpanded(false);
     setRunAgentId(selectedTask.target_agent_id || '');
     setRunProvider(selectedTask.target_provider || 'shell');
     setIsEditingTask(false);
@@ -955,9 +963,9 @@ export function KanbanPage({
         body: JSON.stringify({
           agent_id: runAgentId || task.target_agent_id,
           provider: effectiveProvider,
-          model: effectiveProvider === 'shell' ? '' : runModel.trim(),
-          reasoning_effort: effectiveProvider === 'shell' ? '' : runEffort.trim(),
-          require_permission: runPermGate,
+          model: '',
+          reasoning_effort: '',
+          require_permission: false,
         }),
       });
       onSelectTask(res.task);
@@ -969,28 +977,24 @@ export function KanbanPage({
     }
   };
 
-  const handleSendTaskChat = async (task: Task) => {
-    const text = chatPrompt.trim();
+  const handleSendTaskChat = async (task: Task, overrideText?: string) => {
+    const text = (overrideText !== undefined ? overrideText : chatPrompt).trim();
     if (!text || chatBusy) return;
     setChatBusy(true);
     setError('');
     try {
       const proj = projectById.get(task.project_id);
       const effectiveProvider = runProvider || task.target_provider || proj?.default_provider || 'shell';
-      const effectiveModel = effectiveProvider === 'shell' ? '' : runModel.trim();
-      const effectiveEffort = effectiveProvider === 'shell' ? '' : runEffort.trim();
 
       if (selectedHistorySessionId && !chatStartingNew) {
         await apiFetch(`/api/v1/sessions/${encodeURIComponent(selectedHistorySessionId)}/prompt`, {
           method: 'POST',
           body: JSON.stringify({
             prompt: text,
-            ...(effectiveModel ? { model: effectiveModel } : {}),
-            ...(effectiveEffort ? { reasoning_effort: effectiveEffort } : {}),
-            require_permission: runPermGate,
+            require_permission: false,
           }),
         });
-        setChatPrompt('');
+        if (overrideText === undefined) setChatPrompt('');
         const evRes = await apiFetch<{ events: SessionEvent[] }>(
           `/api/v1/sessions/${encodeURIComponent(selectedHistorySessionId)}/events`
         ).catch(() => null);
@@ -1006,16 +1010,16 @@ export function KanbanPage({
           body: JSON.stringify({
             task_id: task.id,
             agent_id: effectiveAgentId,
-            work_dir: proj?.repo_path || '',
+            work_dir: activeWorkspace?.worktree_path || proj?.repo_path || '',
             provider: effectiveProvider,
-            model: effectiveModel,
-            reasoning_effort: effectiveEffort,
+            model: '',
+            reasoning_effort: '',
             title: task.title,
             prompt: text,
-            require_permission: runPermGate,
+            require_permission: false,
           }),
         });
-        setChatPrompt('');
+        if (overrideText === undefined) setChatPrompt('');
         setChatStartingNew(false);
         setTaskSessions((prev) => (prev.some((s) => s.id === sess.id) ? prev : [sess, ...prev]));
         setSelectedHistorySessionId(sess.id);
@@ -1029,8 +1033,34 @@ export function KanbanPage({
       }
     } catch (err: any) {
       setError(err.message);
+      if (overrideText !== undefined) throw err;
     } finally {
       setChatBusy(false);
+    }
+  };
+
+  const handleRespondTaskPermission = async (
+    requestId: string,
+    approved: boolean,
+    decision?: 'allow_once' | 'allow_always' | 'deny',
+    optionId?: string,
+    answers?: Record<string, string | string[]>
+  ) => {
+    if (!selectedHistorySessionId) return;
+    try {
+      await apiFetch(`/api/v1/sessions/${encodeURIComponent(selectedHistorySessionId)}/permission`, {
+        method: 'POST',
+        body: JSON.stringify({
+          request_id: requestId,
+          approved,
+          decision: decision || (approved ? 'allow_once' : 'deny'),
+          option_id: optionId || '',
+          ...(answers ? { answers } : {}),
+        }),
+      });
+      onRefresh();
+    } catch (err: any) {
+      setError(err?.message || '権限応答の送信に失敗しました');
     }
   };
 
@@ -1101,11 +1131,6 @@ export function KanbanPage({
   }, [selectedTask, taskSessions, attempts, hookRuns]);
 
   useEffect(() => {
-    setShowDescModal(false);
-    setStudioTabRequest(undefined);
-  }, [selectedTask?.id]);
-
-  useEffect(() => {
     if (!selectedTask) {
       setSelectedHistorySessionId('');
       setHistoryEvents([]);
@@ -1155,136 +1180,28 @@ export function KanbanPage({
     }
   }, [liveEvents, selectedHistorySessionId]);
 
+  const activeHistorySession = useMemo(() => {
+    if (!selectedHistorySessionId) return undefined;
+    return (
+      taskSessions.find((s) => s.id === selectedHistorySessionId) ||
+      sessionById.get(selectedHistorySessionId)
+    );
+  }, [taskSessions, sessionById, selectedHistorySessionId]);
+
+  const isHistorySessionRunning =
+    activeHistorySession?.status === 'running' ||
+    activeHistorySession?.status === 'waiting_permission';
+
+  const inferredWriteTargets = useMemo(
+    () => extractInferredWriteTargets(historyEvents),
+    [historyEvents]
+  );
+
   useEffect(() => {
-    if (!activeWorkspace?.id) {
-      setWorkspaceGitStatus(null);
-      return;
+    if (selectedTask && (!activeWorkspace || drawerWorkspaceMode === 'chat')) {
+      onViewingSessionChange?.(selectedHistorySessionId);
     }
-    let cancelled = false;
-    apiFetch<GitStatusResult>(`/api/v1/workspaces/${encodeURIComponent(activeWorkspace.id)}/git/status`)
-      .then((res) => {
-        if (!cancelled) setWorkspaceGitStatus(res);
-      })
-      .catch(() => {
-        if (!cancelled) setWorkspaceGitStatus(null);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [activeWorkspace?.id, syncGeneration]);
-
-  const mergedHistoryEvents = useMemo(() => {
-    const out: Array<{ id: number; kind: string; text: string; payload: Record<string, any> }> = [];
-    for (const ev of historyEvents) {
-      const text =
-        typeof ev.payload?.text === 'string'
-          ? ev.payload.text
-          : typeof ev.payload?.message === 'string'
-            ? ev.payload.message
-            : typeof ev.payload?.command === 'string'
-              ? ev.payload.command
-              : JSON.stringify(ev.payload || {});
-      const prev = out[out.length - 1];
-      const isDelta = Boolean(ev.payload?.delta);
-      if (prev && (ev.kind === 'assistant_message' || ev.kind === 'stderr') && prev.kind === ev.kind) {
-        prev.text = isDelta ? prev.text + text : prev.text + '\n' + text;
-        continue;
-      }
-      out.push({ id: ev.id, kind: ev.kind, text, payload: ev.payload || {} });
-    }
-    return out;
-  }, [historyEvents]);
-
-  const latestAssistantReport = useMemo(() => {
-    for (let i = mergedHistoryEvents.length - 1; i >= 0; i--) {
-      const ev = mergedHistoryEvents[i];
-      if (ev.kind === 'assistant_message' && ev.text.trim()) {
-        return ev.text.trim();
-      }
-    }
-    return '';
-  }, [mergedHistoryEvents]);
-
-  const taskSituation = useMemo(() => {
-    if (!selectedTask) return null;
-    const st = (selectedTask.status || '').toLowerCase();
-    const ag = (selectedTask.agent_status || '').toLowerCase();
-    if (isTerminalTaskStatus(st)) {
-      return {
-        tone: 'emerald' as const,
-        title: st === 'cancelled' ? 'キャンセル済み' : '完了済み',
-        summary: 'このタスクは完了しています。必要に応じて履歴や差分を参照できます。',
-        isReviewReady: false,
-      };
-    }
-    if (computeTaskNeedsAttention(st, ag)) {
-      return {
-        tone: 'rose' as const,
-        title: '要対応（確認・判断が必要）',
-        summary: 'エージェント処理で問題が発生したか、手動判断が必要です。下の報告を確認して指示または再委任してください。',
-        isReviewReady: false,
-      };
-    }
-    if (
-      st === 'in_review' ||
-      st === 'plan_review' ||
-      st === 'waiting_approval' ||
-      ag === 'waiting_permission' ||
-      ag === 'completed'
-    ) {
-      return {
-        tone: 'amber' as const,
-        title: '確認・レビュー待ち',
-        summary: 'エージェントの作業が完了しました。下の変更対象と報告を確認し、問題なければ「レビュー完了」を押してください。',
-        isReviewReady: true,
-      };
-    }
-    if (st === 'in_progress' || ag === 'running' || ag === 'queued') {
-      return {
-        tone: 'indigo' as const,
-        title: 'エージェント作業中',
-        summary: 'エージェントが処理を進めています。チャット／タイムラインから進捗を確認できます。',
-        isReviewReady: false,
-      };
-    }
-    return {
-      tone: 'sky' as const,
-      title: '待機中（未着手）',
-      summary: 'エージェントに作業を委任（Delegate to Agent）するか、チャットで方針を相談できます。',
-      isReviewReady: false,
-    };
-  }, [selectedTask]);
-
-  const handleJumpToChat = () => {
-    setStudioTabRequest({ tab: 'timeline', nonce: Date.now() });
-    if (typeof window !== 'undefined' && window.innerWidth < 1024) {
-      setDrawerDetailsCollapsed(true);
-    }
-    window.setTimeout(() => {
-      chatPaneRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-    }, 30);
-  };
-
-  const handleOpenReviewDiff = () => {
-    setStudioTabRequest({ tab: 'diff', nonce: Date.now() });
-    if (typeof window !== 'undefined' && window.innerWidth < 1024) {
-      setDrawerDetailsCollapsed(true);
-    }
-    window.setTimeout(() => {
-      chatPaneRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-    }, 30);
-  };
-
-  const handleCompleteReview = async (task: Task) => {
-    setBusy(true);
-    setError('');
-    try {
-      await handleMove(task.id, 'done');
-      setNotice(`「${task.title}」をレビュー完了 (Done) にしました`);
-    } finally {
-      setBusy(false);
-    }
-  };
+  }, [selectedTask, activeWorkspace, drawerWorkspaceMode, selectedHistorySessionId, onViewingSessionChange]);
 
   useEffect(() => {
     try {
@@ -1468,6 +1385,110 @@ export function KanbanPage({
             </span>
           </div>
         </div>
+
+        {(() => {
+          const isApprovalCard =
+            t.status === 'in_review' ||
+            t.playbook_gate_state === 'waiting_approval' ||
+            t.agent_status === 'waiting_permission';
+          if (!isApprovalCard) return null;
+          const snap = extractApprovalSnapshot(t);
+          const wsId = activeKanbanWorkspace?.id || kanbanWorkspaces[0]?.id || '';
+          const handleQuickApprove = async (e: React.MouseEvent) => {
+            e.stopPropagation();
+            if (!wsId || quickApprovingId) return;
+            setQuickApprovingId(t.id);
+            try {
+              const res = await apiFetch<{
+                approved_count: number;
+                workspace?: KanbanWorkspace;
+              }>(`/api/v1/kanban/workspaces/${wsId}/playbooks/batch-approve`, {
+                method: 'POST',
+                body: JSON.stringify({ task_ids: [t.id], promote_auto_rule: false }),
+              });
+              if (res?.workspace) {
+                onKanbanWorkspacesChange?.((prev) =>
+                  prev.map((w) => (w.id === res.workspace!.id ? res.workspace! : w))
+                );
+              }
+              setNotice(`「${t.title}」を承認して次ステップへ進めました`);
+              onRefresh();
+            } catch (err: any) {
+              setNotice(`承認に失敗しました: ${err?.message || 'error'}`);
+            } finally {
+              setQuickApprovingId(null);
+            }
+          };
+          return (
+            <div
+              data-testid={`task-approval-snapshot-${t.id}`}
+              className="rounded-lg bg-amber-500/8 border border-amber-500/30 p-2 space-y-1.5 text-[11px]"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-1">
+                <div className="flex flex-wrap items-center gap-1">
+                  {snap.env === 'prod' ? (
+                    <span className="inline-flex items-center gap-0.5 text-[10px] px-1.5 py-0.5 rounded bg-rose-500/20 border border-rose-500/40 text-rose-200 font-medium">
+                      <ShieldAlert className="w-2.5 h-2.5" /> 本番特定
+                    </span>
+                  ) : snap.env === 'unknown' ? (
+                    <span className="inline-flex items-center gap-0.5 text-[10px] px-1.5 py-0.5 rounded bg-amber-500/20 border border-amber-500/40 text-amber-200 font-medium">
+                      <AlertTriangle className="w-2.5 h-2.5" /> 環境不明
+                    </span>
+                  ) : (
+                    <span className="inline-flex items-center gap-0.5 text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/35 text-emerald-200">
+                      {snap.env} 特定済
+                    </span>
+                  )}
+                  {snap.highRisk && snap.env !== 'prod' && (
+                    <span className="text-[10px] px-1 py-0.5 rounded bg-rose-500/15 text-rose-300">
+                      高リスク
+                    </span>
+                  )}
+                </div>
+                {wsId && (
+                  <button
+                    type="button"
+                    data-testid={`task-quick-approve-${t.id}`}
+                    disabled={quickApprovingId === t.id}
+                    onClick={handleQuickApprove}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-[10px] font-medium transition"
+                  >
+                    <CheckCircle2 className="w-2.5 h-2.5" />
+                    {quickApprovingId === t.id ? '承認中...' : '承認して次へ'}
+                  </button>
+                )}
+              </div>
+              <div className="space-y-0.5 text-[10px] leading-snug">
+                <div className="flex gap-1.5">
+                  <span className="text-slate-400 shrink-0 w-11">副作用:</span>
+                  <span className={snap.sideEffects ? 'text-slate-200 line-clamp-2' : 'text-slate-500 italic'}>
+                    {snap.sideEffects || '未確認（開いて確認）'}
+                  </span>
+                </div>
+                <div className="flex gap-1.5">
+                  <span className="text-slate-400 shrink-0 w-11">戻し/BK:</span>
+                  <span className={snap.backupPlan ? 'text-slate-200 line-clamp-2' : 'text-slate-500 italic'}>
+                    {snap.backupPlan || '未確認'}
+                  </span>
+                </div>
+                {snap.proposedAction && (
+                  <div className="flex gap-1.5">
+                    <span className="text-slate-400 shrink-0 w-11">対応案:</span>
+                    <span className="text-indigo-200 line-clamp-2">{snap.proposedAction}</span>
+                  </div>
+                )}
+                {snap.envEvidence && (
+                  <div className="flex gap-1.5">
+                    <span className="text-slate-400 shrink-0 w-11">根拠:</span>
+                    <span className="text-slate-400 font-mono truncate" title={snap.envEvidence}>
+                      {snap.envEvidence}
+                    </span>
+                  </div>
+                )}
+              </div>
+            </div>
+          );
+        })()}
 
         {(automationBadge || t.automation_note) && (
           <div className="space-y-1">
@@ -1778,6 +1799,58 @@ export function KanbanPage({
             <span className="hidden sm:inline">Workspace で指示</span>
           </button>
         )}
+
+        {activeKanbanWorkspace && (() => {
+          const wsPlaybooks = activeKanbanWorkspace.playbooks || [];
+          const activePbCount = wsPlaybooks.filter((pb) => pb.enabled).length;
+          return (
+            <button
+              type="button"
+              data-testid="kanban-playbooks-btn"
+              onClick={() => setShowPlaybookDrawer(true)}
+              title="Playbook（自動化ワークフローと承認ゲート定義）"
+              className={`shrink-0 inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs border transition ${
+                activePbCount > 0
+                  ? 'bg-indigo-500/10 border-indigo-500/40 text-indigo-200 hover:bg-indigo-500/20'
+                  : 'bg-slate-900/90 border-slate-800 text-slate-300 hover:bg-slate-800 hover:text-white'
+              }`}
+            >
+              <Workflow className="w-3.5 h-3.5 shrink-0" />
+              <span className="hidden sm:inline">Playbook</span>
+              <span className="text-[10px] px-1.5 rounded-full bg-black/25 font-mono">
+                {activePbCount}
+              </span>
+            </button>
+          );
+        })()}
+
+        {activeKanbanWorkspace && (() => {
+          const reviewQueueCount = filteredTasks.filter(
+            (t) =>
+              t.status === 'in_review' ||
+              t.playbook_gate_state === 'waiting_approval' ||
+              t.agent_status === 'waiting_permission'
+          ).length;
+          return (
+            <button
+              type="button"
+              data-testid="kanban-batch-decision-btn"
+              onClick={() => setShowBatchDecisionModal(true)}
+              title="承認待ちタスクの副作用・バックアップを比較して一括判断"
+              className={`shrink-0 inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs border transition ${
+                reviewQueueCount > 0
+                  ? 'bg-amber-500/15 border-amber-500/45 text-amber-200 hover:bg-amber-500/25'
+                  : 'bg-slate-900/90 border-slate-800 text-slate-400 hover:bg-slate-800 hover:text-white'
+              }`}
+            >
+              <CheckCheck className="w-3.5 h-3.5 shrink-0" />
+              <span className="hidden sm:inline">まとめて判断</span>
+              <span className="text-[10px] px-1.5 rounded-full bg-black/25 font-mono">
+                {reviewQueueCount}
+              </span>
+            </button>
+          );
+        })()}
 
         {activeKanbanWorkspace && (() => {
           const wsSchedules = activeKanbanWorkspace.schedules || [];
@@ -2408,6 +2481,20 @@ export function KanbanPage({
                           {col.hooks.filter((h) => h.enabled).length}
                         </span>
                       )}
+                      {col.id === 'in_review' && activeKanbanWorkspace && colTasks.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setShowBatchDecisionModal(true);
+                          }}
+                          title="この列の確認待ちタスクを一覧比較してまとめて判断"
+                          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/35 text-amber-200 text-[10px] shrink-0 transition"
+                        >
+                          <CheckCheck className="w-2.5 h-2.5" />
+                          まとめて判断
+                        </button>
+                      )}
                       <span className="text-[11px] px-1.5 py-0.5 rounded-full bg-slate-800 text-slate-400 shrink-0">
                         {colTasks.length}
                       </span>
@@ -2752,699 +2839,220 @@ export function KanbanPage({
         </div>
       )}
 
-      {/* VIBE KANBAN + PASEO SPLIT STUDIO DRAWER (WITH FULL TASK EDITING) */}
-      {selectedTask && (
-        <div
-          className="fixed inset-0 z-40 bg-black/60 backdrop-blur-xs flex justify-end"
-          onClick={() => onSelectTask(null)}
-        >
+      {/* UNIFIED CHAT-FIRST TASK DETAIL DRAWER WITH COLLAPSIBLE REVIEW & DECISION DOCKS */}
+      {selectedTask && (() => {
+        const needsPlanApproval =
+          selectedTask.status === 'in_review' ||
+          selectedTask.playbook_gate_state === 'waiting_approval' ||
+          selectedTask.agent_status === 'waiting_permission';
+        const isTerminal = isTerminalTaskStatus(selectedTask.status);
+        const taskProject = projectById.get(selectedTask.project_id);
+        const reviewAgentId =
+          activeHistorySession?.agent_id ||
+          activeWorkspace?.agent_id ||
+          selectedTask.target_agent_id ||
+          taskProject?.agent_id ||
+          '';
+        const reviewWorkDir =
+          activeWorkspace?.worktree_path ||
+          activeHistorySession?.work_dir ||
+          taskProject?.repo_path ||
+          '';
+        const showStudioMode = Boolean(activeWorkspace && drawerWorkspaceMode === 'studio');
+
+        return (
           <div
-            data-testid="task-detail-drawer"
-            className={`w-full ${
-              drawerExpanded ? 'max-w-none' : 'max-w-6xl'
-            } bg-slate-950 border-l border-slate-800 h-full flex flex-col p-4 sm:p-5 gap-3 sm:gap-4 overflow-y-auto lg:overflow-hidden overflow-x-hidden transition-[max-width] duration-200`}
-            onClick={(e) => e.stopPropagation()}
+            className="fixed inset-0 z-40 bg-black/60 backdrop-blur-xs flex justify-end"
+            onClick={() => onSelectTask(null)}
           >
-            <div className="shrink-0 space-y-2 min-w-0 border-b border-slate-800/80 pb-3">
-              <div className="flex flex-col-reverse sm:flex-row sm:items-center sm:justify-between gap-2.5">
-                <div className="flex flex-wrap items-center gap-1.5 sm:gap-2 min-w-0">
-                  <span className={`text-[10px] px-2 py-0.5 rounded capitalize whitespace-nowrap shrink-0 ${PRIORITY_BADGE[selectedTask.priority]}`}>
-                    {selectedTask.priority}
-                  </span>
-                  <select
-                    data-testid="task-drawer-status-select"
-                    value={selectedTask.status}
-                    onChange={(e) => handleMove(selectedTask.id, e.target.value as TaskStatus)}
-                    className="bg-slate-900 border border-slate-700 rounded px-2 py-0.5 text-xs max-w-full min-w-0"
-                  >
-                    {statusOptionsWithCurrent(selectedTask.status).map((c) => (
-                      <option key={c.id} value={c.id}>
-                        {c.label}
-                      </option>
-                    ))}
-                  </select>
-                  {renderAutomationBadge(selectedTask)}
-                  {selectedTask.github_issue_number ? (
-                    <a
-                      href={selectedTask.github_issue_url || '#'}
-                      target="_blank"
-                      rel="noreferrer"
-                      className="inline-flex items-center gap-1 text-[11px] font-mono px-2 py-0.5 rounded bg-slate-900 border border-slate-700 text-indigo-300 hover:border-indigo-500 max-w-full truncate"
-                    >
-                      <span className="truncate">
-                        {selectedTask.github_repo ? `${selectedTask.github_repo}#` : '#'}
-                        {selectedTask.github_issue_number}
-                      </span>
-                      <ExternalLink className="w-3 h-3 shrink-0" />
-                    </a>
-                  ) : null}
-                  {selectedTask.parent_issue_number ? (
-                    <span className="inline-flex items-center gap-1 text-[11px] px-2 py-0.5 rounded bg-indigo-500/15 text-indigo-300 max-w-full truncate">
-                      <Layers className="w-3 h-3 shrink-0" /> 親Issue #{selectedTask.parent_issue_number}
-                      {selectedTask.parent_issue_title ? `: ${selectedTask.parent_issue_title}` : ''}
+            <div
+              data-testid="task-detail-drawer"
+              className={`relative w-full ${
+                drawerExpanded ? 'max-w-none' : 'max-w-5xl'
+              } bg-slate-950 sm:border-l sm:border-slate-800 h-full flex flex-col overflow-hidden transition-[max-width] duration-200`}
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="shrink-0 px-4 pt-4 pb-3 sm:px-5 sm:pt-5 space-y-2 min-w-0 border-b border-slate-800/80">
+                <div className="flex flex-col-reverse sm:flex-row sm:items-center sm:justify-between gap-2.5">
+                  <div className="flex flex-wrap items-center gap-1.5 sm:gap-2 min-w-0">
+                    <span className={`text-[10px] px-2 py-0.5 rounded capitalize whitespace-nowrap shrink-0 ${PRIORITY_BADGE[selectedTask.priority]}`}>
+                      {selectedTask.priority}
                     </span>
-                  ) : null}
-                </div>
-                <div className="flex flex-wrap items-center justify-end gap-1.5 sm:gap-2 shrink-0">
-                  <button
-                    type="button"
-                    data-testid="task-drawer-details-toggle"
-                    onClick={() => setDrawerDetailsCollapsed((v) => !v)}
-                    className={`inline-flex items-center gap-1 whitespace-nowrap px-2 py-1.5 rounded-lg text-xs border transition shrink-0 ${
-                      drawerDetailsCollapsed
-                        ? 'bg-indigo-600/20 border-indigo-500/50 text-indigo-200'
-                        : 'bg-slate-900 hover:bg-slate-800 border-slate-700 text-slate-300'
-                    }`}
-                    title={drawerDetailsCollapsed ? 'タスク詳細を表示' : 'タスク詳細を隠してチャットを広く表示'}
-                  >
-                    {drawerDetailsCollapsed ? (
-                      <PanelLeftOpen className="w-3.5 h-3.5 shrink-0" />
-                    ) : (
-                      <PanelLeftClose className="w-3.5 h-3.5 shrink-0" />
-                    )}
-                    <span className={drawerDetailsCollapsed ? 'inline' : 'hidden sm:inline'}>
-                      {drawerDetailsCollapsed ? '詳細を表示' : '詳細を隠す'}
-                    </span>
-                  </button>
-                  <button
-                    type="button"
-                    data-testid="task-drawer-expand-toggle"
-                    onClick={() => setDrawerExpanded((v) => !v)}
-                    className={`hidden sm:inline-flex items-center justify-center p-1.5 rounded-lg text-xs border transition shrink-0 ${
-                      drawerExpanded
-                        ? 'bg-indigo-600/20 border-indigo-500/50 text-indigo-200'
-                        : 'bg-slate-900 hover:bg-slate-800 border-slate-700 text-slate-300'
-                    }`}
-                    title={drawerExpanded ? '通常幅に戻す' : '全画面幅に拡大'}
-                  >
-                    {drawerExpanded ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}
-                  </button>
-                  {!isTerminalTaskStatus(selectedTask.status) && (
-                    <button
-                      type="button"
-                      data-testid="task-rollback-handoff-btn"
-                      disabled={busy}
-                      onClick={() => handleRollbackHandoff(selectedTask)}
-                      title="このタスクをロールバック済 (done + outcome:rolled-back) にして別系統タスクを起票"
-                      className="inline-flex items-center gap-1 whitespace-nowrap px-2 sm:px-2.5 py-1.5 rounded-lg text-xs border bg-rose-950/60 hover:bg-rose-900/70 border-rose-500/40 text-rose-200 transition disabled:opacity-50"
+                    <select
+                      data-testid="task-drawer-status-select"
+                      value={selectedTask.status}
+                      onChange={(e) => handleMove(selectedTask.id, e.target.value as TaskStatus)}
+                      className="bg-slate-900 border border-slate-700 rounded px-2 py-0.5 text-xs max-w-full min-w-0"
                     >
-                      <RotateCcw className="w-3.5 h-3.5 shrink-0" />
-                      <span className="sm:hidden">ロールバック</span>
-                      <span className="hidden sm:inline">ロールバックして別系統起票</span>
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    data-testid="task-edit-toggle-btn"
-                    onClick={() =>
-                      setIsEditingTask((v) => {
-                        const next = !v;
-                        if (next) setDrawerDetailsCollapsed(false);
-                        return next;
-                      })
-                    }
-                    className={`inline-flex items-center gap-1 whitespace-nowrap px-2 sm:px-2.5 py-1.5 rounded-lg text-xs border transition ${
-                      isEditingTask
-                        ? 'bg-indigo-600 border-indigo-500 text-white'
-                        : 'bg-slate-900 hover:bg-slate-800 border-slate-700 text-slate-200'
-                    }`}
-                  >
-                    <Pencil className="w-3.5 h-3.5 shrink-0" /> {isEditingTask ? '編集を閉じる' : '編集'}
-                  </button>
-                  <button
-                    onClick={() => handleDeleteTask(selectedTask.id)}
-                    className="p-1.5 rounded-lg bg-slate-900 hover:bg-rose-950 text-slate-400 hover:text-rose-400 shrink-0"
-                    title="Delete task"
-                  >
-                    <Trash2 className="w-4 h-4" />
-                  </button>
-                  <button
-                    data-testid="task-drawer-close"
-                    onClick={() => onSelectTask(null)}
-                    className="p-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-slate-300 shrink-0"
-                  >
-                    <X className="w-4 h-4" />
-                  </button>
-                </div>
-              </div>
-
-              <h2
-                data-testid="task-drawer-title"
-                className="text-base sm:text-lg font-semibold text-white break-words leading-snug"
-              >
-                {selectedTask.title}
-              </h2>
-            </div>
-
-            <div className="flex-1 min-h-0 flex flex-col lg:flex-row gap-4">
-              {(!drawerDetailsCollapsed || isEditingTask) && (
-                <div
-                  data-testid="task-drawer-details-panel"
-                  className="w-full lg:w-[380px] xl:w-[420px] lg:shrink-0 lg:overflow-y-auto lg:pr-1 space-y-3 min-w-0"
-                >
-                  {/* Current Situation & Primary Actions */}
-                  {taskSituation && !isEditingTask && (
-                    <div
-                      data-testid="task-status-summary"
-                      className={`p-3 rounded-xl border space-y-2.5 ${
-                        taskSituation.tone === 'amber'
-                          ? 'bg-amber-500/10 border-amber-500/35'
-                          : taskSituation.tone === 'rose'
-                          ? 'bg-rose-500/10 border-rose-500/35'
-                          : taskSituation.tone === 'emerald'
-                          ? 'bg-emerald-500/10 border-emerald-500/35'
-                          : taskSituation.tone === 'indigo'
-                          ? 'bg-indigo-500/10 border-indigo-500/35'
-                          : 'bg-slate-900/90 border-slate-800'
-                      }`}
-                    >
-                      <div className="flex items-start gap-2">
-                        {taskSituation.tone === 'rose' ? (
-                          <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
-                        ) : taskSituation.tone === 'emerald' ? (
-                          <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
-                        ) : taskSituation.tone === 'amber' ? (
-                          <CheckCircle2 className="w-4 h-4 text-amber-300 shrink-0 mt-0.5" />
-                        ) : taskSituation.tone === 'indigo' ? (
-                          <Loader2 className="w-4 h-4 text-indigo-400 animate-spin shrink-0 mt-0.5" />
-                        ) : (
-                          <Clock className="w-4 h-4 text-sky-400 shrink-0 mt-0.5" />
-                        )}
-                        <div className="min-w-0 flex-1">
-                          <div className="text-xs font-semibold text-white">{taskSituation.title}</div>
-                          <p className="text-[11px] text-slate-300/90 leading-relaxed mt-0.5">
-                            {taskSituation.summary}
-                          </p>
-                        </div>
-                      </div>
-                      <div className="flex flex-wrap items-center gap-2">
-                        {!isTerminalTaskStatus(selectedTask.status) && (
-                          <button
-                            type="button"
-                            data-testid="task-review-complete-btn"
-                            disabled={busy}
-                            onClick={() => handleCompleteReview(selectedTask)}
-                            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium transition disabled:opacity-50 ${
-                              taskSituation.isReviewReady
-                                ? 'bg-emerald-600 hover:bg-emerald-500 text-white shadow-sm'
-                                : 'bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/35 text-emerald-200'
-                            }`}
-                          >
-                            <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
-                            {taskSituation.isReviewReady ? 'レビュー完了' : '完了にする'}
-                          </button>
-                        )}
-                        <button
-                          type="button"
-                          data-testid="task-jump-to-chat-btn"
-                          onClick={handleJumpToChat}
-                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-600/20 hover:bg-indigo-600/30 border border-indigo-500/40 text-indigo-200 text-xs font-medium transition"
-                        >
-                          <MessageSquare className="w-3.5 h-3.5 shrink-0" />
-                          チャットへ移動
-                        </button>
-                        {onOpenChatSession && selectedHistorySessionId && (
-                          <button
-                            type="button"
-                            onClick={() => onOpenChatSession(selectedHistorySessionId)}
-                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-300 text-xs transition"
-                            title="フルチャット画面で開く"
-                          >
-                            <ExternalLink className="w-3 h-3 shrink-0" />
-                            フルChat
-                          </button>
-                        )}
-                      </div>
-                    </div>
-                  )}
-
-                  {/* Review Targets & Latest Agent Report Summary */}
-                  {!isEditingTask &&
-                    (activeWorkspace ||
-                      attempts.length > 0 ||
-                      latestAssistantReport ||
-                      selectedTask.github_issue_number ||
-                      taskSituation?.isReviewReady) && (
-                      <div
-                        data-testid="task-review-summary-card"
-                        className="p-3 rounded-xl bg-slate-900/90 border border-slate-800 space-y-2.5"
-                      >
-                        <div className="flex items-center justify-between gap-2">
-                          <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-200">
-                            <FileDiff className="w-3.5 h-3.5 text-amber-300 shrink-0" />
-                            <span>レビュー対象・エージェント報告</span>
-                          </div>
-                          {activeWorkspace && (
-                            <button
-                              type="button"
-                              data-testid="task-review-open-diff-btn"
-                              onClick={handleOpenReviewDiff}
-                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/35 text-amber-200 text-[11px] font-medium shrink-0 transition"
-                            >
-                              <FileDiff className="w-3 h-3 shrink-0" />
-                              Diff を確認
-                            </button>
-                          )}
-                        </div>
-
-                        {/* Targets: Branch, Changed Files, GitHub Issue */}
-                        {(activeWorkspace || attempts.length > 0 || selectedTask.github_issue_number) && (
-                          <div className="space-y-1.5">
-                            <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
-                              {(activeWorkspace?.branch || attempts[0]?.branch) && (
-                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-slate-950 border border-slate-800 font-mono text-indigo-300 max-w-full truncate">
-                                  <GitBranch className="w-3 h-3 shrink-0 text-slate-400" />
-                                  <span className="truncate">
-                                    {activeWorkspace?.branch || attempts[0]?.branch}
-                                  </span>
-                                </span>
-                              )}
-                              {workspaceGitStatus && (
-                                <span
-                                  className={`px-2 py-0.5 rounded border text-[10px] font-mono ${
-                                    workspaceGitStatus.files?.length
-                                      ? 'bg-amber-500/10 border-amber-500/30 text-amber-200'
-                                      : 'bg-slate-950 border-slate-800 text-slate-400'
-                                  }`}
-                                >
-                                  変更ファイル: {workspaceGitStatus.files?.length || 0}件
-                                </span>
-                              )}
-                            </div>
-                            {workspaceGitStatus?.files && workspaceGitStatus.files.length > 0 && (
-                              <div className="rounded-lg bg-slate-950/80 border border-slate-800/80 px-2.5 py-1.5 space-y-1">
-                                {workspaceGitStatus.files.slice(0, 5).map((f) => (
-                                  <div
-                                    key={`${f.status}:${f.path}`}
-                                    className="flex items-center gap-1.5 text-[11px] font-mono text-slate-300 min-w-0"
-                                  >
-                                    <span className="px-1 rounded bg-amber-500/15 text-amber-300 text-[10px] shrink-0">
-                                      {f.status || 'M'}
-                                    </span>
-                                    <span className="truncate">{f.path}</span>
-                                  </div>
-                                ))}
-                                {workspaceGitStatus.files.length > 5 && (
-                                  <div className="text-[10px] text-slate-500">
-                                    他 {workspaceGitStatus.files.length - 5} ファイル...
-                                  </div>
-                                )}
-                              </div>
-                            )}
-                          </div>
-                        )}
-
-                        {/* Latest Agent Answer / Review Points */}
-                        <div className="rounded-lg bg-slate-950/80 border border-slate-800/80 p-2.5 space-y-1">
-                          <div className="flex items-center justify-between gap-2 text-[10px] font-semibold text-emerald-300">
-                            <span>エージェントの最新報告・確認ポイント</span>
-                            {latestAssistantReport && (
-                              <button
-                                type="button"
-                                onClick={handleJumpToChat}
-                                className="text-indigo-300 hover:text-indigo-200 font-normal underline underline-offset-2"
-                              >
-                                チャットで全文を見る
-                              </button>
-                            )}
-                          </div>
-                          {latestAssistantReport ? (
-                            <div className="text-xs text-slate-200 max-h-40 overflow-y-auto break-words leading-relaxed">
-                              <MarkdownContent content={latestAssistantReport} />
-                            </div>
-                          ) : historyLoading ? (
-                            <div className="flex items-center gap-1.5 text-[11px] text-slate-400 py-1">
-                              <Loader2 className="w-3.5 h-3.5 animate-spin" /> 最新の報告を読み込み中...
-                            </div>
-                          ) : (
-                            <div className="text-[11px] text-slate-400">
-                              エージェントからの報告メッセージはまだありません。チャットで状況を確認できます。
-                            </div>
-                          )}
-                        </div>
-                      </div>
-                    )}
-
-                  {selectedTask.automation_note && !isEditingTask && (
-                    <div
-                      data-testid="task-drawer-automation-note"
-                      className={`text-xs px-3 py-2 rounded-lg border break-words max-h-40 lg:max-h-none overflow-y-auto ${
-                        computeTaskNeedsAttention(selectedTask.status, selectedTask.agent_status)
-                          ? 'bg-rose-500/10 border-rose-500/35 text-rose-200'
-                          : 'bg-slate-900 border-slate-800 text-slate-300'
-                      }`}
-                    >
-                      <div className="text-[10px] font-semibold uppercase tracking-wide opacity-75 mb-0.5">
-                        エージェント実行メモ / 未処理詳細
-                      </div>
-                      <div className="whitespace-pre-wrap break-words">{selectedTask.automation_note}</div>
-                    </div>
-                  )}
-                  {selectedTask.description && !isEditingTask && (
-                    <div className="rounded-lg bg-slate-900/50 border border-slate-800/80 overflow-hidden">
-                      <div className="flex items-center justify-between gap-2 px-3 py-1.5 border-b border-slate-800/80 bg-slate-900/80">
-                        <span className="text-[10px] font-semibold uppercase tracking-wide text-slate-400">
-                          タスク説明
-                        </span>
-                        <button
-                          type="button"
-                          data-testid="task-desc-expand-btn"
-                          onClick={() => setShowDescModal(true)}
-                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[11px] text-slate-200 transition"
-                          title="タスク説明を拡大表示"
-                        >
-                          <Maximize2 className="w-3 h-3 shrink-0" />
-                          拡大
-                        </button>
-                      </div>
-                      <div className="text-xs text-slate-300 whitespace-pre-wrap break-words px-3 py-2 max-h-44 lg:max-h-none overflow-y-auto leading-relaxed">
-                        {selectedTask.description}
-                      </div>
-                    </div>
-                  )}
-                  {!isEditingTask && selectedTask.labels?.length > 0 && (
-                    <div className="flex flex-wrap gap-1 pt-0.5">
-                      {selectedTask.labels.map((l) => (
-                        <span
-                          key={l}
-                          className={`text-[10px] px-2 py-0.5 rounded border ${labelBadgeClass(
-                            l,
-                            activeKanbanWorkspace?.label_catalog
-                          )}`}
-                        >
-                          {l}
-                        </span>
+                      {statusOptionsWithCurrent(selectedTask.status).map((c) => (
+                        <option key={c.id} value={c.id}>
+                          {c.label}
+                        </option>
                       ))}
-                    </div>
-                  )}
-
-                  {/* Inline Task Editor */}
-                  {isEditingTask && (
-                    <form
-                      data-testid="task-edit-form"
-                      onSubmit={handleSaveTaskEdit}
-                      className="p-3.5 rounded-xl bg-slate-900 border border-indigo-500/40 space-y-3"
-                    >
-                      <div>
-                        <label className="block text-xs text-slate-400 mb-1">タイトル *</label>
-                        <input
-                          required
-                          data-testid="task-edit-title"
-                          value={editTitle}
-                          onChange={(e) => setEditTitle(e.target.value)}
-                          className="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-1.5 text-sm text-white"
-                        />
-                      </div>
-                      <div>
-                        <label className="block text-xs text-slate-400 mb-1">説明 / プロンプト</label>
-                        <textarea
-                          rows={5}
-                          data-testid="task-edit-description"
-                          value={editDesc}
-                          onChange={(e) => setEditDesc(e.target.value)}
-                          className="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-1.5 text-xs text-slate-100 resize-y"
-                        />
-                      </div>
-                      <div className="grid grid-cols-2 gap-2">
-                        <div>
-                          <label className="block text-xs text-slate-400 mb-1">状態</label>
-                          <select
-                            data-testid="task-edit-status"
-                            value={editStatus}
-                            onChange={(e) => setEditStatus(e.target.value as TaskStatus)}
-                            className="w-full bg-slate-950 border border-slate-700 rounded-lg px-2 py-1.5 text-xs"
-                          >
-                            {statusOptionsWithCurrent(editStatus).map((c) => (
-                              <option key={c.id} value={c.id}>
-                                {c.label}
-                              </option>
-                            ))}
-                          </select>
-                        </div>
-                        <div>
-                          <label className="block text-xs text-slate-400 mb-1">優先度</label>
-                          <select
-                            data-testid="task-edit-priority"
-                            value={editPriority}
-                            onChange={(e) => setEditPriority(e.target.value as TaskPriority)}
-                            className="w-full bg-slate-950 border border-slate-700 rounded-lg px-2 py-1.5 text-xs"
-                          >
-                            <option value="low">Low</option>
-                            <option value="medium">Medium</option>
-                            <option value="high">High</option>
-                            <option value="urgent">Urgent</option>
-                          </select>
-                        </div>
-                        <div>
-                          <label className="block text-xs text-slate-400 mb-1">Provider</label>
-                          <select
-                            value={editProvider}
-                            onChange={(e) => setEditProvider(e.target.value)}
-                            className="w-full bg-slate-950 border border-slate-700 rounded-lg px-2 py-1.5 text-xs"
-                          >
-                            <option value="shell">shell</option>
-                            <option value="claude">claude</option>
-                            <option value="codex">codex</option>
-                            <option value="opencode">opencode</option>
-                            <option value="agy">agy</option>
-                            <option value="copilot">copilot</option>
-                          </select>
-                        </div>
-                        <div>
-                          <label className="block text-xs text-slate-400 mb-1">Agent</label>
-                          <select
-                            value={editAgentId}
-                            onChange={(e) => setEditAgentId(e.target.value)}
-                            className="w-full bg-slate-950 border border-slate-700 rounded-lg px-2 py-1.5 text-xs"
-                          >
-                            <option value="">Auto</option>
-                            {agents
-                              .filter((a) => a.status !== 'revoked')
-                              .map((a) => (
-                                <option key={a.id} value={a.id}>
-                                  {a.name}
-                                </option>
-                              ))}
-                          </select>
-                        </div>
-                      </div>
-                      <div className="space-y-1.5">
-                        <label className="block text-xs text-slate-400">タグ / Labels (カンマ区切り・チップ選択)</label>
-                        {activeLabelCatalog.length > 0 && (
-                          <div className="flex flex-wrap gap-1 p-2 rounded-lg bg-slate-950/70 border border-slate-800 max-h-28 overflow-y-auto">
-                            {activeLabelCatalog.map((def) => {
-                              const currentList = editLabels
-                                .split(',')
-                                .map((s) => s.trim())
-                                .filter(Boolean);
-                              const selected = currentList.some((l) => l.toLowerCase() === def.name.toLowerCase());
-                              return (
-                                <button
-                                  key={def.name}
-                                  type="button"
-                                  data-testid={`task-edit-label-chip-${def.name}`}
-                                  title={def.description || def.name}
-                                  onClick={() => {
-                                    const next = toggleLabelWithCatalog(currentList, def.name, activeLabelCatalog);
-                                    setEditLabels(next.join(', '));
-                                  }}
-                                  className={`text-[10px] font-mono px-1.5 py-0.5 rounded border transition ${
-                                    selected
-                                      ? `${labelBadgeClass(def.name, activeLabelCatalog)} ring-1 ring-indigo-400`
-                                      : 'bg-slate-900 border-slate-800 text-slate-400 hover:border-slate-600'
-                                  }`}
-                                >
-                                  {selected ? '✓ ' : '+ '}
-                                  {def.name}
-                                </button>
-                              );
-                            })}
-                          </div>
-                        )}
-                        <input
-                          data-testid="task-edit-labels"
-                          value={editLabels}
-                          onChange={(e) => setEditLabels(e.target.value)}
-                          placeholder="kind:vuln, review:pre-update, env:prod"
-                          className="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-1.5 text-xs"
-                        />
-                      </div>
-                      <div>
-                        <label className="block text-xs text-slate-400 mb-1">エージェント状況メモ / 未処理理由</label>
-                        <input
-                          data-testid="task-edit-automation-note"
-                          value={editAutomationNote}
-                          onChange={(e) => setEditAutomationNote(e.target.value)}
-                          placeholder="例: Terraform apply で権限不足エラー、手動確認が必要"
-                          className="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-1.5 text-xs"
-                        />
-                      </div>
-                      <div className="grid grid-cols-1 gap-2">
-                        <div>
-                          <label className="block text-xs text-slate-400 mb-1">親タスク（ボード内）</label>
-                          <select
-                            value={editParentTaskId}
-                            onChange={(e) => setEditParentTaskId(e.target.value)}
-                            className="w-full bg-slate-950 border border-slate-700 rounded-lg px-2 py-1.5 text-xs"
-                          >
-                            <option value="">なし</option>
-                            {tasks
-                              .filter((other) => other.id !== selectedTask.id)
-                              .map((other) => (
-                                <option key={other.id} value={other.id}>
-                                  {other.github_issue_number ? `#${other.github_issue_number} ` : ''}
-                                  {other.title}
-                                </option>
-                              ))}
-                          </select>
-                        </div>
-                        <div className="grid grid-cols-2 gap-2">
-                          <div>
-                            <label className="block text-xs text-slate-400 mb-1">親Issue番号 (GitHub)</label>
-                            <input
-                              type="number"
-                              min={0}
-                              value={editParentIssueNum}
-                              onChange={(e) => setEditParentIssueNum(e.target.value)}
-                              placeholder="例: 42"
-                              className="w-full bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs font-mono"
-                            />
-                          </div>
-                          <div>
-                            <label className="block text-xs text-slate-400 mb-1">親Issueタイトル</label>
-                            <input
-                              value={editParentIssueTitle}
-                              onChange={(e) => setEditParentIssueTitle(e.target.value)}
-                              placeholder="例: Epic: Auth Redesign"
-                              className="w-full bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs"
-                            />
-                          </div>
-                        </div>
-                      </div>
-                      <div className="flex justify-end gap-2 pt-1">
-                        <button
-                          type="button"
-                          onClick={() => setIsEditingTask(false)}
-                          className="px-3 py-1.5 text-xs text-slate-400"
-                        >
-                          キャンセル
-                        </button>
-                        <button
-                          type="submit"
-                          data-testid="task-edit-save-btn"
-                          disabled={busy}
-                          className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium"
-                        >
-                          <Save className="w-3.5 h-3.5" /> 保存
-                        </button>
-                      </div>
-                    </form>
-                  )}
-
-                  {/* Delegate to Agent Launcher */}
-                  <div className="p-3 rounded-xl bg-slate-900/90 border border-slate-800 space-y-2">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-[11px] font-semibold text-slate-200">
-                        エージェントに作業を委任
-                      </span>
-                      <span className="text-[10px] text-slate-400">専用 worktree で実行</span>
-                    </div>
-                    <div className="flex flex-wrap items-center gap-2">
-                      <div className="flex items-center gap-1.5 text-xs text-slate-300 min-w-0">
-                        <Cpu className="w-4 h-4 text-indigo-400 shrink-0" />
-                        <select
-                          value={runAgentId}
-                          onChange={(e) => setRunAgentId(e.target.value)}
-                          className="bg-slate-950 border border-slate-700 rounded px-2 py-1 text-xs max-w-full min-w-0"
-                        >
-                          <option value="">Auto-select online agent</option>
-                          {agents
-                            .filter((a) => a.status !== 'revoked')
-                            .map((a) => (
-                              <option key={a.id} value={a.id}>
-                                {a.name} ({a.status})
-                              </option>
-                            ))}
-                        </select>
-                      </div>
-                      <select
-                        value={runProvider}
-                        onChange={(e) => {
-                          setRunProvider(e.target.value);
-                          setRunModel('');
-                          setRunEffort('');
-                        }}
-                        className="bg-slate-950 border border-slate-700 rounded px-2 py-1 text-xs"
+                    </select>
+                    {renderAutomationBadge(selectedTask)}
+                    {selectedTask.github_issue_number ? (
+                      <a
+                        href={selectedTask.github_issue_url || '#'}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="inline-flex items-center gap-1 text-[11px] font-mono px-2 py-0.5 rounded bg-slate-900 border border-slate-700 text-indigo-300 hover:border-indigo-500 max-w-full truncate"
                       >
-                        <option value="shell">shell (Built-in)</option>
-                        <option value="claude">claude</option>
-                        <option value="codex">codex</option>
-                        <option value="opencode">opencode</option>
-                        <option value="agy">agy (Antigravity)</option>
-                        <option value="copilot">copilot</option>
-                      </select>
-                      <ModelSelect
-                        provider={runProvider}
-                        agentId={
-                          runAgentId ||
-                          selectedTask.target_agent_id ||
-                          agents.find((a) => a.status === 'online')?.id
-                        }
-                        value={runModel}
-                        effort={runEffort}
-                        onOpenModelSettings={onOpenModelSettings}
-                        onChange={(nextModel, nextEffort) => {
-                          setRunModel(nextModel);
-                          setRunEffort(nextEffort);
-                        }}
-                      />
-                      <label className="flex items-center gap-1 text-xs text-slate-400 cursor-pointer">
-                        <input
-                          type="checkbox"
-                          checked={runPermGate}
-                          onChange={(e) => setRunPermGate(e.target.checked)}
-                        />
-                        Approval gate
-                      </label>
+                        <span className="truncate">
+                          {selectedTask.github_repo ? `${selectedTask.github_repo}#` : '#'}
+                          {selectedTask.github_issue_number}
+                        </span>
+                        <ExternalLink className="w-3 h-3 shrink-0" />
+                      </a>
+                    ) : null}
+                    {selectedTask.parent_issue_number ? (
+                      <span className="inline-flex items-center gap-1 text-[11px] px-2 py-0.5 rounded bg-indigo-500/15 text-indigo-300 max-w-full truncate">
+                        <Layers className="w-3 h-3 shrink-0" /> 親Issue #{selectedTask.parent_issue_number}
+                        {selectedTask.parent_issue_title ? `: ${selectedTask.parent_issue_title}` : ''}
+                      </span>
+                    ) : null}
+                  </div>
+                  <div className="flex items-center justify-between sm:justify-end gap-1.5 sm:gap-2 w-full sm:w-auto shrink-0">
+                    <div className="flex items-center gap-1.5 sm:gap-2">
                       <button
                         type="button"
-                        data-testid="task-delegate-agent-btn"
-                        onClick={() => handleStartAttempt(selectedTask)}
-                        disabled={busy}
-                        title="専用 worktree ブランチを作成してエージェントにタスクを委任"
-                        className="ml-auto inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white text-xs font-medium"
+                        data-testid="task-rollback-handoff-btn"
+                        disabled={busy || isTerminal}
+                        onClick={() => handleRollbackHandoff(selectedTask)}
+                        title="このタスクをロールバック済 (done + outcome:rolled-back) にして別系統タスクを起票"
+                        className="inline-flex items-center gap-1 whitespace-nowrap px-2.5 py-1.5 rounded-lg text-xs border bg-rose-950/60 hover:bg-rose-900/70 border-rose-500/40 text-rose-200 transition disabled:opacity-40 disabled:cursor-not-allowed"
                       >
-                        <Play className="w-3.5 h-3.5" /> Delegate to Agent
+                        <RotateCcw className="w-3.5 h-3.5 shrink-0" />
+                        <span>ロールバック</span>
+                      </button>
+                      <button
+                        type="button"
+                        data-testid="task-edit-toggle-btn"
+                        onClick={() => setIsEditingTask(true)}
+                        title="タスク情報を編集"
+                        className="inline-flex items-center gap-1 whitespace-nowrap px-2.5 py-1.5 rounded-lg text-xs border bg-slate-900 hover:bg-slate-800 border-slate-700 text-slate-200 transition"
+                      >
+                        <Pencil className="w-3.5 h-3.5 shrink-0" />
+                        <span>編集</span>
+                      </button>
+                      <button
+                        type="button"
+                        data-testid="task-drawer-expand-toggle"
+                        onClick={() => setDrawerExpanded((v) => !v)}
+                        className={`hidden sm:inline-flex items-center justify-center p-1.5 rounded-lg text-xs border transition shrink-0 ${
+                          drawerExpanded
+                            ? 'bg-indigo-600/20 border-indigo-500/50 text-indigo-200'
+                            : 'bg-slate-900 hover:bg-slate-800 border-slate-700 text-slate-300'
+                        }`}
+                        title={drawerExpanded ? '通常幅に戻す' : '全画面幅に拡大'}
+                      >
+                        {drawerExpanded ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleDeleteTask(selectedTask.id)}
+                        className="p-1.5 rounded-lg bg-slate-900 hover:bg-rose-950 border border-slate-800 text-slate-400 hover:text-rose-400 shrink-0 transition"
+                        title="タスクを削除"
+                        aria-label="タスクを削除"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    </div>
+                    <button
+                      type="button"
+                      data-testid="task-drawer-close"
+                      onClick={() => onSelectTask(null)}
+                      className="p-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-800 text-slate-300 shrink-0 transition"
+                      title="閉じる"
+                      aria-label="閉じる"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
+                </div>
+
+                <h2
+                  data-testid="task-drawer-title"
+                  className="text-base sm:text-lg font-semibold text-white break-words leading-snug"
+                >
+                  {selectedTask.title}
+                </h2>
+              </div>
+
+              {/* MAIN CONTENT AREA (Full-width ChatTimeline or switchable Worktree Studio) */}
+              <div
+                data-testid="task-chat-pane"
+                className="flex-1 min-h-0 flex flex-col px-4 pt-2.5 pb-2 sm:px-5 sm:pt-3 gap-2 overflow-hidden"
+              >
+                {activeWorkspace && (
+                  <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 rounded-lg bg-indigo-500/10 border border-indigo-500/30 text-[11px] text-indigo-200">
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <GitBranch className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
+                      <span className="font-mono text-indigo-200 truncate">
+                        {activeWorkspace.branch || activeWorkspace.name}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-1 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => setDrawerWorkspaceMode('chat')}
+                        className={`px-2 py-0.5 rounded text-[11px] transition ${
+                          drawerWorkspaceMode === 'chat'
+                            ? 'bg-indigo-600 text-white font-medium'
+                            : 'text-slate-300 hover:text-white hover:bg-slate-800'
+                        }`}
+                      >
+                        会話
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setDrawerWorkspaceMode('studio')}
+                        className={`px-2 py-0.5 rounded text-[11px] transition ${
+                          drawerWorkspaceMode === 'studio'
+                            ? 'bg-indigo-600 text-white font-medium'
+                            : 'text-slate-300 hover:text-white hover:bg-slate-800'
+                        }`}
+                      >
+                        Diff / Files / Terminal
                       </button>
                     </div>
                   </div>
+                )}
 
-                  {attempts.length > 0 && (
-                    <div className="flex flex-wrap gap-2 text-[11px]">
-                      {attempts.map((a) => (
-                        <span
-                          key={a.id}
-                          className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-slate-900 border border-slate-800 text-slate-300"
-                        >
-                          <Clock className="w-3 h-3 text-slate-500" />
-                          <span className="font-mono text-indigo-300">{a.branch}</span>
-                          <span>• {a.provider}</span>
-                          <span className="text-emerald-400">({a.status})</span>
-                        </span>
-                      ))}
-                    </div>
-                  )}
-
-                  {hookRuns.length > 0 && (
-                    <div
-                      data-testid="task-hook-runs"
-                      className="p-3 rounded-xl bg-slate-900/80 border border-slate-800 space-y-2"
+                {hookRuns.length > 0 && (
+                  <div
+                    data-testid="task-hook-runs"
+                    className="shrink-0 rounded-xl bg-slate-900/80 border border-slate-800 overflow-hidden"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => setHookRunsExpanded((v) => !v)}
+                      className="w-full flex items-center justify-between gap-2 px-3 py-1.5 text-xs font-medium text-amber-300 hover:bg-slate-800/60 transition"
                     >
-                      <div className="flex items-center gap-1.5 text-xs font-medium text-amber-300">
-                        <Zap className="w-3.5 h-3.5" />
-                        <span>カラム Hook 実行履歴 ({hookRuns.length})</span>
-                      </div>
-                      <div className="space-y-1.5 max-h-40 overflow-y-auto">
+                      <span className="inline-flex items-center gap-1.5 min-w-0">
+                        {hookRunsExpanded ? (
+                          <ChevronDown className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                        ) : (
+                          <ChevronRight className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                        )}
+                        <Zap className="w-3.5 h-3.5 shrink-0" />
+                        <span className="shrink-0">カラム Hook 実行履歴 ({hookRuns.length})</span>
+                        {hookRuns[0] && (
+                          <span className="text-[11px] font-normal text-slate-300 truncate">
+                            {hookRuns[0].hook_name || hookRuns[0].hook_id}
+                            {hookRuns[0].column_label ? ` · ${hookRuns[0].column_label}` : ''}
+                            {(hookRuns[0].error_message || hookRuns[0].summary)
+                              ? ` — ${hookRuns[0].error_message || hookRuns[0].summary}`
+                              : ''}
+                          </span>
+                        )}
+                      </span>
+                      <span className="text-[10px] font-mono text-slate-400 shrink-0">
+                        {hookRuns[0]?.status}
+                      </span>
+                    </button>
+                    {hookRunsExpanded && (
+                      <div className="px-3 pb-2.5 space-y-1.5 max-h-32 overflow-y-auto border-t border-slate-800/80 pt-2">
                         {hookRuns.map((run) => {
                           const statusStyle =
                             run.status === 'succeeded'
@@ -3482,7 +3090,10 @@ export function KanbanPage({
                               {run.session_id && (
                                 <button
                                   type="button"
-                                  onClick={() => setSelectedHistorySessionId(run.session_id || '')}
+                                  onClick={() => {
+                                    setDrawerWorkspaceMode('chat');
+                                    setSelectedHistorySessionId(run.session_id || '');
+                                  }}
                                   className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-indigo-500/15 hover:bg-indigo-500/25 text-indigo-300 shrink-0"
                                   title="このセッションの会話履歴を表示"
                                 >
@@ -3493,35 +3104,30 @@ export function KanbanPage({
                           );
                         })}
                       </div>
-                    </div>
-                  )}
-                </div>
-              )}
+                    )}
+                  </div>
+                )}
 
-              <div
-                ref={chatPaneRef}
-                data-testid="task-chat-pane"
-                className="flex-1 min-w-0 min-h-[520px] lg:min-h-0 flex flex-col"
-              >
-                {activeWorkspace ? (
-                  <WorkspaceStudio
-                    workspace={activeWorkspace}
-                    taskId={selectedTask.id}
-                    initialSessionId={selectedTask.active_session_id}
-                    requestedTab={studioTabRequest}
-                    liveEvents={liveEvents}
-                    syncGeneration={syncGeneration}
-                    onActiveSessionChange={onViewingSessionChange}
-                  />
+                {showStudioMode && activeWorkspace ? (
+                  <div className="flex-1 min-h-0 flex flex-col">
+                    <WorkspaceStudio
+                      workspace={activeWorkspace}
+                      taskId={selectedTask.id}
+                      initialSessionId={selectedTask.active_session_id}
+                      liveEvents={liveEvents}
+                      syncGeneration={syncGeneration}
+                      onActiveSessionChange={onViewingSessionChange}
+                    />
+                  </div>
                 ) : linkedSessionOptions.length > 0 && !chatStartingNew ? (
                   <div
                     data-testid="task-session-history"
-                    className="flex-1 min-h-0 flex flex-col rounded-xl bg-slate-900/70 border border-slate-800 overflow-hidden"
+                    className="flex-1 min-h-0 flex flex-col rounded-xl bg-slate-900/60 border border-slate-800 overflow-hidden"
                   >
-                    <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 border-b border-slate-800 bg-slate-900/90">
-                      <div className="flex items-center gap-1.5 text-xs font-medium text-slate-200">
+                    <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 px-3 py-2 border-b border-slate-800 bg-slate-900/90">
+                      <div className="flex items-center gap-1.5 text-xs font-medium text-slate-200 min-w-0">
                         <MessageSquare className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
-                        <span>会話履歴・チャット</span>
+                        <span className="truncate">AI 会話・レビューログ</span>
                       </div>
                       <div className="flex flex-wrap items-center gap-1.5 max-w-full">
                         {linkedSessionOptions.length > 1 ? (
@@ -3538,7 +3144,7 @@ export function KanbanPage({
                             ))}
                           </select>
                         ) : (
-                          <span className="text-[11px] font-mono text-slate-400 truncate max-w-[200px]">
+                          <span className="text-[11px] font-mono text-slate-400 truncate max-w-[180px]">
                             {linkedSessionOptions[0].label}
                           </span>
                         )}
@@ -3550,7 +3156,7 @@ export function KanbanPage({
                             setChatPrompt('');
                           }}
                           className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-[11px] shrink-0"
-                          title="worktree を作らず新しいチャットを開始"
+                          title="新しいチャットセッションを開始"
                         >
                           <Plus className="w-3 h-3" /> 新規
                         </button>
@@ -3559,138 +3165,45 @@ export function KanbanPage({
                             type="button"
                             data-testid="task-chat-open-full-btn"
                             onClick={() => onOpenChatSession(selectedHistorySessionId)}
-                            className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-indigo-500/15 hover:bg-indigo-500/25 border border-indigo-500/35 text-indigo-200 text-[11px] shrink-0"
-                            title="フルチャット画面で開く"
+                            className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-slate-800/80 hover:bg-slate-700 border border-slate-700 text-slate-300 text-[11px] shrink-0"
+                            title="チャット画面で開く"
                           >
-                            <ExternalLink className="w-3 h-3" /> Chatで開く
+                            <ExternalLink className="w-3 h-3" /> チャット画面
                           </button>
                         )}
                       </div>
                     </div>
                     <div
                       data-testid="task-session-history-messages"
-                      className="flex-1 min-h-0 overflow-y-auto p-3.5 sm:p-4 space-y-3 text-[13px] leading-relaxed"
+                      className="flex-1 min-h-0 flex flex-col overflow-hidden"
                     >
-                      {historyLoading && mergedHistoryEvents.length === 0 ? (
-                        <div className="flex items-center justify-center py-8 text-slate-400 gap-2">
+                      {historyLoading && historyEvents.length === 0 ? (
+                        <div className="flex-1 flex items-center justify-center py-8 text-slate-400 gap-2 text-xs">
                           <Loader2 className="w-4 h-4 animate-spin" /> 会話履歴を読み込み中...
                         </div>
-                      ) : mergedHistoryEvents.length === 0 ? (
-                        <div className="py-8 text-center text-slate-500 space-y-1">
-                          <div>このセッションにはまだ会話イベントが記録されていません。</div>
-                        </div>
                       ) : (
-                        mergedHistoryEvents.map((ev) => {
-                          if (ev.kind === 'user_prompt') {
-                            return (
-                              <div
-                                key={ev.id}
-                                className="p-3 rounded-lg bg-indigo-500/10 border border-indigo-500/25 text-slate-200"
-                              >
-                                <div className="text-[10px] font-semibold text-indigo-300 mb-1">指示 / プロンプト</div>
-                                <div className="whitespace-pre-wrap break-words">{ev.text}</div>
-                              </div>
-                            );
+                        <ChatTimeline
+                          conversationKey={`kanban-task:${selectedTask.id}:${selectedHistorySessionId}`}
+                          scrollTestId="task-detail-drawer-scroll"
+                          events={historyEvents}
+                          provider={activeHistorySession?.provider || selectedTask.target_provider}
+                          isRunning={isHistorySessionRunning}
+                          onStop={
+                            isHistorySessionRunning
+                              ? () => handleStopTaskChat(selectedHistorySessionId)
+                              : undefined
                           }
-                          if (ev.kind === 'assistant_message') {
-                            return (
-                              <div
-                                key={ev.id}
-                                className="p-3 rounded-lg bg-slate-950/90 border border-slate-800 text-slate-100 break-words"
-                              >
-                                <div className="text-[10px] font-semibold text-emerald-300 mb-1">AI 判断・回答</div>
-                                <MarkdownContent content={ev.text} />
-                              </div>
-                            );
-                          }
-                          if (ev.kind === 'workspace_actions' && Array.isArray(ev.payload?.results)) {
-                            return (
-                              <div
-                                key={ev.id}
-                                className="p-3 rounded-lg bg-amber-500/10 border border-amber-500/30 text-amber-200 space-y-1"
-                              >
-                                <div className="text-[10px] font-semibold">Workspace アクション実行結果</div>
-                                {ev.payload.results.map((r: any, idx: number) => (
-                                  <div key={idx} className="text-xs break-words">
-                                    • [{r.status}] {r.summary || r.type}
-                                  </div>
-                                ))}
-                              </div>
-                            );
-                          }
-                          if (ev.kind === 'stderr' || ev.kind === 'error') {
-                            return (
-                              <div
-                                key={ev.id}
-                                className="p-3 rounded-lg bg-rose-500/10 border border-rose-500/30 text-rose-200 font-mono text-xs whitespace-pre-wrap break-words"
-                              >
-                                {ev.text}
-                              </div>
-                            );
-                          }
-                          return (
-                            <div
-                              key={ev.id}
-                              className="px-3 py-2 rounded bg-slate-950/60 border border-slate-800/80 text-slate-400 font-mono text-xs whitespace-pre-wrap break-words"
-                            >
-                              <span className="text-slate-500 mr-1.5">[{ev.kind}]</span>
-                              {ev.text}
-                            </div>
-                          );
-                        })
+                          onRespondPermission={handleRespondTaskPermission}
+                          emptyMessage="このセッションにはまだ会話イベントが記録されていません。下の入力欄から指示を送れます。"
+                        />
                       )}
                     </div>
-                    <form
-                      onSubmit={(e) => {
-                        e.preventDefault();
-                        handleSendTaskChat(selectedTask);
-                      }}
-                      className="shrink-0 p-3 border-t border-slate-800 bg-slate-950/70 flex items-end gap-2"
-                    >
-                      <textarea
-                        data-testid="task-chat-input"
-                        rows={2}
-                        value={chatPrompt}
-                        onChange={(e) => setChatPrompt(e.target.value)}
-                        onKeyDown={(e) => {
-                          if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
-                            e.preventDefault();
-                            handleSendTaskChat(selectedTask);
-                          }
-                        }}
-                        placeholder="この会話に続けて質問・相談..."
-                        className="flex-1 min-w-0 resize-none rounded-lg bg-slate-900 border border-slate-700 px-3 py-2 text-[13px] text-slate-100 placeholder-slate-500 focus:outline-none focus:border-indigo-500"
-                      />
-                      {(() => {
-                        const activeSess =
-                          taskSessions.find((s) => s.id === selectedHistorySessionId) ||
-                          sessionById.get(selectedHistorySessionId);
-                        const isRunning = activeSess?.status === 'running' || activeSess?.status === 'waiting_permission';
-                        return isRunning ? (
-                          <button
-                            type="button"
-                            onClick={() => handleStopTaskChat(selectedHistorySessionId)}
-                            disabled={chatBusy}
-                            className="shrink-0 inline-flex items-center gap-1 px-3 py-2 rounded-lg bg-rose-600/80 hover:bg-rose-500 disabled:opacity-50 text-white text-xs font-medium"
-                            title="実行を停止"
-                          >
-                            <Square className="w-3.5 h-3.5" />
-                          </button>
-                        ) : null;
-                      })()}
-                      <button
-                        type="submit"
-                        data-testid="task-chat-send-btn"
-                        disabled={chatBusy || !chatPrompt.trim()}
-                        className="shrink-0 inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white text-xs font-medium"
-                      >
-                        {chatBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Send className="w-3.5 h-3.5" />}
-                        送信
-                      </button>
-                    </form>
                   </div>
                 ) : (
-                  <div className="flex-1 min-h-0 flex flex-col gap-3">
+                  <div
+                    data-testid="task-detail-drawer-scroll"
+                    className="flex-1 min-h-0 overflow-y-auto flex flex-col gap-3"
+                  >
                     {computeTaskNeedsAttention(selectedTask.status, selectedTask.agent_status) &&
                     !selectedTask.automation_note?.trim() &&
                     !chatStartingNew ? (
@@ -3719,10 +3232,7 @@ export function KanbanPage({
                         <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
                           <button
                             type="button"
-                            onClick={() => {
-                              setDrawerDetailsCollapsed(false);
-                              setIsEditingTask(true);
-                            }}
+                            onClick={() => setIsEditingTask(true)}
                             className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-200 text-xs"
                           >
                             <Pencil className="w-3.5 h-3.5" /> 編集してメモ・理由を追記
@@ -3734,99 +3244,423 @@ export function KanbanPage({
                         <MessageSquare className="w-6 h-6 text-indigo-400/70" />
                         <div className="text-slate-300 font-medium">
                           {chatStartingNew
-                            ? '新しいチャットを開始します（worktree は作成しません）'
-                            : 'タスクを実行せずに、このままチャットで相談できます'}
+                            ? '新しい AI チャットを開始します'
+                            : 'AI 会話・レビューログ'}
                         </div>
-                        <div>下の入力欄からメッセージを送信すると、このタスクに紐付く会話セッションが作成されます。</div>
+                        <div>画面下部の入力欄からいつでも追加質問や方針指示を送れます。</div>
                       </div>
                     )}
+                  </div>
+                )}
+              </div>
 
+              {/* BOTTOM DOCK STACK (Worktree Review Dock + Collapsible Approval/Reject Dock + Composer) */}
+              {!showStudioMode && (
+                <div className="shrink-0 flex flex-col">
+                  {/* DOCK 1: Worktree / Code Review Panel (default collapsed 1-line bar) */}
+                  {reviewAgentId && (reviewWorkDir || inferredWriteTargets.candidateDirs.length > 0) && (
+                    <ChatReviewPanel
+                      sessionKey={`kanban:${selectedTask.id}:${selectedHistorySessionId || 'none'}`}
+                      agentId={reviewAgentId}
+                      workDir={reviewWorkDir}
+                      inferredWriteFiles={inferredWriteTargets.files}
+                      inferredWriteDirs={inferredWriteTargets.candidateDirs}
+                      isRunning={activeHistorySession?.status === 'running'}
+                      eventsLoading={historyLoading}
+                      refreshSignal={syncGeneration}
+                      sessionProvider={activeHistorySession?.provider || selectedTask.target_provider}
+                      contextHint={selectedTask.title}
+                      onOpenWorktreeActions={
+                        reviewAgentId && reviewWorkDir
+                          ? (initialTab = 'compare') =>
+                              setWorktreeModal({
+                                agentId: reviewAgentId,
+                                workDir: reviewWorkDir,
+                                initialTab,
+                                defaultTitle: selectedTask.title,
+                              })
+                          : undefined
+                      }
+                    />
+                  )}
+
+                  {/* DOCK 2: Collapsible Approval / Reject / Alternative Option Dock (collapsed by default) */}
+                  {needsPlanApproval && (
+                    <TaskExecutionPlanReview
+                      task={selectedTask}
+                      workspaceId={activeKanbanWorkspace?.id || kanbanWorkspaces[0]?.id || ''}
+                      playbook={
+                        resolveTaskPlaybook(
+                          selectedTask,
+                          activeKanbanWorkspace?.playbooks,
+                          taskProject
+                        )?.playbook || null
+                      }
+                      onApproved={(updatedWs) => {
+                        if (updatedWs) {
+                          onKanbanWorkspacesChange?.((prev) =>
+                            prev.map((w) => (w.id === updatedWs.id ? updatedWs : w))
+                          );
+                        }
+                        setNotice(`「${selectedTask.title}」の実行計画を承認しました`);
+                        onRefresh();
+                      }}
+                      onRequestRevision={async (revisionPrompt) => {
+                        setOverlayComposerMinimized(false);
+                        await handleSendTaskChat(selectedTask, revisionPrompt);
+                        setNotice(`「${selectedTask.title}」の別方針・やり直し指示を AI に送信しました`);
+                      }}
+                      onReject={async () => {
+                        await handleMove(selectedTask.id, 'cancelled');
+                        setNotice(`「${selectedTask.title}」を否認し、中止 (cancelled) に移動しました`);
+                      }}
+                      onDiscussMore={(suggestedPrompt) => {
+                        setOverlayComposerMinimized(false);
+                        setChatPrompt((prev) => (prev.trim() ? prev : suggestedPrompt));
+                        setTimeout(() => {
+                          taskChatInputRef.current?.focus();
+                        }, 30);
+                      }}
+                    />
+                  )}
+
+                  {/* DOCK 3: Unified Bottom Text Composer */}
+                  {overlayComposerMinimized ? (
+                    <button
+                      type="button"
+                      data-testid="task-bottom-overlay-expand"
+                      onClick={() => {
+                        setOverlayComposerMinimized(false);
+                        setTimeout(() => taskChatInputRef.current?.focus(), 30);
+                      }}
+                      className="absolute bottom-[max(1rem,env(safe-area-inset-bottom))] right-4 sm:right-5 z-30 inline-flex items-center gap-1.5 px-3.5 py-2 rounded-full bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium shadow-xl shadow-black/60 border border-indigo-400/50 transition"
+                    >
+                      <MessageSquare className="w-3.5 h-3.5" />
+                      テキスト入力を開く
+                    </button>
+                  ) : (
                     <form
-                      data-testid="task-chat-composer"
+                      data-testid="task-bottom-overlay-composer"
                       onSubmit={(e) => {
                         e.preventDefault();
                         handleSendTaskChat(selectedTask);
                       }}
-                      className="shrink-0 rounded-xl bg-slate-900/90 border border-slate-800 p-3 space-y-2"
+                      className="shrink-0 px-4 sm:px-5 pt-2 pb-[max(0.75rem,env(safe-area-inset-bottom))] border-t border-slate-800/80 bg-slate-950/95"
                     >
-                      <div className="flex items-center justify-between gap-2 text-[11px] text-slate-400">
-                        <span className="inline-flex items-center gap-1.5 text-slate-200 font-medium">
-                          <MessageSquare className="w-3.5 h-3.5 text-indigo-400" />
-                          タスクチャット（worktree 作成なし）
-                        </span>
-                        {chatStartingNew && linkedSessionOptions.length > 0 && (
+                      <div
+                        data-testid="task-bottom-overlay-card"
+                        className="rounded-2xl px-3.5 py-2.5 border border-slate-700/90 bg-slate-900/95 space-y-1.5"
+                      >
+                        <div className="flex items-center justify-between gap-2 text-[10px] text-slate-400">
+                          <span className="inline-flex items-center gap-1.5 min-w-0">
+                            <MessageSquare className="w-3 h-3 text-indigo-400 shrink-0" />
+                            <span className="text-slate-200 font-medium truncate">AI へメッセージ送信</span>
+                          </span>
+                          <div className="flex items-center gap-2 shrink-0">
+                            {chatStartingNew && linkedSessionOptions.length > 0 && (
+                              <button
+                                type="button"
+                                onClick={() => setChatStartingNew(false)}
+                                className="text-indigo-300 hover:text-indigo-200 underline underline-offset-2"
+                              >
+                                履歴に戻る
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => setOverlayComposerMinimized(true)}
+                              className="text-slate-400 hover:text-slate-200 px-1.5 py-0.5 rounded hover:bg-slate-800"
+                              title="入力欄を小さくする"
+                            >
+                              最小化
+                            </button>
+                          </div>
+                        </div>
+                        <div className="flex items-end gap-2">
+                          <textarea
+                            ref={taskChatInputRef}
+                            data-testid="task-chat-input"
+                            rows={1}
+                            value={chatPrompt}
+                            onChange={(e) => setChatPrompt(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+                                e.preventDefault();
+                                handleSendTaskChat(selectedTask);
+                              }
+                            }}
+                            placeholder="質問・追加調査・方針を入力..."
+                            className="flex-1 min-w-0 resize-none rounded-xl bg-slate-950/90 border border-slate-700 px-3 py-2 text-[13px] text-slate-100 placeholder-slate-500 focus:outline-none focus:border-indigo-500"
+                          />
+                          {isHistorySessionRunning && (
+                            <button
+                              type="button"
+                              onClick={() => handleStopTaskChat(selectedHistorySessionId)}
+                              disabled={chatBusy}
+                              className="shrink-0 inline-flex items-center gap-1 px-3 py-2 rounded-xl bg-rose-600/80 hover:bg-rose-500 disabled:opacity-50 text-white text-xs font-medium"
+                              title="実行を停止"
+                            >
+                              <Square className="w-3.5 h-3.5" />
+                            </button>
+                          )}
                           <button
-                            type="button"
-                            onClick={() => setChatStartingNew(false)}
-                            className="text-indigo-300 hover:text-indigo-200 underline underline-offset-2"
+                            type="submit"
+                            data-testid="task-chat-send-btn"
+                            disabled={chatBusy || !chatPrompt.trim()}
+                            className="shrink-0 inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white text-xs font-medium"
                           >
-                            履歴に戻る
+                            {chatBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Send className="w-3.5 h-3.5" />}
+                            送信
                           </button>
-                        )}
-                      </div>
-                      <div className="flex items-end gap-2">
-                        <textarea
-                          data-testid="task-chat-input"
-                          rows={2}
-                          value={chatPrompt}
-                          onChange={(e) => setChatPrompt(e.target.value)}
-                          onKeyDown={(e) => {
-                            if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
-                              e.preventDefault();
-                              handleSendTaskChat(selectedTask);
-                            }
-                          }}
-                          placeholder="タスクについて相談・質問する（Enter で送信 / Shift+Enter で改行）..."
-                          className="flex-1 min-w-0 resize-none rounded-lg bg-slate-950 border border-slate-700 px-3 py-2 text-[13px] text-slate-100 placeholder-slate-500 focus:outline-none focus:border-indigo-500"
-                        />
-                        <button
-                          type="submit"
-                          data-testid="task-chat-send-btn"
-                          disabled={chatBusy || !chatPrompt.trim()}
-                          className="shrink-0 inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white text-xs font-medium"
-                        >
-                          {chatBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Send className="w-3.5 h-3.5" />}
-                          送信
-                        </button>
+                        </div>
                       </div>
                     </form>
-                  </div>
-                )}
-              </div>
+                  )}
+                </div>
+              )}
             </div>
           </div>
-        </div>
+        );
+      })()}
+
+      {worktreeModal && (
+        <WorktreeActionModal
+          open={Boolean(worktreeModal)}
+          onClose={() => setWorktreeModal(null)}
+          agentId={worktreeModal.agentId}
+          workDir={worktreeModal.workDir}
+          initialTab={worktreeModal.initialTab}
+          defaultTitle={worktreeModal.defaultTitle}
+          onWorktreeChanged={() => onRefresh()}
+        />
       )}
 
-      {/* TASK DESCRIPTION EXPANDED MODAL */}
-      {selectedTask && showDescModal && selectedTask.description && (
+      {/* DEDICATED TASK EDIT MODAL */}
+      {selectedTask && isEditingTask && (
         <div
           className="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex items-center justify-center p-3 sm:p-6"
-          onClick={() => setShowDescModal(false)}
+          onClick={() => setIsEditingTask(false)}
         >
           <div
-            data-testid="task-desc-modal"
+            data-testid="task-edit-modal"
             onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-3xl max-h-[90dvh] flex flex-col bg-slate-950 border border-slate-700 rounded-2xl overflow-hidden shadow-2xl"
+            className="w-full max-w-2xl max-h-[90dvh] flex flex-col bg-slate-950 border border-slate-700 rounded-2xl overflow-hidden shadow-2xl"
           >
             <div className="shrink-0 flex items-center justify-between gap-3 px-4 py-3 border-b border-slate-800 bg-slate-900/90">
-              <div className="min-w-0">
-                <div className="text-[10px] font-semibold uppercase tracking-wide text-slate-400">タスク説明</div>
-                <h3 className="text-sm font-semibold text-white truncate">{selectedTask.title}</h3>
+              <div className="min-w-0 flex items-center gap-2">
+                <Pencil className="w-4 h-4 text-indigo-400 shrink-0" />
+                <h3 className="text-sm font-semibold text-white truncate">タスクを編集</h3>
               </div>
               <button
                 type="button"
-                data-testid="task-desc-modal-close"
-                onClick={() => setShowDescModal(false)}
+                data-testid="task-edit-modal-close"
+                onClick={() => setIsEditingTask(false)}
                 className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 shrink-0"
                 title="閉じる"
+                aria-label="閉じる"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
-            <div className="flex-1 min-h-0 overflow-y-auto p-4 sm:p-5 text-sm text-slate-200 leading-relaxed break-words">
-              <MarkdownContent content={selectedTask.description} />
-            </div>
+            <form
+              data-testid="task-edit-form"
+              onSubmit={handleSaveTaskEdit}
+              className="flex-1 min-h-0 overflow-y-auto p-4 sm:p-5 space-y-3"
+            >
+              <div>
+                <label className="block text-xs text-slate-400 mb-1">タイトル *</label>
+                <input
+                  required
+                  data-testid="task-edit-title"
+                  value={editTitle}
+                  onChange={(e) => setEditTitle(e.target.value)}
+                  className="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-1.5 text-sm text-white"
+                />
+              </div>
+              <div>
+                <label className="block text-xs text-slate-400 mb-1">説明 / プロンプト</label>
+                <textarea
+                  rows={5}
+                  data-testid="task-edit-description"
+                  value={editDesc}
+                  onChange={(e) => setEditDesc(e.target.value)}
+                  className="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-1.5 text-xs text-slate-100 resize-y"
+                />
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label className="block text-xs text-slate-400 mb-1">状態</label>
+                  <select
+                    data-testid="task-edit-status"
+                    value={editStatus}
+                    onChange={(e) => setEditStatus(e.target.value as TaskStatus)}
+                    className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1.5 text-xs"
+                  >
+                    {statusOptionsWithCurrent(editStatus).map((c) => (
+                      <option key={c.id} value={c.id}>
+                        {c.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs text-slate-400 mb-1">優先度</label>
+                  <select
+                    data-testid="task-edit-priority"
+                    value={editPriority}
+                    onChange={(e) => setEditPriority(e.target.value as TaskPriority)}
+                    className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1.5 text-xs"
+                  >
+                    <option value="low">Low</option>
+                    <option value="medium">Medium</option>
+                    <option value="high">High</option>
+                    <option value="urgent">Urgent</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs text-slate-400 mb-1">Provider</label>
+                  <select
+                    value={editProvider}
+                    onChange={(e) => setEditProvider(e.target.value)}
+                    className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1.5 text-xs"
+                  >
+                    <option value="shell">shell</option>
+                    <option value="claude">claude</option>
+                    <option value="codex">codex</option>
+                    <option value="opencode">opencode</option>
+                    <option value="agy">agy</option>
+                    <option value="copilot">copilot</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs text-slate-400 mb-1">Agent</label>
+                  <select
+                    value={editAgentId}
+                    onChange={(e) => setEditAgentId(e.target.value)}
+                    className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1.5 text-xs"
+                  >
+                    <option value="">Auto</option>
+                    {agents
+                      .filter((a) => a.status !== 'revoked')
+                      .map((a) => (
+                        <option key={a.id} value={a.id}>
+                          {a.name}
+                        </option>
+                      ))}
+                  </select>
+                </div>
+              </div>
+              <div className="space-y-1.5">
+                <label className="block text-xs text-slate-400">タグ / Labels (カンマ区切り・チップ選択)</label>
+                {activeLabelCatalog.length > 0 && (
+                  <div className="flex flex-wrap gap-1 p-2 rounded-lg bg-slate-900/80 border border-slate-800 max-h-28 overflow-y-auto">
+                    {activeLabelCatalog.map((def) => {
+                      const currentList = editLabels
+                        .split(',')
+                        .map((s) => s.trim())
+                        .filter(Boolean);
+                      const selected = currentList.some((l) => l.toLowerCase() === def.name.toLowerCase());
+                      return (
+                        <button
+                          key={def.name}
+                          type="button"
+                          data-testid={`task-edit-label-chip-${def.name}`}
+                          title={def.description || def.name}
+                          onClick={() => {
+                            const next = toggleLabelWithCatalog(currentList, def.name, activeLabelCatalog);
+                            setEditLabels(next.join(', '));
+                          }}
+                          className={`text-[10px] font-mono px-1.5 py-0.5 rounded border transition ${
+                            selected
+                              ? `${labelBadgeClass(def.name, activeLabelCatalog)} ring-1 ring-indigo-400`
+                              : 'bg-slate-950 border-slate-800 text-slate-400 hover:border-slate-600'
+                          }`}
+                        >
+                          {selected ? '✓ ' : '+ '}
+                          {def.name}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+                <input
+                  data-testid="task-edit-labels"
+                  value={editLabels}
+                  onChange={(e) => setEditLabels(e.target.value)}
+                  placeholder="kind:vuln, review:pre-update, env:prod"
+                  className="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-1.5 text-xs"
+                />
+              </div>
+              <div>
+                <label className="block text-xs text-slate-400 mb-1">エージェント状況メモ / 未処理理由</label>
+                <input
+                  data-testid="task-edit-automation-note"
+                  value={editAutomationNote}
+                  onChange={(e) => setEditAutomationNote(e.target.value)}
+                  placeholder="例: Terraform apply で権限不足エラー、手動確認が必要"
+                  className="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-1.5 text-xs"
+                />
+              </div>
+              <div className="grid grid-cols-1 gap-2">
+                <div>
+                  <label className="block text-xs text-slate-400 mb-1">親タスク（ボード内）</label>
+                  <select
+                    value={editParentTaskId}
+                    onChange={(e) => setEditParentTaskId(e.target.value)}
+                    className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1.5 text-xs"
+                  >
+                    <option value="">なし</option>
+                    {tasks
+                      .filter((other) => other.id !== selectedTask.id)
+                      .map((other) => (
+                        <option key={other.id} value={other.id}>
+                          {other.github_issue_number ? `#${other.github_issue_number} ` : ''}
+                          {other.title}
+                        </option>
+                      ))}
+                  </select>
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  <div>
+                    <label className="block text-xs text-slate-400 mb-1">親Issue番号 (GitHub)</label>
+                    <input
+                      type="number"
+                      min={0}
+                      value={editParentIssueNum}
+                      onChange={(e) => setEditParentIssueNum(e.target.value)}
+                      placeholder="例: 42"
+                      className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs font-mono"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs text-slate-400 mb-1">親Issueタイトル</label>
+                    <input
+                      value={editParentIssueTitle}
+                      onChange={(e) => setEditParentIssueTitle(e.target.value)}
+                      placeholder="例: Epic: Auth Redesign"
+                      className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs"
+                    />
+                  </div>
+                </div>
+              </div>
+              <div className="flex justify-end gap-2 pt-2 border-t border-slate-800/80">
+                <button
+                  type="button"
+                  onClick={() => setIsEditingTask(false)}
+                  className="px-3 py-1.5 text-xs text-slate-400 hover:text-slate-200"
+                >
+                  キャンセル
+                </button>
+                <button
+                  type="submit"
+                  data-testid="task-edit-save-btn"
+                  disabled={busy}
+                  className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium"
+                >
+                  <Save className="w-3.5 h-3.5" /> 保存
+                </button>
+              </div>
+            </form>
           </div>
         </div>
       )}
@@ -4125,6 +3959,40 @@ export function KanbanPage({
         }}
         onDelete={handleDeleteWorkspace}
         onOpenModelSettings={onOpenModelSettings}
+      />
+
+      {/* KANBAN PLAYBOOK PIPELINE DRAWER */}
+      <KanbanPlaybookDrawer
+        open={showPlaybookDrawer && Boolean(activeKanbanWorkspace)}
+        workspace={activeKanbanWorkspace}
+        tasks={filteredTasks}
+        projects={projects}
+        onClose={() => setShowPlaybookDrawer(false)}
+        onWorkspaceUpdated={(updated) => {
+          onKanbanWorkspacesChange?.((prev) => prev.map((w) => (w.id === updated.id ? updated : w)));
+        }}
+      />
+
+      {/* KANBAN BATCH DECISION MODAL */}
+      <KanbanBatchDecisionModal
+        open={showBatchDecisionModal && Boolean(activeKanbanWorkspace)}
+        workspace={activeKanbanWorkspace}
+        tasks={filteredTasks}
+        projects={projects}
+        onClose={() => setShowBatchDecisionModal(false)}
+        onApproved={(res) => {
+          if (res.workspace) {
+            onKanbanWorkspacesChange?.((prev) =>
+              prev.map((w) => (w.id === res.workspace.id ? res.workspace : w))
+            );
+          }
+          const learnedMsg =
+            res.learned_rules && res.learned_rules.length > 0
+              ? `（自動通過ルール ${res.learned_rules.length} 件を学習）`
+              : '';
+          setNotice(`${res.approved_count} 件のタスクを承認して次ステップへ進めました${learnedMsg}`);
+          onRefresh();
+        }}
       />
 
       {/* KANBAN WORKSPACE SCHEDULE DRAWER */}
