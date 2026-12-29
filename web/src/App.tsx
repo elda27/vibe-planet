@@ -56,6 +56,7 @@ import {
 import { useIsWideLandscape } from './utils/mediaQuery';
 import { ScrollDirection, ScrollDirectionTracker } from './utils/scrollDirection';
 import { refreshUserModelSettings, resetUserModelSettingsCache } from './utils/models';
+import { resetUserChatSettingsCache } from './utils/chatSettings';
 import {
   UnreadConversationMap,
   clearUnreadForSelection,
@@ -1374,6 +1375,7 @@ export function App() {
   useEffect(() => {
     if (!user?.id) {
       resetUserModelSettingsCache();
+      resetUserChatSettingsCache();
       return;
     }
     refreshUserModelSettings().catch(() => {});

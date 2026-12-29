@@ -105,6 +105,36 @@ type userSettingsEnvelope struct {
 	Notifications *UserNotificationSettings `json:"notifications,omitempty"`
 	Worktree      *UserWorktreeSettings     `json:"worktree,omitempty"`
 	Models        *UserModelSettings        `json:"models,omitempty"`
+	Chat          *UserChatSettings         `json:"chat,omitempty"`
+}
+
+const (
+	ChatInitialScrollLatestAITop = "latest_ai_top"
+	ChatInitialScrollBottom      = "bottom"
+)
+
+// UserChatSettings holds per-user chat timeline display and scroll preferences.
+type UserChatSettings struct {
+	InitialScrollPosition string `json:"initial_scroll_position"` // "latest_ai_top" (default), "bottom"
+	AutoScrollOnStream    bool   `json:"auto_scroll_on_stream"`   // false (default)
+}
+
+func DefaultUserChatSettings() UserChatSettings {
+	return UserChatSettings{
+		InitialScrollPosition: ChatInitialScrollLatestAITop,
+		AutoScrollOnStream:    false,
+	}
+}
+
+func NormalizeUserChatSettings(in UserChatSettings) UserChatSettings {
+	out := in
+	out.InitialScrollPosition = strings.ToLower(strings.TrimSpace(out.InitialScrollPosition))
+	switch out.InitialScrollPosition {
+	case ChatInitialScrollLatestAITop, ChatInitialScrollBottom:
+	default:
+		out.InitialScrollPosition = ChatInitialScrollLatestAITop
+	}
+	return out
 }
 
 const (
@@ -473,6 +503,35 @@ func (s *Store) PutUserModelSettings(ctx context.Context, userID string, setting
 			return err
 		}
 		env.Models = &normalized
+		return s.saveUserSettingsEnvelopeTx(ctx, tx, userID, env)
+	})
+}
+
+func (s *Store) GetUserChatSettings(ctx context.Context, userID string) (UserChatSettings, error) {
+	def := DefaultUserChatSettings()
+	var env userSettingsEnvelope
+	err := s.WithUserTx(ctx, userID, func(tx pgx.Tx) error {
+		var loadErr error
+		env, loadErr = s.loadUserSettingsEnvelopeTx(ctx, tx, userID)
+		return loadErr
+	})
+	if err != nil {
+		return def, err
+	}
+	if env.Chat == nil {
+		return def, nil
+	}
+	return NormalizeUserChatSettings(*env.Chat), nil
+}
+
+func (s *Store) PutUserChatSettings(ctx context.Context, userID string, settings UserChatSettings) error {
+	normalized := NormalizeUserChatSettings(settings)
+	return s.WithUserTx(ctx, userID, func(tx pgx.Tx) error {
+		env, err := s.loadUserSettingsEnvelopeTx(ctx, tx, userID)
+		if err != nil {
+			return err
+		}
+		env.Chat = &normalized
 		return s.saveUserSettingsEnvelopeTx(ctx, tx, userID, env)
 	})
 }

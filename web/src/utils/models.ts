@@ -9,6 +9,7 @@ import {
   apiFetch,
 } from '../api/client';
 import { matchesSearchTokens, splitSearchTokens } from './projects';
+import { setUserChatSettingsCache } from './chatSettings';
 
 export interface ModelProviderInfo {
   id: string;
@@ -628,11 +629,13 @@ export async function refreshUserModelSettings(): Promise<UserModelSettings> {
       } else {
         currentUserModelSettings = defaultUserModelSettings();
       }
+      setUserChatSettingsCache(res?.chat);
       settingsLoaded = true;
       emitUserModelSettings();
       return currentUserModelSettings;
     })
     .catch(() => {
+      setUserChatSettingsCache(null);
       settingsLoaded = true;
       return currentUserModelSettings;
     })

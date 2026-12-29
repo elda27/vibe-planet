@@ -17,6 +17,7 @@ type fakeUserSettingsStore struct {
 	byUser         map[string]store.UserReviewSettings
 	worktreeByUser map[string]store.UserWorktreeSettings
 	modelsByUser   map[string]store.UserModelSettings
+	chatByUser     map[string]store.UserChatSettings
 }
 
 func newFakeUserSettingsStore() *fakeUserSettingsStore {
@@ -24,6 +25,7 @@ func newFakeUserSettingsStore() *fakeUserSettingsStore {
 		byUser:         map[string]store.UserReviewSettings{},
 		worktreeByUser: map[string]store.UserWorktreeSettings{},
 		modelsByUser:   map[string]store.UserModelSettings{},
+		chatByUser:     map[string]store.UserChatSettings{},
 	}
 }
 
@@ -63,6 +65,19 @@ func (f *fakeUserSettingsStore) GetUserModelSettings(_ context.Context, userID s
 
 func (f *fakeUserSettingsStore) PutUserModelSettings(_ context.Context, userID string, settings store.UserModelSettings) error {
 	f.modelsByUser[userID] = settings
+	return nil
+}
+
+func (f *fakeUserSettingsStore) GetUserChatSettings(_ context.Context, userID string) (store.UserChatSettings, error) {
+	v, ok := f.chatByUser[userID]
+	if !ok {
+		return store.DefaultUserChatSettings(), nil
+	}
+	return v, nil
+}
+
+func (f *fakeUserSettingsStore) PutUserChatSettings(_ context.Context, userID string, settings store.UserChatSettings) error {
+	f.chatByUser[userID] = settings
 	return nil
 }
 

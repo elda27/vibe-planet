@@ -19,6 +19,8 @@ type userSettingsStore interface {
 	PutUserWorktreeSettings(ctx context.Context, userID string, settings store.UserWorktreeSettings) error
 	GetUserModelSettings(ctx context.Context, userID string) (store.UserModelSettings, error)
 	PutUserModelSettings(ctx context.Context, userID string, settings store.UserModelSettings) error
+	GetUserChatSettings(ctx context.Context, userID string) (store.UserChatSettings, error)
+	PutUserChatSettings(ctx context.Context, userID string, settings store.UserChatSettings) error
 }
 
 type agentRPCCaller interface {
@@ -37,6 +39,13 @@ func (s *Server) getUserModelSettings(ctx context.Context, userID string) (store
 		return store.DefaultUserModelSettings(), nil
 	}
 	return s.userSettings.GetUserModelSettings(ctx, userID)
+}
+
+func (s *Server) getUserChatSettings(ctx context.Context, userID string) (store.UserChatSettings, error) {
+	if s.userSettings == nil {
+		return store.DefaultUserChatSettings(), nil
+	}
+	return s.userSettings.GetUserChatSettings(ctx, userID)
 }
 
 func (s *Server) callAgentRPC(ctx context.Context, userID, agentID, method string, params any, out any) error {
@@ -66,10 +75,16 @@ func (s *Server) handleGetUserSettings(w http.ResponseWriter, r *http.Request) {
 		handleStoreErr(w, err)
 		return
 	}
+	chatCfg, err := s.getUserChatSettings(r.Context(), p.User.ID)
+	if err != nil {
+		handleStoreErr(w, err)
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"review":   reviewCfg,
 		"worktree": worktreeCfg,
 		"models":   modelsCfg,
+		"chat":     chatCfg,
 		"presets":  reviewfilter.DefaultPresets(),
 	})
 }
@@ -80,9 +95,10 @@ func (s *Server) handleUpdateUserSettings(w http.ResponseWriter, r *http.Request
 		Review   *store.UserReviewSettings   `json:"review"`
 		Worktree *store.UserWorktreeSettings `json:"worktree"`
 		Models   *store.UserModelSettings    `json:"models"`
+		Chat     *store.UserChatSettings     `json:"chat"`
 	}
-	if !readJSON(w, r, &req) || (req.Review == nil && req.Worktree == nil && req.Models == nil) {
-		writeError(w, http.StatusBadRequest, "review, worktree, or models settings payload is required")
+	if !readJSON(w, r, &req) || (req.Review == nil && req.Worktree == nil && req.Models == nil && req.Chat == nil) {
+		writeError(w, http.StatusBadRequest, "review, worktree, models, or chat settings payload is required")
 		return
 	}
 
@@ -97,6 +113,11 @@ func (s *Server) handleUpdateUserSettings(w http.ResponseWriter, r *http.Request
 		return
 	}
 	modelsCfg, err := s.getUserModelSettings(r.Context(), p.User.ID)
+	if err != nil {
+		handleStoreErr(w, err)
+		return
+	}
+	chatCfg, err := s.getUserChatSettings(r.Context(), p.User.ID)
 	if err != nil {
 		handleStoreErr(w, err)
 		return
@@ -137,6 +158,17 @@ func (s *Server) handleUpdateUserSettings(w http.ResponseWriter, r *http.Request
 		}
 		auditMeta["models_providers_configured"] = len(modelsCfg.Providers)
 	}
+	if req.Chat != nil {
+		chatCfg = store.NormalizeUserChatSettings(*req.Chat)
+		if s.userSettings != nil {
+			if err := s.userSettings.PutUserChatSettings(r.Context(), p.User.ID, chatCfg); err != nil {
+				handleStoreErr(w, err)
+				return
+			}
+		}
+		auditMeta["chat_initial_scroll_position"] = chatCfg.InitialScrollPosition
+		auditMeta["chat_auto_scroll_on_stream"] = chatCfg.AutoScrollOnStream
+	}
 	if s.store != nil {
 		s.store.RecordAudit(r.Context(), p.User.ID, "user", "settings.user.update", "user_settings", p.User.ID, s.clientIP(r), auditMeta)
 	}
@@ -144,6 +176,7 @@ func (s *Server) handleUpdateUserSettings(w http.ResponseWriter, r *http.Request
 		"review":   reviewCfg,
 		"worktree": worktreeCfg,
 		"models":   modelsCfg,
+		"chat":     chatCfg,
 		"presets":  reviewfilter.DefaultPresets(),
 	})
 }

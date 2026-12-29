@@ -19,6 +19,7 @@ import {
   KeyRound,
   Lock,
   LogOut,
+  MessageSquare,
   Network,
   Plus,
   RefreshCw,
@@ -45,6 +46,7 @@ import {
   ServerSettingsResponse,
   SessionRecord,
   User,
+  UserChatSettings,
   UserModelSettings,
   UserNotificationSettings,
   UserReviewSettings,
@@ -58,12 +60,19 @@ import { ModelSettingsPanel } from '../components/ModelSettingsPanel';
 import { NotificationSettingsPanel } from '../components/NotificationSettingsPanel';
 import { ProxySettingsPanel } from '../components/ProxySettingsPanel';
 import { countActiveModelFilterProviders, useUserModelSettings } from '../utils/models';
+import {
+  defaultUserChatSettings,
+  normalizeUserChatSettings,
+  setUserChatSettingsCache,
+  useUserChatSettings,
+} from '../utils/chatSettings';
 import { evaluateFilterPreview } from '../utils/reviewFilterPreview';
 
-export type SettingsTab = 'account' | 'notifications' | 'models' | 'review' | 'worktree' | 'security' | 'mcp' | 'auth' | 'proxy' | 'system';
+export type SettingsTab = 'account' | 'chat' | 'notifications' | 'models' | 'review' | 'worktree' | 'security' | 'mcp' | 'auth' | 'proxy' | 'system';
 
 export const VALID_SETTINGS_TABS = new Set<SettingsTab>([
   'account',
+  'chat',
   'notifications',
   'models',
   'review',
@@ -164,6 +173,7 @@ export function SettingsPage({
   onModelSettingsChanged,
 }: Props) {
   const cachedModelSettings = useUserModelSettings();
+  const cachedChatSettings = useUserChatSettings();
   const activeModelFilterCount = countActiveModelFilterProviders(cachedModelSettings);
   // Account & Profile state
   const [displayName, setDisplayName] = useState(user.display_name || '');
@@ -264,6 +274,12 @@ export function SettingsPage({
   const [worktreeMsg, setWorktreeMsg] = useState('');
   const [worktreeErr, setWorktreeErr] = useState('');
 
+  // Chat display & scroll settings
+  const [chatSettings, setChatSettings] = useState<UserChatSettings>(() => defaultUserChatSettings());
+  const [chatBusy, setChatBusy] = useState(false);
+  const [chatMsg, setChatMsg] = useState('');
+  const [chatErr, setChatErr] = useState('');
+
   useEffect(() => {
     setDisplayName(user.display_name || '');
     setEmail(user.email || '');
@@ -354,6 +370,11 @@ export function SettingsPage({
           auto_delete_branch_on_remove: Boolean(res.worktree.auto_delete_branch_on_remove),
         });
       }
+      if (res.chat) {
+        const normalizedChat = normalizeUserChatSettings(res.chat);
+        setChatSettings(normalizedChat);
+        setUserChatSettingsCache(normalizedChat);
+      }
       if (Array.isArray(res.presets)) {
         setFilterPresets(res.presets);
       }
@@ -365,7 +386,7 @@ export function SettingsPage({
   }, []);
 
   useEffect(() => {
-    if (activeTab === 'review' || activeTab === 'worktree') {
+    if (activeTab === 'review' || activeTab === 'worktree' || activeTab === 'chat') {
       loadUserReviewSettings().catch(() => {});
     } else if (activeTab === 'security') {
       loadSecurityData().catch(() => {});
@@ -632,6 +653,27 @@ export function SettingsPage({
     }
   };
 
+  const handleSaveUserChatSettings = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setChatBusy(true);
+    setChatMsg('');
+    setChatErr('');
+    try {
+      const res = await apiFetch<UserSettingsResponse>('/api/v1/settings/user', {
+        method: 'PUT',
+        body: JSON.stringify({ chat: chatSettings }),
+      });
+      const saved = normalizeUserChatSettings(res.chat || chatSettings);
+      setChatSettings(saved);
+      setUserChatSettingsCache(saved);
+      setChatMsg('チャット表示設定を保存しました。');
+    } catch (err: any) {
+      setChatErr(err.message || 'チャット設定の保存に失敗しました');
+    } finally {
+      setChatBusy(false);
+    }
+  };
+
   const togglePresetCategory = (categoryId: string, enabled: boolean) => {
     setReviewSettings((prev) => {
       const cur = new Set(prev.disabled_preset_categories || []);
@@ -656,6 +698,16 @@ export function SettingsPage({
     badge?: string;
   }[] = [
     { id: 'account', label: 'アカウント', desc: 'プロフィール・パスワード', icon: UserIcon },
+    {
+      id: 'chat',
+      label: 'チャット',
+      desc: '初期スクロール位置・ストリーミング追従',
+      icon: MessageSquare,
+      badge:
+        cachedChatSettings.initial_scroll_position === 'bottom' || cachedChatSettings.auto_scroll_on_stream
+          ? 'CUSTOM'
+          : undefined,
+    },
     { id: 'notifications', label: '通知', desc: 'Web Push・通知イベント・端末管理', icon: Bell },
     {
       id: 'models',
@@ -2284,6 +2336,116 @@ VP_WORKTREE_MODE=custom VP_WORKTREE_DIR=~/worktrees vibe-planet-agent run`}
                 >
                   <Save className="w-3.5 h-3.5" />
                   <span>{worktreeBusy ? '保存中...' : 'Worktree 設定を保存'}</span>
+                </button>
+              </div>
+            </form>
+          )}
+
+          {activeTab === 'chat' && (
+            <form onSubmit={handleSaveUserChatSettings} className="space-y-5">
+              <div className="p-5 rounded-2xl bg-slate-900/60 border border-slate-800 space-y-5">
+                <div className="flex items-start justify-between gap-3">
+                  <div>
+                    <h2 className="text-sm font-semibold text-white flex items-center gap-2">
+                      <MessageSquare className="w-4 h-4 text-indigo-400" />
+                      チャット表示・スクロール設定
+                    </h2>
+                    <p className="text-xs text-slate-400 mt-1">
+                      会話を開いたときの初期スクロール位置や、AI の応答生成中（ストリーミング中）の自動スクロール挙動を設定します。
+                    </p>
+                  </div>
+                </div>
+
+                {chatMsg && (
+                  <div className="p-3 rounded-lg bg-emerald-500/10 border border-emerald-500/35 text-xs text-emerald-200 flex items-center gap-2">
+                    <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-400" />
+                    <span>{chatMsg}</span>
+                  </div>
+                )}
+                {chatErr && (
+                  <div className="p-3 rounded-lg bg-rose-500/10 border border-rose-500/35 text-xs text-rose-200 flex items-center gap-2">
+                    <AlertTriangle className="w-4 h-4 shrink-0 text-rose-400" />
+                    <span>{chatErr}</span>
+                  </div>
+                )}
+
+                <fieldset className="space-y-2.5">
+                  <legend className="text-xs font-medium text-slate-200">
+                    会話を開いたときの初期スクロール位置
+                  </legend>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    <label
+                      className={`flex items-start gap-3 p-3 rounded-xl border cursor-pointer transition ${
+                        chatSettings.initial_scroll_position === 'latest_ai_top'
+                          ? 'bg-indigo-600/15 border-indigo-500/60 text-white'
+                          : 'bg-slate-950/60 border-slate-800 text-slate-300 hover:border-slate-700'
+                      }`}
+                    >
+                      <input
+                        type="radio"
+                        name="chat_initial_scroll_position"
+                        value="latest_ai_top"
+                        data-testid="chat-initial-scroll-latest-ai-top"
+                        checked={chatSettings.initial_scroll_position === 'latest_ai_top'}
+                        onChange={() =>
+                          setChatSettings((prev) => ({ ...prev, initial_scroll_position: 'latest_ai_top' }))
+                        }
+                        className="mt-0.5 accent-indigo-500 shrink-0"
+                      />
+                      <div className="min-w-0">
+                        <div className="text-xs font-medium">最新の AI 応答の先頭（推奨）</div>
+                        <div className="text-[11px] text-slate-400 mt-0.5">
+                          最後の AI メッセージの書き出し位置に合わせて表示します。長い返答でも最初から読み始められます。
+                        </div>
+                      </div>
+                    </label>
+
+                    <label
+                      className={`flex items-start gap-3 p-3 rounded-xl border cursor-pointer transition ${
+                        chatSettings.initial_scroll_position === 'bottom'
+                          ? 'bg-indigo-600/15 border-indigo-500/60 text-white'
+                          : 'bg-slate-950/60 border-slate-800 text-slate-300 hover:border-slate-700'
+                      }`}
+                    >
+                      <input
+                        type="radio"
+                        name="chat_initial_scroll_position"
+                        value="bottom"
+                        data-testid="chat-initial-scroll-bottom"
+                        checked={chatSettings.initial_scroll_position === 'bottom'}
+                        onChange={() =>
+                          setChatSettings((prev) => ({ ...prev, initial_scroll_position: 'bottom' }))
+                        }
+                        className="mt-0.5 accent-indigo-500 shrink-0"
+                      />
+                      <div className="min-w-0">
+                        <div className="text-xs font-medium">会話の末尾</div>
+                        <div className="text-[11px] text-slate-400 mt-0.5">
+                          会話を開いたとき、常にタイムラインの一番下（最新出力の末尾）までスクロールします。
+                        </div>
+                      </div>
+                    </label>
+                  </div>
+                </fieldset>
+
+                <Toggle
+                  checked={chatSettings.auto_scroll_on_stream}
+                  onChange={(next) => setChatSettings((prev) => ({ ...prev, auto_scroll_on_stream: next }))}
+                  disabled={reviewLoading || chatBusy}
+                  label="応答生成中（ストリーミング中）に末尾へ自動スクロール"
+                  description="オフの場合、AI が応答を生成・追記している間もスクロール位置を自動で動かしません。オンにすると最下部付近で自動追従します。"
+                />
+              </div>
+
+              <div className="flex justify-end">
+                <button
+                  type="submit"
+                  data-testid="chat-settings-save"
+                  disabled={reviewLoading || chatBusy}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white text-xs font-medium transition shadow-sm"
+                >
+                  <Save className="w-3.5 h-3.5" />
+                  <span>{chatBusy ? '保存中...' : 'チャット設定を保存'}</span>
                 </button>
               </div>
             </form>

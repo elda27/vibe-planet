@@ -21,6 +21,8 @@ import {
   Wrench,
   XCircle,
 } from 'lucide-react';
+import { ChatInitialScrollPosition } from '../api/client';
+import { useUserChatSettingsState } from '../utils/chatSettings';
 import { isProviderAuthErrorText, providerDisplayName, supportsProviderLogin } from '../utils/providerAuth';
 import { ScrollDirection, ScrollDirectionTracker } from '../utils/scrollDirection';
 import { MarkdownContent } from './MarkdownContent';
@@ -49,8 +51,11 @@ export interface ElicitationQuestion {
 
 interface Props {
   events: TimelineItem[];
+  conversationKey?: string;
   provider?: string;
   isRunning?: boolean;
+  initialScrollPosition?: ChatInitialScrollPosition;
+  autoScrollOnStream?: boolean;
   onStop?: () => void;
   onRespondPermission?: (
     requestId: string,
@@ -81,10 +86,16 @@ type RenderBlock =
 const ACTIVITY_KINDS = new Set(['thinking', 'tool_call', 'tool_result', 'system']);
 
 const WORKSPACE_ACTIONS_FENCE_RE = /```\s*(?:vp-workspace-actions|vp-actions)\s*\r?\n[\s\S]*?\r?\n```/g;
+const WORKSPACE_ACTIONS_FENCE_TEST_RE = /```\s*(?:vp-workspace-actions|vp-actions)\s*\r?\n[\s\S]*?\r?\n```/;
 
 function stripWorkspaceActionsBlock(text?: string): string {
   if (!text) return '';
   return text.replace(WORKSPACE_ACTIONS_FENCE_RE, '').trim();
+}
+
+function isHiddenWorkspaceActionsOnlyMessage(text?: string): boolean {
+  if (!text) return false;
+  return !stripWorkspaceActionsBlock(text) && WORKSPACE_ACTIONS_FENCE_TEST_RE.test(text);
 }
 
 function formatClock(ts?: string): string {
@@ -454,8 +465,11 @@ function ElicitationQuestionCard({
 
 export function ChatTimeline({
   events,
+  conversationKey,
   provider,
   isRunning,
+  initialScrollPosition,
+  autoScrollOnStream,
   onRespondPermission,
   onRequestLogin,
   onQueueFailedPrompt,
@@ -463,10 +477,19 @@ export function ChatTimeline({
   onScrollDirection,
   emptyMessage,
 }: Props) {
+  const { settings: userChatSettings, loaded: chatSettingsLoaded } = useUserChatSettingsState();
+  const resolvedInitialPos = initialScrollPosition ?? userChatSettings.initial_scroll_position;
+  const resolvedAutoScroll = autoScrollOnStream ?? userChatSettings.auto_scroll_on_stream;
+
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const latestAssistantRef = useRef<HTMLDivElement | null>(null);
   const scrollTrackerRef = useRef<ScrollDirectionTracker>(new ScrollDirectionTracker());
   const userScrollingRef = useRef(false);
+  const userScrolledRef = useRef(false);
   const isNearBottomRef = useRef(true);
+  const initialScrollDoneRef = useRef(false);
+  const appliedSettingsLoadedRef = useRef(chatSettingsLoaded);
+  const prevConversationKeyRef = useRef<string | undefined>(conversationKey);
   const prevEventsLenRef = useRef(0);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
@@ -541,25 +564,84 @@ export function ChatTimeline({
     return out;
   }, [events, answeredPermIds]);
 
+  const latestAssistantKey = useMemo(() => {
+    for (let i = blocks.length - 1; i >= 0; i--) {
+      const b = blocks[i];
+      if (b.type === 'message' && b.entry.kind === 'assistant_message') {
+        if (!isHiddenWorkspaceActionsOnlyMessage(b.entry.text)) {
+          return b.entry.key;
+        }
+      }
+    }
+    return null;
+  }, [blocks]);
+
   useLayoutEffect(() => {
     const prevLen = prevEventsLenRef.current;
     prevEventsLenRef.current = events.length;
-    // Reset stick-to-bottom when switching to another conversation or clearing timeline
-    if (events.length < prevLen) {
+
+    const conversationChanged =
+      conversationKey !== undefined
+        ? conversationKey !== prevConversationKeyRef.current
+        : events.length < prevLen;
+    if (conversationChanged) {
+      prevConversationKeyRef.current = conversationKey;
+      initialScrollDoneRef.current = false;
+      userScrolledRef.current = false;
       isNearBottomRef.current = true;
       scrollTrackerRef.current.reset();
     }
+
+    // If user settings finish loading after initial render and the user has not
+    // scrolled manually yet, re-apply the initial scroll position with their preference.
+    if (chatSettingsLoaded && !appliedSettingsLoadedRef.current) {
+      appliedSettingsLoadedRef.current = true;
+      if (!userScrolledRef.current) {
+        initialScrollDoneRef.current = false;
+      }
+    }
+
     const el = scrollRef.current;
-    if (el && isNearBottomRef.current) {
+    if (!el) return;
+
+    if (!initialScrollDoneRef.current) {
+      if (blocks.length === 0) return;
+      if (resolvedInitialPos === 'latest_ai_top' && latestAssistantRef.current) {
+        const containerRect = el.getBoundingClientRect();
+        const targetRect = latestAssistantRef.current.getBoundingClientRect();
+        const paddingTop = parseFloat(window.getComputedStyle(el).paddingTop) || 0;
+        const nextTop = Math.max(0, el.scrollTop + (targetRect.top - containerRect.top) - paddingTop);
+        el.scrollTop = nextTop;
+      } else {
+        el.scrollTop = el.scrollHeight;
+      }
+      initialScrollDoneRef.current = true;
+      const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+      isNearBottomRef.current = distanceFromBottom < 120;
+      scrollTrackerRef.current.sync(el);
+      return;
+    }
+
+    if (resolvedAutoScroll && isNearBottomRef.current) {
       // Follow the reply in this pane before paint. A smooth scroll can still be
       // in flight when the next chunk arrives and look like a manual scroll.
       el.scrollTop = el.scrollHeight;
-      scrollTrackerRef.current.sync(el);
     }
-  }, [events, isRunning]);
+    scrollTrackerRef.current.sync(el);
+  }, [
+    conversationKey,
+    events,
+    blocks.length,
+    latestAssistantKey,
+    isRunning,
+    resolvedInitialPos,
+    resolvedAutoScroll,
+    chatSettingsLoaded,
+  ]);
 
   const beginUserScroll = () => {
     userScrollingRef.current = true;
+    userScrolledRef.current = true;
   };
 
   const handleScroll = () => {
@@ -598,6 +680,7 @@ export function ChatTimeline({
   return (
     <div
       ref={scrollRef}
+      data-testid="chat-timeline-scroll"
       onWheel={beginUserScroll}
       onTouchMove={beginUserScroll}
       onPointerDown={beginUserScroll}
@@ -671,11 +754,12 @@ export function ChatTimeline({
           }
 
           if (item.kind === 'assistant_message') {
-            const cleanedText = stripWorkspaceActionsBlock(item.text);
-            if (!cleanedText && item.text && WORKSPACE_ACTIONS_FENCE_RE.test(item.text)) {
+            if (isHiddenWorkspaceActionsOnlyMessage(item.text)) {
               return null;
             }
+            const cleanedText = stripWorkspaceActionsBlock(item.text);
             const displayText = cleanedText || item.text || '';
+            const isLatestAssistant = item.key === latestAssistantKey;
             const hasExplicitAuth = blocks.some(
               (b) => b.type === 'message' && b.entry.kind === 'auth_required'
             );
@@ -686,7 +770,12 @@ export function ChatTimeline({
               isProviderAuthErrorText(provider, displayText);
 
             return (
-              <div key={item.key} className="space-y-2">
+              <div
+                key={item.key}
+                ref={isLatestAssistant ? latestAssistantRef : undefined}
+                data-latest-assistant={isLatestAssistant ? 'true' : undefined}
+                className="space-y-2"
+              >
                 <div className="flex items-start gap-2 sm:gap-2.5 group min-w-0">
                   <div className="hidden sm:flex w-7 h-7 rounded-full bg-slate-800 border border-slate-700 items-center justify-center text-emerald-400 shrink-0 mt-0.5">
                     <Bot className="w-3.5 h-3.5" />

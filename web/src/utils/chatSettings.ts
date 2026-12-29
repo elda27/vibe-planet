@@ -1,3 +1,11 @@
+import { useEffect, useSyncExternalStore } from 'react';
+import {
+  ChatInitialScrollPosition,
+  UserChatSettings,
+  UserSettingsResponse,
+  apiFetch,
+} from '../api/client';
+
 export const LAST_CHAT_SETTINGS_STORAGE_KEY = 'vp_chat_last_settings';
 
 export interface PermissionModeOption {
@@ -113,4 +121,135 @@ export function saveLastChatSettings(settings: LastChatSettings): LastChatSettin
     }
   }
   return normalized;
+}
+
+// ============================================================================
+// User Chat Display & Scroll Settings (synced via /api/v1/settings/user)
+// ============================================================================
+
+export function defaultUserChatSettings(): UserChatSettings {
+  return {
+    initial_scroll_position: 'latest_ai_top',
+    auto_scroll_on_stream: false,
+  };
+}
+
+export function normalizeUserChatSettings(raw?: Partial<UserChatSettings> | null): UserChatSettings {
+  const def = defaultUserChatSettings();
+  if (!raw || typeof raw !== 'object') return def;
+  const pos: ChatInitialScrollPosition =
+    raw.initial_scroll_position === 'bottom' ? 'bottom' : 'latest_ai_top';
+  return {
+    initial_scroll_position: pos,
+    auto_scroll_on_stream: Boolean(raw.auto_scroll_on_stream),
+  };
+}
+
+export interface UserChatSettingsState {
+  settings: UserChatSettings;
+  loaded: boolean;
+}
+
+let currentUserChatSettingsState: UserChatSettingsState = {
+  settings: defaultUserChatSettings(),
+  loaded: false,
+};
+let inFlightChatSettingsFetch: Promise<UserChatSettings> | null = null;
+const chatSettingsListeners = new Set<() => void>();
+
+function emitUserChatSettings() {
+  for (const fn of chatSettingsListeners) {
+    try {
+      fn();
+    } catch {
+      // ignore listener errors
+    }
+  }
+}
+
+export function subscribeUserChatSettings(listener: () => void): () => void {
+  chatSettingsListeners.add(listener);
+  return () => {
+    chatSettingsListeners.delete(listener);
+  };
+}
+
+export function getUserChatSettingsStateSnapshot(): UserChatSettingsState {
+  return currentUserChatSettingsState;
+}
+
+export function getUserChatSettingsSnapshot(): UserChatSettings {
+  return currentUserChatSettingsState.settings;
+}
+
+export function setUserChatSettingsCache(next?: Partial<UserChatSettings> | null): void {
+  currentUserChatSettingsState = {
+    settings: normalizeUserChatSettings(next),
+    loaded: true,
+  };
+  emitUserChatSettings();
+}
+
+export function resetUserChatSettingsCache(): void {
+  currentUserChatSettingsState = {
+    settings: defaultUserChatSettings(),
+    loaded: false,
+  };
+  inFlightChatSettingsFetch = null;
+  emitUserChatSettings();
+}
+
+export async function refreshUserChatSettings(): Promise<UserChatSettings> {
+  if (inFlightChatSettingsFetch) {
+    return inFlightChatSettingsFetch;
+  }
+  inFlightChatSettingsFetch = apiFetch<UserSettingsResponse>('/api/v1/settings/user')
+    .then((res) => {
+      const normalized = normalizeUserChatSettings(res?.chat);
+      currentUserChatSettingsState = {
+        settings: normalized,
+        loaded: true,
+      };
+      emitUserChatSettings();
+      return normalized;
+    })
+    .catch(() => {
+      currentUserChatSettingsState = {
+        settings: currentUserChatSettingsState.settings,
+        loaded: true,
+      };
+      emitUserChatSettings();
+      return currentUserChatSettingsState.settings;
+    })
+    .finally(() => {
+      inFlightChatSettingsFetch = null;
+    });
+  return inFlightChatSettingsFetch;
+}
+
+export function ensureUserChatSettingsLoaded(): Promise<UserChatSettings> {
+  if (currentUserChatSettingsState.loaded) {
+    return Promise.resolve(currentUserChatSettingsState.settings);
+  }
+  return refreshUserChatSettings();
+}
+
+export function useUserChatSettingsState(): UserChatSettingsState {
+  const snapshot = useSyncExternalStore(
+    subscribeUserChatSettings,
+    getUserChatSettingsStateSnapshot,
+    getUserChatSettingsStateSnapshot
+  );
+
+  useEffect(() => {
+    if (!currentUserChatSettingsState.loaded) {
+      ensureUserChatSettingsLoaded().catch(() => {});
+    }
+  }, []);
+
+  return snapshot;
+}
+
+export function useUserChatSettings(): UserChatSettings {
+  return useUserChatSettingsState().settings;
 }

@@ -312,6 +312,17 @@ test.describe('Conversation title stability on send', () => {
   test('following a long reply keeps the app bar visible and the newest text in view', async ({ page }) => {
     await page.setViewportSize({ width: 390, height: 700 });
     const { session, emit } = await setupRoutes(page, 4);
+    await page.route('**/api/v1/settings/user', (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          models: { providers: {} },
+          chat: { initial_scroll_position: 'bottom', auto_scroll_on_stream: true },
+          presets: [],
+        }),
+      })
+    );
     let acknowledge: () => void;
     const pending = new Promise<void>((resolve) => { acknowledge = resolve; });
     await page.route('**/api/v1/sessions/*/prompt', async (route) => {

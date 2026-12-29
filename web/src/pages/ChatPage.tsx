@@ -5081,6 +5081,7 @@ export function ChatPage({
                 </div>
               ) : (
                 <ChatTimeline
+                  conversationKey={`managed:${activeManagedSession.id}`}
                   events={managedEvents as TimelineItem[]}
                   provider={activeManagedSession.provider}
                   isRunning={isActiveRunning}
@@ -5265,6 +5266,7 @@ export function ChatPage({
               </div>
             ) : (
               <ChatTimeline
+                conversationKey={`local:${selection.agentId}:${selection.id}`}
                 events={localCombinedEvents}
                 provider={localDetail?.provider}
                 isRunning={isActiveRunning}

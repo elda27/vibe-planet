@@ -360,6 +360,33 @@ export type TaskStatus = BuiltinTaskStatus | (string & {});
 export type AgentAutomationStatus = '' | 'idle' | 'running' | 'waiting_permission' | 'completed' | 'failed' | 'cancelled';
 export type TaskPriority = 'low' | 'medium' | 'high' | 'urgent';
 
+export interface TaskDecisionOption {
+  id: string;
+  label: string;
+  description?: string;
+  command?: string;
+  recommended?: boolean;
+}
+
+export interface TaskDecisionQuestion {
+  id: string;
+  title: string;
+  context?: string;
+  options: TaskDecisionOption[];
+}
+
+export interface TaskDecisionBrief {
+  summary?: string;
+  side_effects?: string;
+  backup_plan?: string;
+  proposed_action?: string;
+  stop_reason?: string;
+  detected_env?: 'prod' | 'staging' | 'dev' | 'unknown' | string;
+  env_evidence?: string;
+  checks_completed?: string[];
+  questions?: TaskDecisionQuestion[];
+}
+
 export interface Task {
   id: string;
   project_id: string;
@@ -383,6 +410,10 @@ export interface Task {
   parent_issue_number?: number;
   parent_issue_title?: string;
   parent_issue_url?: string;
+  playbook_id?: string;
+  playbook_step_id?: string;
+  playbook_gate_state?: '' | 'auto_running' | 'waiting_approval' | 'completed' | 'needs_attention' | string;
+  decision_brief?: TaskDecisionBrief;
   created_at: string;
   updated_at: string;
 }
@@ -569,6 +600,60 @@ export interface WorkspaceChatResponse {
   workspace: KanbanWorkspace;
 }
 
+export type KanbanPlaybookGateMode = 'auto' | 'gate_if' | 'human';
+
+export interface KanbanPlaybookStep {
+  id: string;
+  name: string;
+  description?: string;
+  phase?: string;
+  prompt?: string;
+  required_checks?: string[];
+  gate_mode: KanbanPlaybookGateMode | string;
+  gate_cel?: string;
+  auto_approve_patterns?: string[];
+  target_status?: string;
+}
+
+export interface KanbanPlaybookApprovalStat {
+  step_id: string;
+  condition_cel: string;
+  approved_count: number;
+  last_approved_at?: string;
+}
+
+export interface KanbanPlaybook {
+  id: string;
+  name: string;
+  description?: string;
+  template_id?: string;
+  match_cel?: string;
+  enabled: boolean;
+  is_default?: boolean;
+  steps: KanbanPlaybookStep[];
+  approval_count?: number;
+  auto_pass_count?: number;
+  approval_history?: KanbanPlaybookApprovalStat[];
+}
+
+export interface PlaybookPromotionSuggestion {
+  playbook_id: string;
+  playbook_name: string;
+  step_id: string;
+  step_name: string;
+  condition_cel: string;
+  approved_count: number;
+  summary: string;
+}
+
+export interface BatchApprovePlaybookResponse {
+  approved_count: number;
+  updated_tasks: Task[];
+  workspace: KanbanWorkspace;
+  learned_rules: string[];
+  suggestions?: PlaybookPromotionSuggestion[];
+}
+
 export interface KanbanWorkspace {
   id: string;
   project_id?: string;
@@ -587,6 +672,8 @@ export interface KanbanWorkspace {
   sync_state?: KanbanWorkspaceSyncState;
   schedules?: KanbanScheduleTask[];
   schedules_seeded?: boolean;
+  playbooks?: KanbanPlaybook[];
+  playbooks_seeded?: boolean;
   allowed_models?: KanbanWorkspaceModelChoice[];
   chat_session_id?: string;
   position: number;
@@ -881,10 +968,18 @@ export interface UserModelSettings {
   providers: Record<string, ProviderModelFilter>;
 }
 
+export type ChatInitialScrollPosition = 'latest_ai_top' | 'bottom';
+
+export interface UserChatSettings {
+  initial_scroll_position: ChatInitialScrollPosition;
+  auto_scroll_on_stream: boolean;
+}
+
 export interface UserSettingsResponse {
   review: UserReviewSettings;
   worktree?: UserWorktreeSettings;
   models?: UserModelSettings;
+  chat?: UserChatSettings;
   presets: FilterPresetCategory[];
 }
 
