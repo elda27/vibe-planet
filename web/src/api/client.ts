@@ -221,6 +221,7 @@ export interface Workspace {
 export interface AgentSession {
   id: string;
   workspace_id?: string;
+  project_id?: string;
   kanban_workspace_id?: string;
   session_role?: string;
   agent_id: string;

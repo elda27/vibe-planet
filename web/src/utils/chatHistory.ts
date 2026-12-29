@@ -41,6 +41,21 @@ export function isAbsoluteDirPath(p: string): boolean {
   return p.startsWith('/') || /^[A-Za-z]:\//.test(p);
 }
 
+/**
+ * Picks the first valid absolute directory path from candidate values.
+ * Ignores non-absolute fallback labels (e.g. "antigravity-cli", "gemini/hash", "-home-user-repo")
+ * so they never shadow a real working directory path.
+ */
+export function resolveEffectiveWorkDir(...candidates: Array<string | undefined>): string {
+  for (const raw of candidates) {
+    const norm = normalizeDirPath(raw);
+    if (norm && isAbsoluteDirPath(norm)) {
+      return norm;
+    }
+  }
+  return '';
+}
+
 export function pathBasename(p: string): string {
   const norm = normalizeDirPath(p);
   if (!norm) return '';
@@ -82,15 +97,17 @@ export function resolveConversationProject(params: {
   projects: Project[];
   projectMap: Map<string, Project>;
   agentId?: string;
+  projectId?: string;
   workspace?: Workspace;
   task?: Task;
   workDir?: string;
 }): ResolvedConversationProject {
-  const { projects, projectMap, agentId, workspace, task, workDir } = params;
+  const { projects, projectMap, agentId, projectId, workspace, task, workDir } = params;
   const normWork = normalizeDirPath(workDir);
 
-  // 1. Explicit link via Workspace or Task
+  // 1. Explicit link via Session project_id, Workspace, or Task
   const linkedProject =
+    (projectId ? projectMap.get(projectId) : undefined) ||
     (workspace?.project_id ? projectMap.get(workspace.project_id) : undefined) ||
     (task?.project_id ? projectMap.get(task.project_id) : undefined);
 

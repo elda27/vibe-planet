@@ -14,6 +14,7 @@ type AgentSession struct {
 	ID                string    `json:"id"`
 	OwnerUserID       string    `json:"owner_user_id"`
 	WorkspaceID       string    `json:"workspace_id,omitempty"`
+	ProjectID         string    `json:"project_id,omitempty"`
 	KanbanWorkspaceID string    `json:"kanban_workspace_id,omitempty"`
 	SessionRole       string    `json:"session_role,omitempty"`
 	AgentID           string    `json:"agent_id"`
@@ -31,11 +32,11 @@ type AgentSession struct {
 	UpdatedAt         time.Time `json:"updated_at"`
 }
 
-const agentSessionSelectCols = `id, owner_user_id, COALESCE(workspace_id, ''), kanban_workspace_id, session_role, agent_id, task_id, work_dir, external_session_id, permission_mode, provider, model, reasoning_effort, title, status, prompt, created_at, updated_at`
+const agentSessionSelectCols = `id, owner_user_id, COALESCE(workspace_id, ''), project_id, kanban_workspace_id, session_role, agent_id, task_id, work_dir, external_session_id, permission_mode, provider, model, reasoning_effort, title, status, prompt, created_at, updated_at`
 
 func scanAgentSession(row pgx.Row, as *AgentSession) error {
 	return row.Scan(
-		&as.ID, &as.OwnerUserID, &as.WorkspaceID, &as.KanbanWorkspaceID, &as.SessionRole,
+		&as.ID, &as.OwnerUserID, &as.WorkspaceID, &as.ProjectID, &as.KanbanWorkspaceID, &as.SessionRole,
 		&as.AgentID, &as.TaskID, &as.WorkDir, &as.ExternalSessionID, &as.PermissionMode,
 		&as.Provider, &as.Model, &as.ReasoningEffort, &as.Title, &as.Status, &as.Prompt,
 		&as.CreatedAt, &as.UpdatedAt,
@@ -68,11 +69,16 @@ func (s *Store) CreateAgentSession(ctx context.Context, userID string, sess Agen
 				return err
 			}
 		}
+		if sess.ProjectID != "" {
+			if err := ensureOwnedProject(ctx, tx, sess.ProjectID, userID); err != nil {
+				return err
+			}
+		}
 		return tx.QueryRow(ctx, `
-			INSERT INTO agent_sessions (id, owner_user_id, workspace_id, kanban_workspace_id, session_role, agent_id, task_id, work_dir, external_session_id, permission_mode, provider, model, reasoning_effort, title, status, prompt)
-			VALUES ($1, $2, NULLIF($3, ''), $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+			INSERT INTO agent_sessions (id, owner_user_id, workspace_id, project_id, kanban_workspace_id, session_role, agent_id, task_id, work_dir, external_session_id, permission_mode, provider, model, reasoning_effort, title, status, prompt)
+			VALUES ($1, $2, NULLIF($3, ''), $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
 			RETURNING created_at, updated_at
-		`, sess.ID, userID, sess.WorkspaceID, sess.KanbanWorkspaceID, sess.SessionRole, sess.AgentID, sess.TaskID, sess.WorkDir, sess.ExternalSessionID, sess.PermissionMode, sess.Provider, sess.Model, sess.ReasoningEffort, sess.Title, sess.Status, sess.Prompt).
+		`, sess.ID, userID, sess.WorkspaceID, sess.ProjectID, sess.KanbanWorkspaceID, sess.SessionRole, sess.AgentID, sess.TaskID, sess.WorkDir, sess.ExternalSessionID, sess.PermissionMode, sess.Provider, sess.Model, sess.ReasoningEffort, sess.Title, sess.Status, sess.Prompt).
 			Scan(&sess.CreatedAt, &sess.UpdatedAt)
 	})
 	return sess, err
@@ -216,6 +222,28 @@ func (s *Store) UpdateAgentSessionExternalID(ctx context.Context, userID, sessio
 			WHERE id = $1 AND owner_user_id = $2
 			RETURNING `+agentSessionSelectCols+`
 		`, sessionID, userID, externalSessionID), &as)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrNotFound
+		}
+		return err
+	})
+	return as, err
+}
+
+func (s *Store) UpdateAgentSessionProject(ctx context.Context, userID, sessionID, projectID string) (AgentSession, error) {
+	var as AgentSession
+	err := s.WithUserTx(ctx, userID, func(tx pgx.Tx) error {
+		if projectID != "" {
+			if err := ensureOwnedProject(ctx, tx, projectID, userID); err != nil {
+				return err
+			}
+		}
+		err := scanAgentSession(tx.QueryRow(ctx, `
+			UPDATE agent_sessions
+			SET project_id = $3, updated_at = NOW()
+			WHERE id = $1 AND owner_user_id = $2
+			RETURNING `+agentSessionSelectCols+`
+		`, sessionID, userID, projectID), &as)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrNotFound
 		}

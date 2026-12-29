@@ -6,7 +6,7 @@ import {
   Project,
   Workspace,
 } from '../api/client';
-import { resolveConversationProject, shortDirPath } from './chatHistory';
+import { resolveConversationProject, resolveEffectiveWorkDir, shortDirPath } from './chatHistory';
 
 export interface ChatShellTarget {
   kind: 'agent' | 'workspace';
@@ -88,11 +88,12 @@ export function resolveManagedSessionShellTarget({
   projectMap: Map<string, Project>;
 }): ChatShellTarget | null {
   if (!session) return null;
-  const workDir = normalizeShellWorkDir(workspace?.worktree_path || session.work_dir || '');
+  const workDir = normalizeShellWorkDir(resolveEffectiveWorkDir(workspace?.worktree_path, session.work_dir));
   const resolved = resolveConversationProject({
     projects,
     projectMap,
     agentId: session.agent_id,
+    projectId: session.project_id,
     workspace: workspace || undefined,
     workDir,
   });
@@ -126,22 +127,30 @@ export function resolveManagedSessionShellTarget({
 export function resolveLocalSessionShellTarget({
   agentId,
   localDetail,
+  linkedSession,
+  linkedWorkspace,
   agent,
   projects,
   projectMap,
 }: {
   agentId: string;
   localDetail: LocalHistorySession | null;
+  linkedSession?: AgentSession | null;
+  linkedWorkspace?: Workspace | null;
   agent: Agent | null;
   projects: Project[];
   projectMap: Map<string, Project>;
 }): ChatShellTarget | null {
   if (!agentId) return null;
-  const workDir = normalizeShellWorkDir(localDetail?.cwd || '');
+  const workDir = normalizeShellWorkDir(
+    resolveEffectiveWorkDir(localDetail?.cwd, linkedSession?.work_dir, linkedWorkspace?.worktree_path)
+  );
   const resolved = resolveConversationProject({
     projects,
     projectMap,
     agentId,
+    projectId: linkedSession?.project_id,
+    workspace: linkedWorkspace || undefined,
     workDir,
   });
   const projectName = resolved.isRegistered ? resolved.projectName : undefined;

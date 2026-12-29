@@ -331,6 +331,26 @@ func buildWorkspaceChatPrompt(
 		}
 	}
 
+	if len(kw.Playbooks) > 0 {
+		b.WriteString("\n現在設定済みの Playbook（自動化ワークフローと承認ゲート定義）:\n")
+		for _, pb := range kw.Playbooks {
+			if !pb.Enabled {
+				continue
+			}
+			fmt.Fprintf(&b, "- Playbook %q (id=%s, match=%q):\n", pb.Name, pb.ID, pb.MatchCEL)
+			for i, st := range pb.Steps {
+				gateInfo := st.GateMode
+				if st.GateMode == "gate_if" && st.GateCEL != "" {
+					gateInfo += "(" + st.GateCEL + ")"
+				}
+				if len(st.AutoApprovePatterns) > 0 {
+					gateInfo += " [学習済み自動通過: " + strings.Join(st.AutoApprovePatterns, " | ") + "]"
+				}
+				fmt.Fprintf(&b, "  %d. %s (id=%s, gate=%s)\n", i+1, st.Name, st.ID, gateInfo)
+			}
+		}
+	}
+
 	hasHooks := false
 	for _, col := range kw.Columns {
 		for _, h := range col.Hooks {
@@ -1306,6 +1326,7 @@ func (s *Server) launchAutonomousWorkspaceRun(
 	openTasks := s.listWorkspaceOpenKanbanTasks(ctx, userID, kw, matched, focusProjectID)
 	fullPrompt := appendAutonomousKanbanHint(spec.Prompt, kw, proj, matched, openTasks)
 	sess, serr := s.startAgentSessionEx(ctx, userID, agentSessionStartOpts{
+		ProjectID:         focusProjectID,
 		AgentID:           targetAgent.ID,
 		KanbanWorkspaceID: kw.ID,
 		SessionRole:       "workspace_auto",
@@ -1920,7 +1941,12 @@ func (s *Server) launchWorkspaceChatSession(
 		workDir = selectVerifiedWorkspaceWorkDir(targetAgent, primaryProj, matchedProjects, probe)
 	}
 	title := fmt.Sprintf("[Workspace] %s", kw.Name)
+	primaryProjectID := ""
+	if primaryProj != nil {
+		primaryProjectID = primaryProj.ID
+	}
 	return s.startAgentSessionEx(ctx, userID, agentSessionStartOpts{
+		ProjectID:         primaryProjectID,
 		AgentID:           targetAgent.ID,
 		KanbanWorkspaceID: kw.ID,
 		SessionRole:       "workspace_chat",

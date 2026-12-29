@@ -198,6 +198,66 @@ func TestLocalHistoryDiscoveryAndParsing(t *testing.T) {
 	}
 }
 
+func TestLocalHistoryDoesNotFabricateRelativeCWD(t *testing.T) {
+	home := t.TempDir()
+
+	// 1. Antigravity (agy) without agyhub_summaries_proto.pb (no real CWD metadata)
+	agyLogsDir := filepath.Join(home, ".gemini", "antigravity-cli", "brain", "conv-no-cwd", ".system_generated", "logs")
+	if err := os.MkdirAll(agyLogsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	agyData := `{"step_index":0,"type":"USER_INPUT","created_at":"2026-12-10T13:00:00Z","content":"<USER_REQUEST>\nHello agy\n</USER_REQUEST>"}` + "\n"
+	if err := os.WriteFile(filepath.Join(agyLogsDir, "transcript.jsonl"), []byte(agyData), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Claude Code without cwd field in JSONL
+	claudeDir := filepath.Join(home, ".claude", "projects", "-home-dev-nocwd")
+	if err := os.MkdirAll(claudeDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	claudeData := `{"type":"user","sessionId":"claude-no-cwd","timestamp":"2026-12-10T12:00:00Z","message":{"role":"user","content":"Hello claude"}}` + "\n"
+	if err := os.WriteFile(filepath.Join(claudeDir, "claude-no-cwd.jsonl"), []byte(claudeData), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. Gemini CLI (hash directory only, no real filesystem path)
+	geminiDir := filepath.Join(home, ".gemini", "tmp", "hashonly999", "chats")
+	if err := os.MkdirAll(geminiDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	geminiData := `{"sessionId":"gem-no-cwd","startTime":"2026-12-10T11:00:00Z","lastUpdated":"2026-12-10T11:01:00Z","messages":[{"type":"user","timestamp":"2026-12-10T11:00:00Z","content":"Hello gemini"}]}`
+	if err := os.WriteFile(filepath.Join(geminiDir, "session-2026-12-10-001.json"), []byte(geminiData), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	sessions, err := listLocalHistoryFromHome(home, hub.ListLocalHistoryParams{Limit: 20})
+	if err != nil {
+		t.Fatalf("listLocalHistoryFromHome failed: %v", err)
+	}
+	byProvider := map[string]hub.LocalHistorySession{}
+	for _, s := range sessions {
+		byProvider[s.Provider] = s
+	}
+
+	for _, prov := range []string{"agy", "claude", "gemini"} {
+		sess, ok := byProvider[prov]
+		if !ok {
+			t.Fatalf("missing %s session in local history: %+v", prov, sessions)
+		}
+		if sess.CWD != "" {
+			t.Fatalf("%s session without real CWD metadata must return empty CWD, got %q", prov, sess.CWD)
+		}
+		detail, err := getLocalHistoryFromHome(home, hub.GetLocalHistoryParams{SessionID: sess.ID})
+		if err != nil {
+			t.Fatalf("get detail for %s: %v", prov, err)
+		}
+		if detail.Session.CWD != "" {
+			t.Fatalf("%s detail without real CWD metadata must return empty CWD, got %q", prov, detail.Session.CWD)
+		}
+	}
+}
+
 func TestBuildProviderCommandResume(t *testing.T) {
 	bin, args, _ := buildProviderCommand("agy", "", "", "follow up", "conv-agy-01", "auto")
 	if bin != "agy" || len(args) != 6 || args[0] != "--resume" || args[1] != "conv-agy-01" || args[2] != "--mode" || args[3] != "auto" || args[4] != "-p" || args[5] != "follow up" {

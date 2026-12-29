@@ -175,6 +175,7 @@ CREATE TABLE IF NOT EXISTS agent_sessions (
     id              TEXT PRIMARY KEY,
     owner_user_id   TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     workspace_id        TEXT REFERENCES workspaces(id) ON DELETE CASCADE,
+    project_id          TEXT NOT NULL DEFAULT '',
     agent_id            TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
     task_id             TEXT NOT NULL DEFAULT '',
     work_dir            TEXT NOT NULL DEFAULT '',
@@ -319,9 +320,13 @@ ALTER TABLE agent_sessions ADD COLUMN IF NOT EXISTS permission_mode TEXT NOT NUL
 ALTER TABLE agent_sessions ADD COLUMN IF NOT EXISTS reasoning_effort TEXT NOT NULL DEFAULT '';
 ALTER TABLE agent_sessions ADD COLUMN IF NOT EXISTS kanban_workspace_id TEXT NOT NULL DEFAULT '';
 ALTER TABLE agent_sessions ADD COLUMN IF NOT EXISTS session_role TEXT NOT NULL DEFAULT '';
+ALTER TABLE agent_sessions ADD COLUMN IF NOT EXISTS project_id TEXT NOT NULL DEFAULT '';
 CREATE INDEX IF NOT EXISTS idx_agent_sessions_kanban_ws
     ON agent_sessions(owner_user_id, kanban_workspace_id, updated_at DESC)
     WHERE kanban_workspace_id <> '';
+CREATE INDEX IF NOT EXISTS idx_agent_sessions_project
+    ON agent_sessions(owner_user_id, project_id, updated_at DESC)
+    WHERE project_id <> '';
 ALTER TABLE agents ADD COLUMN IF NOT EXISTS binary_sha256 TEXT NOT NULL DEFAULT '';
 ALTER TABLE projects ADD COLUMN IF NOT EXISTS import_source TEXT NOT NULL DEFAULT '';
 
@@ -585,5 +590,13 @@ BEGIN
             USING (current_setting('app.bypass_rls', true) = 'on' OR owner_user_id = current_setting('app.current_user_id', true))
             WITH CHECK (current_setting('app.bypass_rls', true) = 'on' OR owner_user_id = current_setting('app.current_user_id', true));
     END IF;
+
+    -- Playbook workflow definitions & task decision brief / step progress
+    ALTER TABLE kanban_workspaces ADD COLUMN IF NOT EXISTS playbooks JSONB NOT NULL DEFAULT '[]'::jsonb;
+    ALTER TABLE kanban_workspaces ADD COLUMN IF NOT EXISTS playbooks_seeded BOOLEAN NOT NULL DEFAULT FALSE;
+    ALTER TABLE tasks ADD COLUMN IF NOT EXISTS playbook_id TEXT NOT NULL DEFAULT '';
+    ALTER TABLE tasks ADD COLUMN IF NOT EXISTS playbook_step_id TEXT NOT NULL DEFAULT '';
+    ALTER TABLE tasks ADD COLUMN IF NOT EXISTS playbook_gate_state TEXT NOT NULL DEFAULT '';
+    ALTER TABLE tasks ADD COLUMN IF NOT EXISTS decision_brief JSONB NOT NULL DEFAULT '{}'::jsonb;
 END
 $$;

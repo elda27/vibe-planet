@@ -109,6 +109,7 @@ import {
   readInitialHistoryViewMode,
   relativeSubPath,
   resolveConversationProject,
+  resolveEffectiveWorkDir,
   saveHistoryViewMode,
   shortDirPath,
 } from '../utils/chatHistory';
@@ -924,13 +925,17 @@ export function ChatPage({
       }
       const ws = linked?.workspace_id ? workspaceMap.get(linked.workspace_id) : undefined;
       const task = linked?.task_id ? taskMap.get(linked.task_id) : undefined;
-      const proj = ws ? projectMap.get(ws.project_id) : task ? projectMap.get(task.project_id) : undefined;
+      const proj =
+        (linked?.project_id ? projectMap.get(linked.project_id) : undefined) ||
+        (ws ? projectMap.get(ws.project_id) : undefined) ||
+        (task ? projectMap.get(task.project_id) : undefined);
       const ag = agentMap.get(ls.agent_id);
-      const rawWorkDir = ls.cwd || linked?.work_dir || ws?.worktree_path || '';
+      const rawWorkDir = resolveEffectiveWorkDir(ls.cwd, linked?.work_dir, ws?.worktree_path);
       const resolvedProj = resolveConversationProject({
         projects,
         projectMap,
         agentId: ls.agent_id,
+        projectId: linked?.project_id,
         workspace: ws,
         task,
         workDir: rawWorkDir,
@@ -995,13 +1000,17 @@ export function ChatPage({
       }
       const ws = s.workspace_id ? workspaceMap.get(s.workspace_id) : undefined;
       const task = s.task_id ? taskMap.get(s.task_id) : undefined;
-      const proj = ws ? projectMap.get(ws.project_id) : task ? projectMap.get(task.project_id) : undefined;
+      const proj =
+        (s.project_id ? projectMap.get(s.project_id) : undefined) ||
+        (ws ? projectMap.get(ws.project_id) : undefined) ||
+        (task ? projectMap.get(task.project_id) : undefined);
       const ag = agentMap.get(s.agent_id);
-      const rawWorkDir = s.work_dir || ws?.worktree_path || '';
+      const rawWorkDir = resolveEffectiveWorkDir(s.work_dir, ws?.worktree_path);
       const resolvedProj = resolveConversationProject({
         projects,
         projectMap,
         agentId: s.agent_id,
+        projectId: s.project_id,
         workspace: ws,
         task,
         workDir: rawWorkDir,
@@ -2015,6 +2024,45 @@ export function ChatPage({
     ? sessions.find((s) => s.id === localContinueSessionId) || null
     : null;
 
+  const activeLocalLinkedSession = useMemo<AgentSession | null>(() => {
+    if (activeLocalContinueSession) return activeLocalContinueSession;
+    if (selection?.source !== 'local') return null;
+    const summary = localSessions.find((s) => s.agent_id === selection.agentId && s.id === selection.id);
+    const extId = localDetail?.external_session_id || summary?.external_session_id || '';
+    if (!extId) return null;
+    let best: AgentSession | null = null;
+    for (const s of sessions) {
+      if (s.agent_id !== selection.agentId || s.external_session_id !== extId) continue;
+      if (
+        !best ||
+        (s.updated_at || s.created_at).localeCompare(best.updated_at || best.created_at) > 0
+      ) {
+        best = s;
+      }
+    }
+    return best;
+  }, [activeLocalContinueSession, selection, localDetail?.external_session_id, localSessions, sessions]);
+
+  const activeLocalLinkedWorkspace = activeLocalLinkedSession?.workspace_id
+    ? workspaceMap.get(activeLocalLinkedSession.workspace_id) || null
+    : null;
+
+  const activeLocalLinkedTask = activeLocalLinkedSession?.task_id
+    ? taskMap.get(activeLocalLinkedSession.task_id) || null
+    : null;
+
+  const activeLocalWorkDir = resolveEffectiveWorkDir(
+    localDetail?.cwd,
+    activeLocalLinkedSession?.work_dir,
+    activeLocalLinkedWorkspace?.worktree_path
+  );
+
+  const activeLocalProjectId =
+    activeLocalLinkedSession?.project_id ||
+    activeLocalLinkedWorkspace?.project_id ||
+    activeLocalLinkedTask?.project_id ||
+    '';
+
   const localCombinedEvents = useMemo<TimelineItem[]>(
     () => combineLocalAndLiveEvents(localEvents, localLiveEvents),
     [localEvents, localLiveEvents]
@@ -2194,6 +2242,9 @@ export function ChatPage({
     const effectiveEffort = useWsChoice ? selectedWorkspaceModelChoice!.reasoning_effort || '' : reasoningEffort.trim();
     if (selection?.source === 'managed' && activeManagedSession) {
       const wsProject = activeWorkspace ? projectMap.get(activeWorkspace.project_id) : undefined;
+      const directProject = activeManagedSession.project_id
+        ? projectMap.get(activeManagedSession.project_id)
+        : undefined;
       const kwId = activeManagedSession.kanban_workspace_id || undefined;
       const managedProv = kwId && useWsChoice ? effectiveProvider : activeManagedSession.provider;
       return {
@@ -2204,7 +2255,8 @@ export function ChatPage({
           kanbanWorkspaceId: kwId,
           newWorkspaceSession: false,
           agentId: activeManagedSession.agent_id,
-          workDir: wsProject?.repo_path || activeManagedSession.work_dir || '',
+          projectId: directProject?.id || wsProject?.id || activeManagedSession.project_id || '',
+          workDir: activeManagedSession.work_dir || wsProject?.repo_path || directProject?.repo_path || '',
           provider: managedProv,
           model: managedProv === 'shell' ? '' : effectiveModel,
           reasoningEffort: managedProv === 'shell' ? '' : effectiveEffort,
@@ -2214,7 +2266,6 @@ export function ChatPage({
     }
     if (selection?.source === 'local') {
       const localProvider = localDetail?.provider || 'agy';
-      const localWorkDir = localDetail?.cwd && localDetail.cwd.startsWith('/') ? localDetail.cwd : '';
       return {
         targetKey: `local:${selection.agentId}:${selection.id}`,
         target: {
@@ -2224,7 +2275,8 @@ export function ChatPage({
           localSessionId: selection.id,
           externalSessionId: localDetail?.external_session_id || '',
           title: localDetail?.title || '',
-          workDir: localWorkDir,
+          projectId: activeLocalProjectId || undefined,
+          workDir: activeLocalWorkDir,
           provider: localProvider,
           model: localProvider === 'shell' ? '' : effectiveModel,
           reasoningEffort: localProvider === 'shell' ? '' : effectiveEffort,
@@ -2280,6 +2332,8 @@ export function ChatPage({
     projectMap,
     localDetail,
     localContinueSessionId,
+    activeLocalProjectId,
+    activeLocalWorkDir,
     selectedAgentId,
     selectedProjectId,
     workDir,
@@ -2404,6 +2458,7 @@ export function ChatPage({
           require_permission: target.provider === 'shell' && target.permissionMode === 'ask',
         };
         if (target.agentId) payload.agent_id = target.agentId;
+        if (target.projectId) payload.project_id = target.projectId;
         if (target.workDir?.trim()) payload.work_dir = target.workDir.trim();
         if (target.createWorktree) {
           payload.create_worktree = true;
@@ -2416,12 +2471,14 @@ export function ChatPage({
           method: 'POST',
           body: JSON.stringify(payload),
         });
+        const resolvedProjectId = created.project_id || target.projectId || '';
         lastSubmittedTurnRef.current[created.id] = {
           targetKey: `managed:${created.id}`,
           target: {
             source: 'managed',
             sessionId: created.id,
             agentId: created.agent_id,
+            projectId: resolvedProjectId || undefined,
             workDir: created.work_dir || target.workDir || '',
             provider: created.provider || target.provider,
             model: effectiveModel,
@@ -2434,7 +2491,7 @@ export function ChatPage({
         };
         persistLastChatSettings({
           agentId: target.agentId || '',
-          projectId: target.projectId || '',
+          projectId: resolvedProjectId,
           workDir: target.workDir?.trim() || '',
           provider: target.provider,
           model: effectiveModel,
@@ -2471,17 +2528,21 @@ export function ChatPage({
         const managedSess = sessionsRef.current.find((s) => s.id === sid);
         const ws = managedSess?.workspace_id ? workspaceMap.get(managedSess.workspace_id) : undefined;
         const wsProject = ws ? projectMap.get(ws.project_id) : undefined;
-        const managedWorkDir = wsProject?.repo_path || managedSess?.work_dir || target.workDir || '';
+        const managedWorkDir = resolveEffectiveWorkDir(
+          managedSess?.work_dir,
+          wsProject?.repo_path,
+          target.workDir
+        );
         const linkedTask = managedSess?.task_id ? taskMap.get(managedSess.task_id) : undefined;
-        const resolvedManagedProj = wsProject
-          ? { isRegistered: true, projectId: wsProject.id }
-          : resolveConversationProject({
-              projects,
-              projectMap,
-              agentId: managedSess?.agent_id || target.agentId || '',
-              task: linkedTask,
-              workDir: managedWorkDir,
-            });
+        const resolvedManagedProj = resolveConversationProject({
+          projects,
+          projectMap,
+          agentId: managedSess?.agent_id || target.agentId || '',
+          projectId: managedSess?.project_id || target.projectId,
+          workspace: ws,
+          task: linkedTask,
+          workDir: managedWorkDir,
+        });
         persistLastChatSettings({
           agentId: managedSess?.agent_id || target.agentId || '',
           projectId:
@@ -2509,7 +2570,7 @@ export function ChatPage({
         const continueId =
           target.sessionId ||
           (activeSelectionKeyRef.current === targetKey ? localContinueSessionIdRef.current : '');
-        const localWorkDir = target.workDir && target.workDir.startsWith('/') ? target.workDir : '';
+        const localWorkDir = resolveEffectiveWorkDir(target.workDir);
         let sid = continueId;
         let created: AgentSession | undefined;
 
@@ -2529,21 +2590,23 @@ export function ChatPage({
             syncLocalLiveTurnEvents(continueId, localLiveEventsRef.current.length > 0);
           }
         } else {
+          const localPayload: Record<string, any> = {
+            agent_id: target.agentId,
+            provider: target.provider,
+            model: effectiveModel,
+            reasoning_effort: effectiveEffort,
+            external_session_id: target.externalSessionId || '',
+            permission_mode: effectiveMode,
+            work_dir: localWorkDir,
+            title: target.title || '',
+            prompt: text,
+            attachments: attPayload,
+            require_permission: target.provider === 'shell' && target.permissionMode === 'ask',
+          };
+          if (target.projectId) localPayload.project_id = target.projectId;
           created = await apiFetch<AgentSession>('/api/v1/sessions', {
             method: 'POST',
-            body: JSON.stringify({
-              agent_id: target.agentId,
-              provider: target.provider,
-              model: effectiveModel,
-              reasoning_effort: effectiveEffort,
-              external_session_id: target.externalSessionId || '',
-              permission_mode: effectiveMode,
-              work_dir: localWorkDir,
-              title: target.title || '',
-              prompt: text,
-              attachments: attPayload,
-              require_permission: target.provider === 'shell' && target.permissionMode === 'ask',
-            }),
+            body: JSON.stringify(localPayload),
           });
           sid = created.id;
           if (activeSelectionKeyRef.current === targetKey) {
@@ -2552,10 +2615,16 @@ export function ChatPage({
             syncLocalLiveTurnEvents(created.id, false);
           }
         }
+        const effectiveLocalProjectId = created?.project_id || target.projectId || '';
         if (sid) {
           lastSubmittedTurnRef.current[sid] = {
             targetKey,
-            target: { ...target, sessionId: sid },
+            target: {
+              ...target,
+              sessionId: sid,
+              projectId: effectiveLocalProjectId || undefined,
+              workDir: created?.work_dir || localWorkDir,
+            },
             prompt: text,
             attachments: atts,
             autoQueued: false,
@@ -2565,7 +2634,8 @@ export function ChatPage({
           projects,
           projectMap,
           agentId: target.agentId,
-          workDir: localWorkDir,
+          projectId: effectiveLocalProjectId || undefined,
+          workDir: created?.work_dir || localWorkDir,
         });
         persistLastChatSettings({
           agentId: target.agentId,
@@ -2573,7 +2643,7 @@ export function ChatPage({
             resolvedLocalProj.isRegistered && resolvedLocalProj.projectId
               ? resolvedLocalProj.projectId
               : '',
-          workDir: localWorkDir,
+          workDir: created?.work_dir || localWorkDir,
           provider: target.provider,
           model: effectiveModel,
           reasoningEffort: effectiveEffort,
@@ -2627,6 +2697,7 @@ export function ChatPage({
                 source: 'managed',
                 sessionId: created.id,
                 agentId: created.agent_id,
+                projectId: created.project_id || item.target.projectId || undefined,
                 provider: created.provider || item.target.provider,
                 workDir: created.work_dir || item.target.workDir || '',
               },
@@ -2963,7 +3034,7 @@ export function ChatPage({
           agentId: selection.agentId,
           agentName: localDetail?.agent_name || agentMap.get(selection.agentId)?.name,
           provider: targetProvider,
-          workDir: localDetail?.cwd && localDetail.cwd.startsWith('/') ? localDetail.cwd : '',
+          workDir: activeLocalWorkDir,
           retrySessionId: localContinueSessionId || undefined,
           retryPrompt: retryPrompt || undefined,
         });
@@ -2988,6 +3059,7 @@ export function ChatPage({
       managedEvents,
       localLiveEvents,
       localDetail,
+      activeLocalWorkDir,
       localContinueSessionId,
       agentMap,
       targetAgent,
@@ -3160,7 +3232,7 @@ export function ChatPage({
     selection?.source === 'managed'
       ? activeWorkspace?.worktree_path || activeManagedSession?.work_dir || ''
       : selection?.source === 'local'
-        ? localDetail?.cwd || ''
+        ? activeLocalWorkDir
         : workDir.trim() || targetAgent?.allowed_roots?.[0] || '';
 
   const effectiveTriggers = useMemo<AutocompleteTrigger[]>(() => {
@@ -3482,7 +3554,7 @@ export function ChatPage({
     selection?.source === 'managed'
       ? activeWorkspace?.worktree_path || activeManagedSession?.work_dir || ''
       : selection?.source === 'local'
-        ? localDetail?.cwd || ''
+        ? activeLocalWorkDir
         : '';
 
   const activeReviewEvents =
@@ -3571,12 +3643,14 @@ export function ChatPage({
         ? resolveLocalSessionShellTarget({
             agentId: selection.agentId,
             localDetail,
+            linkedSession: activeLocalLinkedSession,
+            linkedWorkspace: activeLocalLinkedWorkspace,
             agent: agentMap.get(selection.agentId) || null,
             projects,
             projectMap,
           })
         : null,
-    [selection, localDetail, agentMap, projects, projectMap]
+    [selection, localDetail, activeLocalLinkedSession, activeLocalLinkedWorkspace, agentMap, projects, projectMap]
   );
 
   const currentChatShellTarget: ChatShellTarget | null =
@@ -4327,7 +4401,11 @@ export function ChatPage({
                         }
                         const proj = projects.find((p) => p.id === val);
                         if (proj) {
-                          if (proj.repo_path) setWorkDir(proj.repo_path);
+                          if (proj.repo_path) {
+                            setWorkDir(proj.repo_path);
+                          } else if (prevProject?.repo_path && workDir.trim() === prevProject.repo_path.trim()) {
+                            setWorkDir('');
+                          }
                           if (proj.agent_id) setSelectedAgentId(proj.agent_id);
                           if (proj.default_provider) {
                             setProvider(proj.default_provider);
@@ -5117,14 +5195,14 @@ export function ChatPage({
                 status={activeLocalContinueSession?.status}
                 onGoBack={onGoBack}
               >
-                {localDetail?.cwd && (
+                {activeLocalWorkDir && (
                   <span
                     data-testid="conversation-workdir"
                     className="inline-flex items-center gap-1 font-mono text-slate-400 text-[11px] truncate max-w-[160px] sm:max-w-[260px]"
-                    title={localDetail.cwd}
+                    title={activeLocalWorkDir}
                   >
                     <FolderGit2 className="w-3 h-3 text-indigo-400/80 shrink-0" />
-                    <span className="truncate">{shortPath(localDetail.cwd)}</span>
+                    <span className="truncate">{shortPath(activeLocalWorkDir)}</span>
                   </span>
                 )}
                 {localDetail?.branch && (
@@ -5135,7 +5213,7 @@ export function ChatPage({
                     </span>
                   </>
                 )}
-                {localDetail?.cwd && <span className="text-slate-700">·</span>}
+                {activeLocalWorkDir && <span className="text-slate-700">·</span>}
                 <span className="text-slate-400 text-[11px]">
                   {localDetail?.agent_name || agentMap.get(selection.agentId)?.name || selection.agentId}
                 </span>
@@ -5211,16 +5289,16 @@ export function ChatPage({
                   </button>
                 )}
 
-                {localDetail?.cwd && (
+                {activeLocalWorkDir && (
                   <button
                     type="button"
                     data-testid="chat-open-worktree-modal"
                     onClick={() =>
                       setWorktreeModal({
                         agentId: selection.agentId,
-                        workDir: localDetail.cwd || '',
+                        workDir: activeLocalWorkDir,
                         initialTab: 'compare',
-                        defaultTitle: localDetail.title || '',
+                        defaultTitle: localDetail?.title || '',
                       })
                     }
                     className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-slate-900 hover:bg-indigo-600/25 border border-slate-700 hover:border-indigo-500/60 text-indigo-200 text-xs transition"

@@ -75,11 +75,25 @@ func buildAttachmentEventMeta(atts []hub.SessionAttachment) ([]map[string]any, e
 }
 
 func (s *Server) startCodingSession(ctx context.Context, userID string, ws store.Workspace, taskID, provider, model, reasoningEffort, title, prompt string, requirePerm bool) (store.AgentSession, error) {
-	return s.startAgentSession(ctx, userID, ws.ID, ws.AgentID, ws.WorktreePath, taskID, "", "", provider, model, reasoningEffort, title, prompt, nil, requirePerm)
+	return s.startAgentSessionEx(ctx, userID, agentSessionStartOpts{
+		WorkspaceID:       ws.ID,
+		ProjectID:         ws.ProjectID,
+		AgentID:           ws.AgentID,
+		WorkDir:           ws.WorktreePath,
+		TaskID:            taskID,
+		Provider:          provider,
+		Model:             model,
+		ReasoningEffort:   reasoningEffort,
+		Title:             title,
+		DisplayPrompt:     prompt,
+		EffectivePrompt:   prompt,
+		RequirePermission: requirePerm,
+	})
 }
 
 type agentSessionStartOpts struct {
 	WorkspaceID       string
+	ProjectID         string
 	KanbanWorkspaceID string
 	SessionRole       string
 	AgentID           string
@@ -95,6 +109,49 @@ type agentSessionStartOpts struct {
 	EffectivePrompt   string
 	Attachments       []hub.SessionAttachment
 	RequirePermission bool
+}
+
+type sessionProjectBinding struct {
+	ProvisionWorkspace bool
+	ProjectID          string
+	AgentID            string
+	WorkDir            string
+	Provider           string
+}
+
+func resolveSessionProjectBinding(
+	proj *store.Project,
+	reqAgentID string,
+	reqWorkDir string,
+	reqProvider string,
+	reqProvisionWorkspace bool,
+	reqBranch string,
+	reqCreateWorktree bool,
+) sessionProjectBinding {
+	res := sessionProjectBinding{
+		AgentID:  strings.TrimSpace(reqAgentID),
+		WorkDir:  strings.TrimSpace(reqWorkDir),
+		Provider: strings.TrimSpace(reqProvider),
+	}
+	if proj == nil {
+		return res
+	}
+	res.ProjectID = strings.TrimSpace(proj.ID)
+	if res.AgentID == "" {
+		res.AgentID = strings.TrimSpace(proj.AgentID)
+	}
+	if res.WorkDir == "" {
+		res.WorkDir = strings.TrimSpace(proj.RepoPath)
+	}
+	if res.Provider == "" {
+		res.Provider = strings.TrimSpace(proj.DefaultProvider)
+	}
+	// Only provision a managed git-worktree Workspace when explicitly requested
+	// (or for legacy branch-only requests without create_worktree/work_dir).
+	if reqProvisionWorkspace || (strings.TrimSpace(reqBranch) != "" && !reqCreateWorktree && strings.TrimSpace(reqWorkDir) == "") {
+		res.ProvisionWorkspace = true
+	}
+	return res
 }
 
 func (s *Server) startAgentSession(ctx context.Context, userID, workspaceID, agentID, workDir, taskID, externalSessionID, permissionMode, provider, model, reasoningEffort, title, prompt string, attachments []hub.SessionAttachment, requirePerm bool) (store.AgentSession, error) {
@@ -151,6 +208,7 @@ func (s *Server) startAgentSessionEx(ctx context.Context, userID string, opts ag
 	}
 	sess, err := s.store.CreateAgentSession(ctx, userID, store.AgentSession{
 		WorkspaceID:       opts.WorkspaceID,
+		ProjectID:         opts.ProjectID,
 		KanbanWorkspaceID: opts.KanbanWorkspaceID,
 		SessionRole:       opts.SessionRole,
 		AgentID:           opts.AgentID,
@@ -209,6 +267,7 @@ func (s *Server) handleCreateSessionAPI(w http.ResponseWriter, r *http.Request) 
 	var req struct {
 		WorkspaceID           string                  `json:"workspace_id"`
 		ProjectID             string                  `json:"project_id"`
+		ProvisionWorkspace    bool                    `json:"provision_workspace"`
 		TaskID                string                  `json:"task_id"`
 		AgentID               string                  `json:"agent_id"`
 		WorkDir               string                  `json:"work_dir"`
@@ -249,10 +308,15 @@ func (s *Server) handleCreateSessionAPI(w http.ResponseWriter, r *http.Request) 
 	}
 
 	taskID := strings.TrimSpace(req.TaskID)
+	projectID := strings.TrimSpace(req.ProjectID)
 	if taskID != "" {
-		if _, err := s.resources.GetTask(r.Context(), p.User.ID, taskID); err != nil {
+		task, err := s.resources.GetTask(r.Context(), p.User.ID, taskID)
+		if err != nil {
 			handleStoreErr(w, err)
 			return
+		}
+		if projectID == "" {
+			projectID = strings.TrimSpace(task.ProjectID)
 		}
 	}
 
@@ -262,7 +326,24 @@ func (s *Server) handleCreateSessionAPI(w http.ResponseWriter, r *http.Request) 
 			handleStoreErr(w, err)
 			return
 		}
-		sess, err := s.startAgentSession(r.Context(), p.User.ID, ws.ID, ws.AgentID, ws.WorktreePath, taskID, strings.TrimSpace(req.ExternalSessionID), permMode, req.Provider, reqModel, reqEffort, req.Title, req.Prompt, req.Attachments, req.RequirePermission)
+		sessProjectID := firstNonEmpty(strings.TrimSpace(ws.ProjectID), projectID)
+		sess, err := s.startAgentSessionEx(r.Context(), p.User.ID, agentSessionStartOpts{
+			WorkspaceID:       ws.ID,
+			ProjectID:         sessProjectID,
+			AgentID:           ws.AgentID,
+			WorkDir:           ws.WorktreePath,
+			TaskID:            taskID,
+			ExternalSessionID: strings.TrimSpace(req.ExternalSessionID),
+			PermissionMode:    permMode,
+			Provider:          req.Provider,
+			Model:             reqModel,
+			ReasoningEffort:   reqEffort,
+			Title:             req.Title,
+			DisplayPrompt:     req.Prompt,
+			EffectivePrompt:   req.Prompt,
+			Attachments:       req.Attachments,
+			RequirePermission: req.RequirePermission,
+		})
 		if err != nil {
 			handleStoreErr(w, err)
 			return
@@ -271,12 +352,27 @@ func (s *Server) handleCreateSessionAPI(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	if strings.TrimSpace(req.ProjectID) != "" {
-		proj, perr := s.store.GetProject(r.Context(), p.User.ID, req.ProjectID)
+	var boundProject *store.Project
+	if projectID != "" {
+		proj, perr := s.resources.GetProject(r.Context(), p.User.ID, projectID)
 		if perr != nil {
 			handleStoreErr(w, perr)
 			return
 		}
+		boundProject = &proj
+	}
+
+	binding := resolveSessionProjectBinding(
+		boundProject,
+		req.AgentID,
+		req.WorkDir,
+		req.Provider,
+		req.ProvisionWorkspace,
+		req.Branch,
+		req.CreateWorktree,
+	)
+
+	if boundProject != nil && binding.ProvisionWorkspace {
 		wsName := strings.TrimSpace(req.Title)
 		if wsName == "" {
 			wsName = strings.TrimSpace(req.Prompt)
@@ -284,15 +380,28 @@ func (s *Server) handleCreateSessionAPI(w http.ResponseWriter, r *http.Request) 
 				wsName = string([]rune(wsName)[:48])
 			}
 		}
-		ws, err := s.provisionWorkspace(r.Context(), p.User.ID, proj, strings.TrimSpace(req.AgentID), wsName, strings.TrimSpace(req.Branch))
+		ws, err := s.provisionWorkspace(r.Context(), p.User.ID, *boundProject, strings.TrimSpace(req.AgentID), wsName, strings.TrimSpace(req.Branch))
 		if err != nil {
 			handleStoreErr(w, err)
 			return
 		}
-		if req.Provider == "" && proj.DefaultProvider != "" {
-			req.Provider = proj.DefaultProvider
-		}
-		sess, err := s.startAgentSession(r.Context(), p.User.ID, ws.ID, ws.AgentID, ws.WorktreePath, taskID, strings.TrimSpace(req.ExternalSessionID), permMode, req.Provider, reqModel, reqEffort, req.Title, req.Prompt, req.Attachments, req.RequirePermission)
+		sess, err := s.startAgentSessionEx(r.Context(), p.User.ID, agentSessionStartOpts{
+			WorkspaceID:       ws.ID,
+			ProjectID:         boundProject.ID,
+			AgentID:           ws.AgentID,
+			WorkDir:           ws.WorktreePath,
+			TaskID:            taskID,
+			ExternalSessionID: strings.TrimSpace(req.ExternalSessionID),
+			PermissionMode:    permMode,
+			Provider:          binding.Provider,
+			Model:             reqModel,
+			ReasoningEffort:   reqEffort,
+			Title:             req.Title,
+			DisplayPrompt:     req.Prompt,
+			EffectivePrompt:   req.Prompt,
+			Attachments:       req.Attachments,
+			RequirePermission: req.RequirePermission,
+		})
 		if err != nil {
 			handleStoreErr(w, err)
 			return
@@ -301,8 +410,8 @@ func (s *Server) handleCreateSessionAPI(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	// Direct Agent Session (no Project or Git Worktree required!)
-	agentID := strings.TrimSpace(req.AgentID)
+	// Direct Agent Session (optional Project binding without mandatory Git Worktree)
+	agentID := binding.AgentID
 	var targetAgent store.Agent
 	if agentID != "" {
 		ag, err := s.store.GetAgent(r.Context(), p.User.ID, agentID)
@@ -333,10 +442,11 @@ func (s *Server) handleCreateSessionAPI(w http.ResponseWriter, r *http.Request) 
 		}
 	}
 
-	workDir := strings.TrimSpace(req.WorkDir)
+	workDir := binding.WorkDir
 	if workDir == "" && len(targetAgent.AllowedRoots) > 0 {
 		workDir = strings.TrimSpace(targetAgent.AllowedRoots[0])
 	}
+	req.Provider = binding.Provider
 
 	if req.CreateWorktree {
 		if workDir == "" {
@@ -409,6 +519,14 @@ func (s *Server) handleCreateSessionAPI(w http.ResponseWriter, r *http.Request) 
 			if effPerm == "" {
 				effPerm = existing.PermissionMode
 			}
+			if existing.ProjectID == "" && binding.ProjectID != "" {
+				if updated, uerr := s.store.UpdateAgentSessionProject(r.Context(), p.User.ID, existing.ID, binding.ProjectID); uerr == nil {
+					existing = updated
+					existing.Status = "running"
+				} else {
+					existing.ProjectID = binding.ProjectID
+				}
+			}
 			if modelChanged || effortChanged || effPerm != existing.PermissionMode {
 				if updated, uerr := s.store.UpdateAgentSessionConfig(r.Context(), p.User.ID, existing.ID, effModel, effEffort, effPerm); uerr == nil {
 					existing = updated
@@ -450,7 +568,22 @@ func (s *Server) handleCreateSessionAPI(w http.ResponseWriter, r *http.Request) 
 		}
 	}
 
-	sess, err := s.startAgentSession(r.Context(), p.User.ID, "", targetAgent.ID, workDir, taskID, extID, permMode, req.Provider, reqModel, reqEffort, req.Title, req.Prompt, req.Attachments, req.RequirePermission)
+	sess, err := s.startAgentSessionEx(r.Context(), p.User.ID, agentSessionStartOpts{
+		ProjectID:         binding.ProjectID,
+		AgentID:           targetAgent.ID,
+		WorkDir:           workDir,
+		TaskID:            taskID,
+		ExternalSessionID: extID,
+		PermissionMode:    permMode,
+		Provider:          req.Provider,
+		Model:             reqModel,
+		ReasoningEffort:   reqEffort,
+		Title:             req.Title,
+		DisplayPrompt:     req.Prompt,
+		EffectivePrompt:   req.Prompt,
+		Attachments:       req.Attachments,
+		RequirePermission: req.RequirePermission,
+	})
 	if err != nil {
 		handleStoreErr(w, err)
 		return

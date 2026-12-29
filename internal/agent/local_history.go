@@ -885,12 +885,6 @@ func parseClaudeHistoryFile(home string, c discoveredHistoryFile, summaryOnly bo
 	if sess.ExternalSessionID == "" {
 		sess.ExternalSessionID = strings.TrimSuffix(filepath.Base(c.absPath), filepath.Ext(c.absPath))
 	}
-	if sess.CWD == "" {
-		parent := filepath.Base(filepath.Dir(c.absPath))
-		if parent != "" && parent != "." {
-			sess.CWD = parent
-		}
-	}
 	return hub.LocalHistoryDetail{Session: sess, Events: events}, threadKey, nil
 }
 
@@ -1357,11 +1351,6 @@ func parseGeminiHistoryFile(home string, c discoveredHistoryFile, summaryOnly bo
 		SourcePath: displaySourcePath(home, c.absPath),
 		CreatedAt:  modTS,
 		UpdatedAt:  modTS,
-	}
-
-	parts := strings.Split(c.relPath, "/")
-	if len(parts) > 0 && parts[0] != "" {
-		sess.CWD = "gemini/" + parts[0]
 	}
 
 	var records []geminiMsgRecord
@@ -1943,7 +1932,7 @@ func parseAntigravityHistoryFile(home string, c discoveredHistoryFile, summaryOn
 	if !hasSummaryMeta && convID != "" {
 		summaryMeta, hasSummaryMeta = agyIndex[convID]
 	}
-	resolvedCWD := variant
+	resolvedCWD := ""
 	if hasSummaryMeta && summaryMeta.CWD != "" {
 		resolvedCWD = summaryMeta.CWD
 	}

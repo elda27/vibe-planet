@@ -775,6 +775,7 @@ func (s *Server) launchWorkspaceScheduleSession(
 		}
 		sess, err := s.startAgentSessionEx(ctx, userID, agentSessionStartOpts{
 			WorkspaceID:       ws.ID,
+			ProjectID:         proj.ID,
 			KanbanWorkspaceID: kw.ID,
 			SessionRole:       "workspace_schedule",
 			AgentID:           ws.AgentID,
@@ -810,6 +811,7 @@ func (s *Server) launchWorkspaceScheduleSession(
 	}
 
 	sess, err := s.startAgentSessionEx(ctx, userID, agentSessionStartOpts{
+		ProjectID:         focusProjectID,
 		KanbanWorkspaceID: kw.ID,
 		SessionRole:       "workspace_schedule",
 		AgentID:           targetAgent.ID,
