@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Command,
   Cpu,
+  Download,
   FolderGit2,
   FolderKanban,
   LogOut,
@@ -36,6 +37,7 @@ import {
 import { CommandPalette } from './components/CommandPalette';
 import { NotificationCenter } from './components/NotificationCenter';
 import { NotificationToast } from './components/NotificationToast';
+import { PwaInstallDialog } from './components/PwaInstallDialog';
 import { AgentsPage } from './pages/AgentsPage';
 import { ChatPage, ChatProjectLaunchRequest, ChatSelection, ChatWorkspaceLaunchRequest } from './pages/ChatPage';
 import { KanbanPage } from './pages/KanbanPage';
@@ -54,6 +56,7 @@ import {
   showFallbackBrowserNotification,
 } from './utils/notifications';
 import { useIsWideLandscape } from './utils/mediaQuery';
+import { usePwaInstall } from './utils/pwa';
 import { ScrollDirection, ScrollDirectionTracker } from './utils/scrollDirection';
 import { refreshUserModelSettings, resetUserModelSettingsCache } from './utils/models';
 import { resetUserChatSettingsCache } from './utils/chatSettings';
@@ -123,6 +126,7 @@ export function App() {
   const [appBarVisible, setAppBarVisible] = useState(true);
   const [appBarMenuOpen, setAppBarMenuOpen] = useState(false);
   const appBarMenuRef = useRef<HTMLDivElement | null>(null);
+  const { canInstall: canInstallPwa, isInstalled: isPwaInstalled, promptInstall: promptPwaInstall } = usePwaInstall();
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [shellMounted, setShellMounted] = useState(initialRoute.view === 'shell');
   const [shellFullscreen, setShellFullscreen] = useState(false);
@@ -2407,6 +2411,21 @@ export function App() {
                   <Settings className="w-3.5 h-3.5 text-slate-400 shrink-0" />
                   <span>設定</span>
                 </button>
+                {canInstallPwa && !isPwaInstalled && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    data-testid="appbar-pwa-install-btn"
+                    onClick={() => {
+                      setAppBarMenuOpen(false);
+                      void promptPwaInstall();
+                    }}
+                    className="w-full flex items-center gap-2 px-3 py-2 text-xs text-indigo-300 hover:bg-indigo-950/50 transition text-left"
+                  >
+                    <Download className="w-3.5 h-3.5 shrink-0" />
+                    <span>アプリをインストール (PWA)</span>
+                  </button>
+                )}
                 <div className="my-1 border-t border-slate-800" />
                 <button
                   type="button"
@@ -2610,6 +2629,8 @@ export function App() {
         onDismiss={dismissToast}
         onOpen={handleOpenNotification}
       />
+
+      <PwaInstallDialog />
 
       <CommandPalette
         open={paletteOpen}

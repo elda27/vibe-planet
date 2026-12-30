@@ -504,10 +504,20 @@ func (s *Server) spaHandler() http.Handler {
 			return
 		}
 		if info, err := os.Stat(absFull); err == nil && !info.IsDir() {
-			if strings.HasPrefix(cleaned, "assets/") {
+			switch {
+			case strings.HasPrefix(cleaned, "assets/"):
 				w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
-			} else if cleaned == "sw.js" || cleaned == "manifest.webmanifest" {
+			case cleaned == "manifest.webmanifest":
+				w.Header().Set("Content-Type", "application/manifest+json; charset=utf-8")
 				w.Header().Set("Cache-Control", "no-cache")
+			case cleaned == "sw.js":
+				w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
+				w.Header().Set("Cache-Control", "no-cache")
+			case cleaned == "offline.html":
+				w.Header().Set("Content-Type", "text/html; charset=utf-8")
+				w.Header().Set("Cache-Control", "no-cache")
+			case strings.HasPrefix(cleaned, "icons/"):
+				w.Header().Set("Cache-Control", "public, max-age=86400")
 			}
 			http.ServeFile(w, r, absFull)
 			return

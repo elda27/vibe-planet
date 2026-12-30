@@ -5,10 +5,12 @@ import {
   BellOff,
   BellRing,
   CheckCircle2,
+  Download,
   Laptop,
   RefreshCw,
   Save,
   Send,
+  Smartphone,
   Trash2,
 } from 'lucide-react';
 import {
@@ -27,6 +29,7 @@ import {
   subscribeBrowserWebPush,
   unsubscribeBrowserWebPush,
 } from '../utils/notifications';
+import { usePwaInstall } from '../utils/pwa';
 
 interface Props {
   onSettingsChanged?: (settings: UserNotificationSettings) => void;
@@ -98,6 +101,13 @@ export function NotificationSettingsPanel({ onSettingsChanged, onSubscriptionCha
   const [browserSupported] = useState(() => isWebPushSupported());
   const [browserPerm, setBrowserPerm] = useState<BrowserPushPermission>(() => getBrowserNotificationPermission());
   const [thisDeviceSubscribed, setThisDeviceSubscribed] = useState(false);
+  const {
+    isInstalled: isPwaInstalled,
+    canInstall: canInstallPwa,
+    isIos: isIosPwa,
+    installing: pwaInstalling,
+    promptInstall: promptPwaInstall,
+  } = usePwaInstall();
 
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -211,6 +221,17 @@ export function NotificationSettingsPanel({ onSettingsChanged, onSubscriptionCha
     }
   };
 
+  const handleInstallPwa = async () => {
+    setMsg('');
+    setErr('');
+    const outcome = await promptPwaInstall();
+    if (outcome === 'accepted') {
+      setMsg('Vibe Planet をアプリ（PWA）としてインストールしました。ホーム画面から起動できます。');
+    } else if (outcome === 'dismissed') {
+      setMsg('PWA のインストールをキャンセルしました。ブラウザメニューからもいつでもインストールできます。');
+    }
+  };
+
   const handleSendTest = async () => {
     setTestBusy(true);
     setMsg('');
@@ -250,6 +271,67 @@ export function NotificationSettingsPanel({ onSettingsChanged, onSubscriptionCha
           <span>{err}</span>
         </div>
       )}
+
+      {/* PWA Install Section */}
+      <section
+        data-testid="pwa-install-section"
+        className="rounded-xl bg-slate-900/70 border border-slate-800 p-4 sm:p-5 space-y-3"
+      >
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div className="flex items-start gap-2.5">
+            <div className="w-8 h-8 rounded-lg bg-indigo-500/15 border border-indigo-500/40 text-indigo-400 flex items-center justify-center shrink-0">
+              <Smartphone className="w-4 h-4" />
+            </div>
+            <div>
+              <h2 className="text-sm font-semibold text-white">PWA アプリとしてインストール</h2>
+              <p className="text-xs text-slate-400 mt-0.5">
+                ホーム画面へ PWA としてインストールすると独立アプリのように起動でき、Android Chrome の通知自動解除（Safety Check）の対象になりにくくなります。
+              </p>
+            </div>
+          </div>
+
+          <span
+            data-testid="pwa-status-badge"
+            className={`text-[11px] px-2 py-0.5 rounded-full border font-medium ${
+              isPwaInstalled
+                ? 'bg-emerald-500/15 border-emerald-500/35 text-emerald-300'
+                : canInstallPwa
+                  ? 'bg-indigo-500/15 border-indigo-500/35 text-indigo-300'
+                  : 'bg-slate-800 border-slate-700 text-slate-300'
+            }`}
+          >
+            {isPwaInstalled
+              ? 'インストール済み (PWA)'
+              : canInstallPwa
+                ? 'インストール可能'
+                : '未インストール'}
+          </span>
+        </div>
+
+        {!isPwaInstalled && (
+          <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+            <p className="text-[11px] text-slate-400">
+              {canInstallPwa
+                ? '下のボタンからこの端末のホーム画面へ Vibe Planet をインストールできます。'
+                : isIosPwa
+                  ? 'iOS Safari では画面下部の「共有」アイコン →「ホーム画面に追加」からインストールしてください。'
+                  : 'Android Chrome / デスクトップ Chrome ではブラウザ右上のメニュー（⋮）→「アプリをインストール」または「ホーム画面に追加」からインストールできます。'}
+            </p>
+            {canInstallPwa && (
+              <button
+                type="button"
+                data-testid="pwa-install-button"
+                disabled={pwaInstalling}
+                onClick={handleInstallPwa}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-xs text-white font-medium transition disabled:opacity-50 shrink-0"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>{pwaInstalling ? '起動中...' : 'アプリをインストール'}</span>
+              </button>
+            )}
+          </div>
+        )}
+      </section>
 
       {/* Web Push Section */}
       <section className="rounded-xl bg-slate-900/70 border border-slate-800 p-4 sm:p-5 space-y-4">
