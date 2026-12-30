@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 720 720">
+  <title>Vibe Planet · V Moon</title>
+  <defs>
+    <linearGradient id="left" x1="25%" y1="0" x2="85%" y2="100%">
+      <stop stop-color="#9c98ff"/>
+      <stop offset="1" stop-color="#b1affe"/>
+    </linearGradient>
+    <linearGradient id="right" x1="100%" y1="0" x2="15%" y2="100%">
+      <stop stop-color="#5348ff"/>
+      <stop offset="1" stop-color="#3926eb"/>
+    </linearGradient>
+  </defs>
+  <rect width="720" height="720" rx="156" fill="#020617"/>
+  <g transform="translate(360 360) scale(1.097) translate(-360 -360)">
+    <path fill="url(#left)" d="M291 546Q278 536 267 516L92 207C79 182 92 162 119 162H184C215 162 232 177 246 202L365 419L336 539Z"/>
+    <path fill="url(#right)" d="M291 546L493 198C506 176 522 162 550 162H603C630 162 643 183 629 208L457 518Q435 558 397 558H333Q307 558 291 546Z"/>
+    <circle cx="365" cy="229" r="65" fill="#71f6cc"/>
+  </g>
+</svg>
