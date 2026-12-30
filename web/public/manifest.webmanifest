@@ -1,12 +1,15 @@
 {
+  "id": "/",
   "name": "Vibe Planet",
   "short_name": "Vibe Planet",
   "description": "Secure Self-Hosted Agentic Control Plane & Kanban",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",
+  "orientation": "any",
   "background_color": "#020617",
   "theme_color": "#4f46e5",
+  "categories": ["developer", "productivity", "utilities"],
   "icons": [
     {
       "src": "/icons/v-moon/icon-192.png",
