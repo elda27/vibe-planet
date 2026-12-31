@@ -514,7 +514,7 @@ export function NotificationSettingsPanel({ onSettingsChanged, onSubscriptionCha
             />
             <SettingToggle
               label="リアルタイムトースト表示"
-              description="画面を開いているときに右下に通知バナーを表示します。"
+              description="画面を開いているときに画面上部に通知バナーを表示します。"
               checked={settings.toast_enabled}
               onChange={(v) => setSettings((s) => ({ ...s, toast_enabled: v }))}
             />

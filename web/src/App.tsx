@@ -61,16 +61,25 @@ import { ScrollDirection, ScrollDirectionTracker } from './utils/scrollDirection
 import { refreshUserModelSettings, resetUserModelSettingsCache } from './utils/models';
 import { resetUserChatSettingsCache } from './utils/chatSettings';
 import {
+  countDefaultUserConversations,
+  isAutomatedSession,
+  isAutomatedSessionRole,
+} from './utils/conversationOrigin';
+import {
   UnreadConversationMap,
   clearUnreadForSelection,
   clearUnreadForSession,
+  countUnreadAutomatedSessions,
   countUnreadConversations,
+  enrichAndPruneAutomatedUnread,
   enrichAndPruneUnread,
   isActiveSessionStatus,
   isCompletionStatus,
   isSelectionViewingSession,
   markSessionUnread,
+  readUnreadAutomatedSessions,
   readUnreadConversations,
+  saveUnreadAutomatedSessions,
   saveUnreadConversations,
 } from './utils/unreadConversations';
 
@@ -196,6 +205,7 @@ export function App() {
   const [wsConnected, setWsConnected] = useState(true);
   const [syncGeneration, setSyncGeneration] = useState(0);
   const [unreadConversations, setUnreadConversations] = useState<UnreadConversationMap>({});
+  const [unreadAutomatedSessions, setUnreadAutomatedSessions] = useState<UnreadConversationMap>({});
   const [unreadOwnerId, setUnreadOwnerId] = useState<string | null>(null);
   const [notifications, setNotifications] = useState<NotificationRecord[]>([]);
   const [notificationUnreadCount, setNotificationUnreadCount] = useState(0);
@@ -311,6 +321,7 @@ export function App() {
         }
       }
       setUnreadConversations((prev) => clearUnreadForSelection(prev, targetSelection, sessList, localList));
+      setUnreadAutomatedSessions((prev) => clearUnreadForSelection(prev, targetSelection, sessList, localList));
     },
     []
   );
@@ -336,10 +347,18 @@ export function App() {
           }
           return enriched;
         });
+        setUnreadAutomatedSessions((prev) => {
+          const enriched = enrichAndPruneAutomatedUnread(prev, nextSessions, true);
+          if (viewRef.current === 'chat' && chatSelectionRef.current && isTabVisible()) {
+            return clearUnreadForSelection(enriched, chatSelectionRef.current, nextSessions, localSessionsRef.current);
+          }
+          return enriched;
+        });
         return;
       }
 
-      const newlyCompleted: AgentSession[] = [];
+      const newlyCompletedUser: AgentSession[] = [];
+      const newlyCompletedAutomated: AgentSession[] = [];
       const newlyActive: AgentSession[] = [];
 
       for (const s of nextSessions) {
@@ -383,8 +402,10 @@ export function App() {
           );
           if (viewing) {
             recordSessionReadNow(s.id);
+          } else if (isAutomatedSession(s)) {
+            newlyCompletedAutomated.push(s);
           } else {
-            newlyCompleted.push(s);
+            newlyCompletedUser.push(s);
           }
         }
       }
@@ -394,7 +415,7 @@ export function App() {
         for (const s of newlyActive) {
           next = clearUnreadForSession(next, s);
         }
-        for (const s of newlyCompleted) {
+        for (const s of newlyCompletedUser) {
           if (!isCompletionStatus(s.status)) continue;
           next = markSessionUnread(next, {
             sessionId: s.id,
@@ -405,6 +426,23 @@ export function App() {
           });
         }
         return enrichAndPruneUnread(next, nextSessions, localSessionsRef.current, true);
+      });
+      setUnreadAutomatedSessions((prev) => {
+        let next = prev;
+        for (const s of newlyActive) {
+          next = clearUnreadForSession(next, s);
+        }
+        for (const s of newlyCompletedAutomated) {
+          if (!isCompletionStatus(s.status)) continue;
+          next = markSessionUnread(next, {
+            sessionId: s.id,
+            status: s.status,
+            completedAt: s.updated_at || new Date().toISOString(),
+            agentId: s.agent_id,
+            externalSessionId: s.external_session_id,
+          });
+        }
+        return enrichAndPruneAutomatedUnread(next, nextSessions, true);
       });
     },
     [recordSessionReadNow]
@@ -1304,6 +1342,47 @@ export function App() {
     }
   }, [markNotificationsReadByTarget]);
 
+  const handleClearAutomatedUnread = useCallback((sessionId: string) => {
+    lastReadAtRef.current.set(sessionId, Date.now());
+    const matched = sessionsRef.current.find((s) => s.id === sessionId);
+    setUnreadAutomatedSessions((prev) =>
+      clearUnreadForSession(prev, {
+        id: sessionId,
+        agent_id: matched?.agent_id,
+        external_session_id: matched?.external_session_id,
+      })
+    );
+  }, []);
+
+  const handleClearAllAutomatedUnread = useCallback((sessionIds?: string[]) => {
+    const now = Date.now();
+    if (!sessionIds || sessionIds.length === 0) {
+      for (const s of sessionsRef.current) {
+        if (isAutomatedSession(s)) {
+          lastReadAtRef.current.set(s.id, now);
+        }
+      }
+      setUnreadAutomatedSessions({});
+      return;
+    }
+    const idSet = new Set(sessionIds);
+    for (const sid of idSet) {
+      lastReadAtRef.current.set(sid, now);
+    }
+    setUnreadAutomatedSessions((prev) => {
+      let next = prev;
+      for (const sid of idSet) {
+        const matched = sessionsRef.current.find((s) => s.id === sid);
+        next = clearUnreadForSession(next, {
+          id: sid,
+          agent_id: matched?.agent_id,
+          external_session_id: matched?.external_session_id,
+        });
+      }
+      return next;
+    });
+  }, []);
+
   const handleMarkAllRead = useCallback(() => {
     const now = Date.now();
     for (const s of sessionsRef.current) {
@@ -1480,11 +1559,13 @@ export function App() {
     if (!user?.id) {
       setUnreadOwnerId(null);
       setUnreadConversations({});
+      setUnreadAutomatedSessions({});
       return;
     }
 
     const stored = readUnreadConversations(user.id);
     setUnreadConversations(stored);
+    setUnreadAutomatedSessions(readUnreadAutomatedSessions(user.id));
     setUnreadOwnerId(user.id);
   }, [user?.id]);
 
@@ -1493,6 +1574,11 @@ export function App() {
     if (!user?.id || unreadOwnerId !== user.id) return;
     saveUnreadConversations(unreadConversations, user.id);
   }, [user?.id, unreadOwnerId, unreadConversations]);
+
+  useEffect(() => {
+    if (!user?.id || unreadOwnerId !== user.id) return;
+    saveUnreadAutomatedSessions(unreadAutomatedSessions, user.id);
+  }, [user?.id, unreadOwnerId, unreadAutomatedSessions]);
 
   // Clear unread mark immediately when the user views a conversation
   useEffect(() => {
@@ -1595,6 +1681,7 @@ export function App() {
             setSessions(nextSessions);
             if (isActiveSessionStatus(created.status)) {
               setUnreadConversations((prev) => clearUnreadForSession(prev, created));
+              setUnreadAutomatedSessions((prev) => clearUnreadForSession(prev, created));
             } else if (isCompletionStatus(created.status)) {
               const completionStatus = created.status;
               const viewing = isSelectionViewingSession(
@@ -1608,6 +1695,16 @@ export function App() {
               );
               if (viewing) {
                 recordSessionReadNow(created.id);
+              } else if (isAutomatedSession(created)) {
+                setUnreadAutomatedSessions((prev) =>
+                  markSessionUnread(prev, {
+                    sessionId: created.id,
+                    status: completionStatus,
+                    completedAt: created.updated_at || new Date().toISOString(),
+                    agentId: created.agent_id,
+                    externalSessionId: created.external_session_id,
+                  })
+                );
               } else {
                 setUnreadConversations((prev) =>
                   markSessionUnread(prev, {
@@ -1644,6 +1741,7 @@ export function App() {
             setSessions(nextSessions);
             if (isActiveSessionStatus(updated.status)) {
               setUnreadConversations((prev) => clearUnreadForSession(prev, updated));
+              setUnreadAutomatedSessions((prev) => clearUnreadForSession(prev, updated));
             } else if (isCompletionStatus(updated.status)) {
               const completionStatus = updated.status;
               const transitionedFromActive = isActiveSessionStatus(prevStatus);
@@ -1671,6 +1769,17 @@ export function App() {
                 if (viewing) {
                   recordSessionReadNow(updated.id);
                   setUnreadConversations((prev) => clearUnreadForSession(prev, updated));
+                  setUnreadAutomatedSessions((prev) => clearUnreadForSession(prev, updated));
+                } else if (isAutomatedSession(updated)) {
+                  setUnreadAutomatedSessions((prev) =>
+                    markSessionUnread(prev, {
+                      sessionId: updated.id,
+                      status: completionStatus,
+                      completedAt: updated.updated_at || new Date().toISOString(),
+                      agentId: updated.agent_id,
+                      externalSessionId: updated.external_session_id,
+                    })
+                  );
                 } else {
                   setUnreadConversations((prev) =>
                     markSessionUnread(prev, {
@@ -1686,6 +1795,9 @@ export function App() {
                 setUnreadConversations((prev) =>
                   enrichAndPruneUnread(prev, nextSessions, localSessionsRef.current, sessionsHydratedRef.current)
                 );
+                setUnreadAutomatedSessions((prev) =>
+                  enrichAndPruneAutomatedUnread(prev, nextSessions, sessionsHydratedRef.current)
+                );
               }
             }
             scheduleSessionsSync();
@@ -1696,6 +1808,9 @@ export function App() {
             const nextStatus = String(msg.payload.status || '');
             const nowISO = new Date().toISOString();
             const existing = sessionsRef.current.find((s) => s.id === sid);
+            const isAuto =
+              isAutomatedSession(existing) ||
+              isAutomatedSessionRole(typeof msg.payload?.session_role === 'string' ? msg.payload.session_role : undefined);
             if (nextStatus) {
               prevSessionStatusRef.current.set(sid, nextStatus);
               const nextSessions = sessionsRef.current.map((s) =>
@@ -1711,6 +1826,7 @@ export function App() {
               };
               if (isActiveSessionStatus(nextStatus)) {
                 setUnreadConversations((prev) => clearUnreadForSession(prev, sessionInfo));
+                setUnreadAutomatedSessions((prev) => clearUnreadForSession(prev, sessionInfo));
               } else if (isCompletionStatus(nextStatus)) {
                 const viewing = isSelectionViewingSession(
                   viewRef.current,
@@ -1724,6 +1840,17 @@ export function App() {
                 if (viewing) {
                   recordSessionReadNow(sid);
                   setUnreadConversations((prev) => clearUnreadForSession(prev, sessionInfo));
+                  setUnreadAutomatedSessions((prev) => clearUnreadForSession(prev, sessionInfo));
+                } else if (isAuto) {
+                  setUnreadAutomatedSessions((prev) =>
+                    markSessionUnread(prev, {
+                      sessionId: sid,
+                      status: nextStatus,
+                      completedAt: nowISO,
+                      agentId: existing?.agent_id,
+                      externalSessionId: existing?.external_session_id,
+                    })
+                  );
                 } else {
                   setUnreadConversations((prev) =>
                     markSessionUnread(prev, {
@@ -2180,10 +2307,15 @@ export function App() {
   const onlineAgentsCount = agents.filter((a) => a.status === 'online').length;
   const updatableAgentsCount = agents.filter((a) => a.status === 'online' && a.update_available).length;
   const runningSessionsCount = sessions.filter(
-    (s) => s.status === 'running' || s.status === 'waiting_permission'
+    (s) => !isAutomatedSession(s) && (s.status === 'running' || s.status === 'waiting_permission')
+  ).length;
+  const runningAutomatedSessionsCount = sessions.filter(
+    (s) => isAutomatedSession(s) && (s.status === 'running' || s.status === 'waiting_permission')
   ).length;
   const unreadConversationsCount = countUnreadConversations(unreadConversations, sessions, localSessions);
-  const totalConversations = sessions.length + localSessions.length;
+  const unreadAutomatedCount = countUnreadAutomatedSessions(unreadAutomatedSessions, sessions);
+  const hasKanbanAutomatedActivity = runningAutomatedSessionsCount > 0 || unreadAutomatedCount > 0;
+  const totalConversations = countDefaultUserConversations(sessions, localSessions);
 
   const isFixedViewportView = view === 'chat' || view === 'shell';
   const isChatHistoryVisible = view === 'chat' && isHistorySidebarOpen;
@@ -2296,7 +2428,9 @@ export function App() {
                     ? `${label} (${updatableAgentsCount} 件の更新あり)`
                     : id === 'chat' && unreadConversationsCount > 0
                       ? `${label} (${unreadConversationsCount} 件の未読完了あり)`
-                      : label
+                      : id === 'kanban' && hasKanbanAutomatedActivity
+                        ? `${label} (自動実行: 実行中 ${runningAutomatedSessionsCount} 件 / 新着完了 ${unreadAutomatedCount} 件)`
+                        : label
                 }
                 className={`inline-flex items-center gap-1.5 px-2 sm:px-3 py-1.5 rounded-lg transition shrink-0 ${id === 'chat' ? 'lg:min-w-24' : ''} ${
                   view === id
@@ -2313,6 +2447,23 @@ export function App() {
                       view === 'chat' ? 'bg-sky-300 ring-1 ring-white/40' : 'bg-sky-400 shadow-[0_0_6px_rgba(56,189,248,0.7)]'
                     }`}
                     title={`処理完了の未読会話が ${unreadConversationsCount} 件あります`}
+                  />
+                )}
+                {id === 'kanban' && hasKanbanAutomatedActivity && (
+                  <span
+                    data-testid="nav-kanban-auto-dot"
+                    className={`w-2 h-2 rounded-full shrink-0 ${
+                      runningAutomatedSessionsCount > 0 ? 'animate-pulse ' : ''
+                    }${
+                      view === 'kanban'
+                        ? 'bg-amber-300 ring-1 ring-white/40'
+                        : 'bg-amber-400 shadow-[0_0_6px_rgba(251,191,36,0.7)]'
+                    }`}
+                    title={
+                      runningAutomatedSessionsCount > 0
+                        ? `自動実行が ${runningAutomatedSessionsCount} 件稼働中`
+                        : `自動実行の新着完了が ${unreadAutomatedCount} 件あります`
+                    }
                   />
                 )}
                 {id === 'agents' && updatableAgentsCount > 0 && (
@@ -2570,6 +2721,9 @@ export function App() {
                 navigateTo('chat', { source: 'managed', id: sessionId });
               }}
               onOpenModelSettings={() => navigateTo('settings', null, false, 'models')}
+              unreadAutomatedSessions={unreadAutomatedSessions}
+              onClearAutomatedUnread={handleClearAutomatedUnread}
+              onClearAllAutomatedUnread={handleClearAllAutomatedUnread}
               liveEvents={liveEvents}
               syncGeneration={syncGeneration}
             />
@@ -2626,6 +2780,7 @@ export function App() {
 
       <NotificationToast
         items={toastNotifications}
+        appBarVisible={showAppBar}
         onDismiss={dismissToast}
         onOpen={handleOpenNotification}
       />

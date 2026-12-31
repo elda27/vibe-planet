@@ -1036,3 +1036,66 @@ test('displays provider/model metadata and allows expanding long notification de
   await toggleBtn.click();
   await expect(bodyEl).toHaveClass(/line-clamp-3/);
 });
+
+test('renders notification toast at the top of the screen below the app bar on desktop and mobile', async ({ page }) => {
+  let wsRoute: WebSocketRoute | null = null;
+  await setupBaseRoutes(page, {
+    onEventsSocket: (ws) => {
+      wsRoute = ws;
+    },
+  });
+
+  const settingsLoaded = page.waitForResponse(
+    (res) => res.url().includes('/api/v1/notifications/settings') && res.request().method() === 'GET'
+  );
+  await page.setViewportSize({ width: 1280, height: 720 });
+  await page.goto('/#kanban');
+  await settingsLoaded;
+  await expect(page.getByTestId('notification-bell-button')).toBeVisible();
+  await expect.poll(() => wsRoute).not.toBeNull();
+
+  wsRoute!.send(
+    JSON.stringify({
+      type: 'notification.created',
+      payload: {
+        id: 'notif-top-1',
+        kind: 'session.completed',
+        severity: 'success',
+        title: 'セッション完了: Top Toast Check',
+        body: '画面上部に表示されることを確認します',
+        session_id: 'sess-top-1',
+        url: '/#chat/s/sess-top-1',
+        created_at: '2026-12-16T10:20:00Z',
+      },
+    })
+  );
+
+  const toast = page.getByTestId('notification-toast');
+  await expect(toast).toBeVisible();
+
+  const headerBox = await page.locator('header').boundingBox();
+  const desktopToastBox = await toast.boundingBox();
+  expect(headerBox).not.toBeNull();
+  expect(desktopToastBox).not.toBeNull();
+  // Positioned near the top of the viewport, cleanly below the header bar
+  expect(desktopToastBox!.y).toBeGreaterThanOrEqual(headerBox!.y + headerBox!.height);
+  expect(desktopToastBox!.y).toBeLessThan(720 / 3);
+  // Horizontally centered so it does not collide with the right-aligned Notification Center popover
+  const desktopCenterX = desktopToastBox!.x + desktopToastBox!.width / 2;
+  expect(Math.abs(desktopCenterX - 1280 / 2)).toBeLessThanOrEqual(4);
+
+  // Also verify mobile viewport keeps the toast at the top and within screen bounds
+  await page.setViewportSize({ width: 390, height: 844 });
+  const mobileToastBox = await toast.boundingBox();
+  expect(mobileToastBox).not.toBeNull();
+  expect(mobileToastBox!.y).toBeGreaterThanOrEqual(headerBox!.y + headerBox!.height);
+  expect(mobileToastBox!.y).toBeLessThan(844 / 3);
+  expect(mobileToastBox!.x).toBeGreaterThanOrEqual(0);
+  expect(mobileToastBox!.x + mobileToastBox!.width).toBeLessThanOrEqual(390);
+  const mobileCenterX = mobileToastBox!.x + mobileToastBox!.width / 2;
+  expect(Math.abs(mobileCenterX - 390 / 2)).toBeLessThanOrEqual(4);
+
+  // Settings description also reflects top placement
+  await page.goto('/#settings/notifications');
+  await expect(page.getByText('画面を開いているときに画面上部に通知バナーを表示します。')).toBeVisible();
+});
