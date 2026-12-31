@@ -4,16 +4,22 @@ import { sanitizeNotificationURL } from '../utils/notifications';
 
 interface Props {
   items: NotificationRecord[];
+  appBarVisible?: boolean;
   onDismiss: (id: string) => void;
   onOpen: (notif: NotificationRecord, safeURL: string) => void;
 }
 
-export function NotificationToast({ items, onDismiss, onOpen }: Props) {
+export function NotificationToast({ items, appBarVisible = true, onDismiss, onOpen }: Props) {
   if (items.length === 0) return null;
 
   return (
     <div
-      className="fixed bottom-4 right-4 z-50 flex flex-col gap-2 w-[calc(100vw-2rem)] max-w-sm pointer-events-none"
+      data-testid="notification-toast-container"
+      className={`fixed left-1/2 -translate-x-1/2 z-50 flex flex-col gap-2 w-[calc(100vw-2rem)] max-w-sm pointer-events-none transition-[top] duration-200 ${
+        appBarVisible
+          ? 'top-[calc(3.5rem+0.75rem+env(safe-area-inset-top))]'
+          : 'top-[max(1rem,env(safe-area-inset-top))]'
+      }`}
       aria-live="polite"
     >
       {items.map((n) => {
