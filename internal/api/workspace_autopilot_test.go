@@ -927,3 +927,188 @@ func TestWorkspaceScopeEnforcementBlocksOutOfScopeWorkDirAndPrompts(t *testing.T
 		t.Fatalf("expected MCP list_projects with another user's kanban_workspace_id to fail, got: %s", crossTenantBody)
 	}
 }
+
+func TestWorkspaceAutopilotPromptsIncludeDoneCompletionGuidance(t *testing.T) {
+	kw := store.KanbanWorkspace{
+		ID:          "kw-done-guide",
+		OwnerUserID: "user-alice",
+		Name:        "Ops",
+		ProjectIDs:  []string{"proj-alice"},
+	}
+	proj := store.Project{ID: "proj-alice", Name: "Web App", RepoPath: "/work/app"}
+	openTasks := []store.Task{
+		{
+			ID:        "task-open-1",
+			ProjectID: "proj-alice",
+			Title:     "依存更新タスク",
+			Status:    "in_progress",
+			Priority:  "medium",
+			DecisionBrief: store.TaskDecisionBrief{
+				CompletionCriteria: []string{"go.mod のパッチ更新とテスト合格"},
+			},
+		},
+	}
+
+	chatPrompt := buildWorkspaceChatPrompt(kw, []store.Project{proj}, nil, openTasks, "状況確認して")
+	for _, want := range []string{
+		`"status": "done"`,
+		"update_task",
+		"完了条件",
+		"completion_criteria",
+		"go.mod のパッチ更新とテスト合格",
+		"route:followup",
+		"parent_task_id",
+	} {
+		if !strings.Contains(chatPrompt, want) {
+			t.Fatalf("expected buildWorkspaceChatPrompt to contain %q, got:\n%s", want, chatPrompt)
+		}
+	}
+
+	autoHint := appendAutonomousKanbanHint("定期チェックを実行してください", kw, &proj, []store.Project{proj}, openTasks)
+	for _, want := range []string{
+		`"status":"done"`,
+		"update_task",
+		"完了条件",
+		"completion_criteria",
+		"go.mod のパッチ更新とテスト合格",
+		"route:followup",
+		"parent_task_id",
+	} {
+		if !strings.Contains(autoHint, want) {
+			t.Fatalf("expected appendAutonomousKanbanHint to contain %q, got:\n%s", want, autoHint)
+		}
+	}
+}
+
+func TestWorkspaceActionsPersistCompletionCriteriaAndFollowUpTasks(t *testing.T) {
+	srv := newTestServer(t)
+	fs := newFakeTenantResourceStore()
+	srv.resources = fs
+
+	fs.projects["proj-alice"] = store.Project{
+		ID:          "proj-alice",
+		OwnerUserID: "user-alice",
+		Name:        "App",
+		RepoPath:    "/work/app",
+	}
+	fs.kanbanWorkspaces["kw-1"] = store.KanbanWorkspace{
+		ID:          "kw-1",
+		OwnerUserID: "user-alice",
+		Name:        "Ops",
+		ProjectIDs:  []string{"proj-alice"},
+	}
+	fs.tasks["task-main"] = store.Task{
+		ID:          "task-main",
+		OwnerUserID: "user-alice",
+		ProjectID:   "proj-alice",
+		Title:       "脆弱性パッチ適用",
+		Status:      "in_progress",
+		Priority:    "high",
+	}
+
+	actions := []WorkspaceAction{
+		// 1. Update main task (omitting task_id -> falls back to boundTaskID) with completion criteria & status=done
+		{
+			Type: "update_task",
+			Task: &WorkspaceActionTask{
+				Status:             "done",
+				AutomationNote:     "パッチ適用とユニットテスト完了。残件は別タスクへ切り出し。",
+				CompletionCriteria: []string{"パッチバージョンへ更新", "ユニットテスト合格"},
+				DecisionBrief: &store.TaskDecisionBrief{
+					ChecksCompleted: []string{"パッチバージョンへ更新", "ユニットテスト合格"},
+				},
+			},
+		},
+		// 2. Create separate follow-up task with its own completion_criteria
+		{
+			Type: "create_task",
+			Task: &WorkspaceActionTask{
+				ProjectID:          "proj-alice",
+				Title:              "残件: ステージング環境での負荷試験",
+				Status:             "todo",
+				Priority:           "medium",
+				ParentTaskID:       "task-main",
+				Labels:             []string{"route:followup"},
+				CompletionCriteria: []string{"ステージング負荷試験でエラー率 0% を確認"},
+			},
+		},
+	}
+
+	results := srv.executeWorkspaceActionsForSession(context.Background(), "user-alice", "kw-1", "workspace_auto", "sess-auto-1", "task-main", actions)
+	if len(results) != 2 || results[0].Status != "applied" || results[1].Status != "applied" {
+		t.Fatalf("expected both actions applied, got %+v", results)
+	}
+
+	mainTask := fs.tasks["task-main"]
+	if mainTask.Status != "done" {
+		t.Fatalf("expected task-main status=done, got %q", mainTask.Status)
+	}
+	if len(mainTask.DecisionBrief.CompletionCriteria) != 2 || len(mainTask.DecisionBrief.ChecksCompleted) != 2 {
+		t.Fatalf("expected completion_criteria & checks_completed persisted on task-main, got %+v", mainTask.DecisionBrief)
+	}
+
+	var followUp *store.Task
+	for id, tk := range fs.tasks {
+		if id != "task-main" && tk.ParentTaskID == "task-main" {
+			cp := tk
+			followUp = &cp
+			break
+		}
+	}
+	if followUp == nil {
+		t.Fatalf("expected follow-up task linked to task-main, tasks=%+v", fs.tasks)
+	}
+	if len(followUp.DecisionBrief.CompletionCriteria) != 1 || followUp.DecisionBrief.CompletionCriteria[0] != "ステージング負荷試験でエラー率 0% を確認" {
+		t.Fatalf("expected follow-up completion_criteria persisted, got %+v", followUp.DecisionBrief.CompletionCriteria)
+	}
+}
+
+func TestMCPCreateAndUpdateTaskCompletionCriteria(t *testing.T) {
+	srv := newTestServer(t)
+	fs := newFakeTenantResourceStore()
+	srv.resources = fs
+	fs.projects["proj-alice"] = store.Project{
+		ID:          "proj-alice",
+		OwnerUserID: "user-alice",
+		Name:        "App",
+		RepoPath:    "/work/app",
+	}
+
+	authed := srv.authedMux()
+	callMCP := func(body string) string {
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/mcp", bytes.NewBufferString(body))
+		req = req.WithContext(auth.WithPrincipal(req.Context(), alicePrincipal()))
+		rec := httptest.NewRecorder()
+		authed.ServeHTTP(rec, req)
+		return rec.Body.String()
+	}
+
+	toolsList := callMCP(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`)
+	if !strings.Contains(toolsList, "completion_criteria") {
+		t.Fatalf("expected MCP tools/list to expose completion_criteria, got: %s", toolsList)
+	}
+
+	createBody := callMCP(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"create_task","arguments":{"project_id":"proj-alice","title":"API修正","status":"in_progress","completion_criteria":["エンドポイント修正","テスト合格"]}}}`)
+	if strings.Contains(createBody, `"error"`) {
+		t.Fatalf("MCP create_task failed: %s", createBody)
+	}
+	var createdTask store.Task
+	for _, tk := range fs.tasks {
+		if tk.Title == "API修正" {
+			createdTask = tk
+			break
+		}
+	}
+	if len(createdTask.DecisionBrief.CompletionCriteria) != 2 {
+		t.Fatalf("expected MCP create_task to persist 2 completion_criteria, got %+v", createdTask.DecisionBrief)
+	}
+
+	updateBody := callMCP(`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"update_task","arguments":{"task_id":"` + createdTask.ID + `","status":"done","completion_criteria":["エンドポイント修正","テスト合格","ドキュメント更新"],"automation_note":"完了条件を達成"}}}`)
+	if strings.Contains(updateBody, `"error"`) {
+		t.Fatalf("MCP update_task failed: %s", updateBody)
+	}
+	updated := fs.tasks[createdTask.ID]
+	if updated.Status != "done" || len(updated.DecisionBrief.CompletionCriteria) != 3 {
+		t.Fatalf("expected MCP update_task to set status=done and 3 completion_criteria, got %+v", updated)
+	}
+}

@@ -510,4 +510,150 @@ func TestHubTaskAutomationStateTransitions(t *testing.T) {
 		t.Fatalf("expected attempt finished as review, got %+v", fs.finished)
 	}
 	<-ch
+
+	// 5. completed when task was already marked done (e.g. via MCP update_task or vp-workspace-actions)
+	// -> keeps done (does NOT revert to in_review), preserves structured automation_note, and finishes attempt as completed.
+	fs.tasks["task-1"] = store.Task{
+		ID:             "task-1",
+		OwnerUserID:    "user-alice",
+		ProjectID:      "proj-1",
+		Title:          "Apply Terraform changes",
+		Status:         "done",
+		AgentStatus:    "running",
+		AutomationNote: "完了条件を満たしたためクローズ（残件は別タスク起票済）",
+	}
+	h.applyTaskAutomationTransition(context.Background(), fs, "user-alice", "task-1", "sess-3", "completed", nil, "raw trailing assistant message")
+	got = fs.tasks["task-1"]
+	if got.Status != "done" || got.AgentStatus != "completed" {
+		t.Fatalf("expected already-done task to stay done after completed, got %+v", got)
+	}
+	if got.AutomationNote != "完了条件を満たしたためクローズ（残件は別タスク起票済）" {
+		t.Fatalf("expected structured automation_note preserved on done task, got %q", got.AutomationNote)
+	}
+	if len(fs.finished) != 3 || fs.finished[2].status != "completed" {
+		t.Fatalf("expected attempt finished as completed for done task, got %+v", fs.finished)
+	}
+	<-ch
+}
+
+func TestHubCompletedFlowRunsWorkspaceActionsBeforeTaskTransition(t *testing.T) {
+	h := NewHub(nil)
+	fs := &fakeTaskAutomationStore{
+		tasks: map[string]store.Task{
+			"task-1": {
+				ID:          "task-1",
+				OwnerUserID: "user-alice",
+				ProjectID:   "proj-1",
+				Title:       "Bounded task",
+				Status:      "in_progress",
+				AgentStatus: "running",
+			},
+		},
+	}
+
+	var transitionedStatuses []string
+	h.SetTaskTransitionCallback(func(_ string, _, after store.Task) {
+		transitionedStatuses = append(transitionedStatuses, after.Status)
+	})
+	h.SetSessionCompletedCallback(func(userID string, sess store.AgentSession) {
+		// Simulate vp-workspace-actions marking the task done before applyTaskAutomationTransition runs.
+		tk, err := fs.GetTask(context.Background(), userID, sess.TaskID)
+		if err != nil {
+			t.Errorf("GetTask failed: %v", err)
+			return
+		}
+		tk.Status = "done"
+		tk.AutomationNote = "完了条件を達成しクローズ"
+		_, _ = fs.UpdateTask(context.Background(), userID, tk)
+	})
+
+	sess := store.AgentSession{
+		ID:          "sess-done-order",
+		OwnerUserID: "user-alice",
+		TaskID:      "task-1",
+	}
+	h.runSessionCompletedFlow(context.Background(), fs, "user-alice", sess, nil, "trailing output")
+
+	got := fs.tasks["task-1"]
+	if got.Status != "done" || got.AgentStatus != "completed" {
+		t.Fatalf("expected task to end in status=done agent_status=completed, got %+v", got)
+	}
+	if got.AutomationNote != "完了条件を達成しクローズ" {
+		t.Fatalf("expected automation note from workspace actions preserved, got %q", got.AutomationNote)
+	}
+	for _, st := range transitionedStatuses {
+		if st == "in_review" {
+			t.Fatalf("task closed by workspace actions must never spuriously transition to in_review: %v", transitionedStatuses)
+		}
+	}
+	if len(fs.finished) != 1 || fs.finished[0].status != "completed" {
+		t.Fatalf("expected attempt finished as completed, got %+v", fs.finished)
+	}
+}
+
+func TestShouldEmitSessionCompletedForTaskOrWorkspace(t *testing.T) {
+	if !shouldEmitSessionCompleted(store.AgentSession{KanbanWorkspaceID: "kw-1"}) {
+		t.Fatalf("expected true for kanban workspace session")
+	}
+	if !shouldEmitSessionCompleted(store.AgentSession{TaskID: "task-1"}) {
+		t.Fatalf("expected true for task-linked session")
+	}
+	if shouldEmitSessionCompleted(store.AgentSession{ID: "sess-plain"}) {
+		t.Fatalf("expected false for plain session with neither workspace nor task")
+	}
+}
+
+func TestHubEmitSessionNotificationSkipsAutomatedSessionsButKeepsTerminalStatus(t *testing.T) {
+	h := NewHub(nil)
+
+	notifyCh := make(chan SessionNotificationEvent, 8)
+	statusCh := make(chan string, 8)
+	h.SetSessionNotificationCallback(func(ev SessionNotificationEvent) {
+		notifyCh <- ev
+	})
+	h.SetSessionStatusCallback(func(_ string, sess store.AgentSession, status, _ string) {
+		statusCh <- sess.ID + ":" + status
+	})
+
+	// Automated sessions must NOT emit session notifications, yet runSessionCompletedFlow
+	// must still emit terminal status so schedule/hook runs transition cleanly.
+	for _, role := range []string{"workspace_schedule", "workspace_auto", "kanban_hook"} {
+		sess := store.AgentSession{
+			ID:                "sess-" + role,
+			OwnerUserID:       "user-alice",
+			KanbanWorkspaceID: "kw-1",
+			SessionRole:       role,
+		}
+		h.runSessionCompletedFlow(context.Background(), nil, "user-alice", sess, nil, "done")
+		select {
+		case gotStatus := <-statusCh:
+			if gotStatus != sess.ID+":completed" {
+				t.Fatalf("expected status callback for %s, got %q", sess.ID, gotStatus)
+			}
+		case <-time.After(time.Second):
+			t.Fatalf("timed out waiting for terminal status callback for %s", sess.ID)
+		}
+	}
+
+	// User-initiated session MUST emit session notification.
+	userSess := store.AgentSession{
+		ID:          "sess-user-chat",
+		OwnerUserID: "user-alice",
+		SessionRole: "workspace_chat",
+	}
+	h.runSessionCompletedFlow(context.Background(), nil, "user-alice", userSess, nil, "reply ready")
+
+	select {
+	case ev := <-notifyCh:
+		if ev.Session.ID != "sess-user-chat" || ev.Kind != "session.completed" {
+			t.Fatalf("expected only user session notification, got %+v", ev)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for user session notification")
+	}
+	select {
+	case extra := <-notifyCh:
+		t.Fatalf("unexpected extra notification emitted: %+v", extra)
+	case <-time.After(100 * time.Millisecond):
+	}
 }

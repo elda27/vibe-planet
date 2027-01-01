@@ -481,6 +481,9 @@ export function NotificationSettingsPanel({ onSettingsChanged, onSubscriptionCha
             <Bell className="w-4 h-4 text-indigo-400" />
             <h2 className="text-sm font-semibold text-white">通知対象イベント</h2>
           </div>
+          <p className="text-xs text-slate-400">
+            ユーザー発信の会話のみ通知対象です（定期実行・自律実行・Kanban Hook などの自動セッションは通知されません）。
+          </p>
           <div className="space-y-2">
             <SettingToggle
               label="セッション完了"

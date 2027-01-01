@@ -28,14 +28,15 @@ type agentKey struct {
 }
 
 type agentConn struct {
-	ident      vpcrypto.AgentIdentity
-	mode       string
-	remoteIP   string
-	ws         *websocket.Conn
-	writeMu    sync.Mutex
-	pendingMu  sync.Mutex
-	pending    map[string]chan Envelope
-	cancelFunc context.CancelFunc
+	ident       vpcrypto.AgentIdentity
+	mode        string
+	remoteIP    string
+	connectedAt time.Time
+	ws          *websocket.Conn
+	writeMu     sync.Mutex
+	pendingMu   sync.Mutex
+	pending     map[string]chan Envelope
+	cancelFunc  context.CancelFunc
 }
 
 func (ac *agentConn) send(ctx context.Context, env Envelope) error {
@@ -65,6 +66,9 @@ type Hub struct {
 	onSessionNotify    func(ev SessionNotificationEvent)
 	onSessionCompleted func(userID string, sess store.AgentSession)
 	onSessionStatus    func(userID string, sess store.AgentSession, status, detail string)
+
+	recentStartsMu      sync.Mutex
+	recentSessionStarts map[string]time.Time
 }
 
 // SessionNotificationEvent describes a user-notifiable agent session milestone
@@ -90,13 +94,50 @@ type popTicket struct {
 
 func NewHub(st *store.Store) *Hub {
 	return &Hub{
-		store:         st,
-		events:        NewEventBroker(),
-		terminals:     NewTerminalBroker(),
-		conns:         make(map[agentKey]*agentConn),
-		popChallenges: make(map[string]popChallenge),
-		popTickets:    make(map[string]popTicket),
+		store:               st,
+		events:              NewEventBroker(),
+		terminals:           NewTerminalBroker(),
+		conns:               make(map[agentKey]*agentConn),
+		popChallenges:       make(map[string]popChallenge),
+		popTickets:          make(map[string]popTicket),
+		recentSessionStarts: make(map[string]time.Time),
 	}
+}
+
+const recentSessionStartWindow = 30 * time.Second
+
+func (h *Hub) recordRecentSessionStart(sessionID string) {
+	sid := strings.TrimSpace(sessionID)
+	if sid == "" {
+		return
+	}
+	now := time.Now().UTC()
+	h.recentStartsMu.Lock()
+	if h.recentSessionStarts == nil {
+		h.recentSessionStarts = make(map[string]time.Time)
+	}
+	cutoff := now.Add(-recentSessionStartWindow)
+	for k, ts := range h.recentSessionStarts {
+		if ts.Before(cutoff) {
+			delete(h.recentSessionStarts, k)
+		}
+	}
+	h.recentSessionStarts[sid] = now
+	h.recentStartsMu.Unlock()
+}
+
+func (h *Hub) isRecentSessionStart(sessionID string) bool {
+	sid := strings.TrimSpace(sessionID)
+	if sid == "" {
+		return false
+	}
+	h.recentStartsMu.Lock()
+	ts, ok := h.recentSessionStarts[sid]
+	h.recentStartsMu.Unlock()
+	if !ok {
+		return false
+	}
+	return time.Since(ts) < recentSessionStartWindow
 }
 
 func (h *Hub) Events() *EventBroker       { return h.events }
@@ -145,6 +186,9 @@ func (h *Hub) emitSessionCompleted(userID string, sess store.AgentSession) {
 }
 
 func (h *Hub) emitSessionNotification(ev SessionNotificationEvent) {
+	if ev.Session.IsAutomated() {
+		return
+	}
 	h.hookMu.RLock()
 	fn := h.onSessionNotify
 	h.hookMu.RUnlock()
@@ -283,12 +327,13 @@ func (h *Hub) ServeAgent(ctx context.Context, ws *websocket.Conn, ident vpcrypto
 	ws.SetReadLimit(16 * 1024 * 1024) // 16 MiB max frame for diffs/files
 	connCtx, cancel := context.WithCancel(ctx)
 	ac := &agentConn{
-		ident:      ident,
-		mode:       mode,
-		remoteIP:   remoteIP,
-		ws:         ws,
-		pending:    make(map[string]chan Envelope),
-		cancelFunc: cancel,
+		ident:       ident,
+		mode:        mode,
+		remoteIP:    remoteIP,
+		connectedAt: time.Now().UTC(),
+		ws:          ws,
+		pending:     make(map[string]chan Envelope),
+		cancelFunc:  cancel,
 	}
 
 	key := agentKey{userID: ident.UserID, agentID: ident.AgentID}
@@ -377,6 +422,9 @@ func (h *Hub) ServeAgent(ctx context.Context, ws *websocket.Conn, ident vpcrypto
 		case FrameSessionEvent:
 			h.handleSessionEvent(ident, env.Payload)
 
+		case FrameSessionSync:
+			h.handleSessionSync(ident, ac.connectedAt, env.Payload)
+
 		case FrameTerminalOutput:
 			var out TerminalOutputFrame
 			if err := json.Unmarshal(env.Payload, &out); err == nil {
@@ -435,6 +483,86 @@ func (h *Hub) autoImportDiscoveredProjects(ident vpcrypto.AgentIdentity, remoteI
 	})
 }
 
+type sessionReconcileStore interface {
+	taskAutomationStore
+	ListActiveAgentSessionsByAgent(ctx context.Context, userID, agentID string) ([]store.AgentSession, error)
+	UpdateAgentSessionStatus(ctx context.Context, userID, sessionID, status string) error
+	AppendSessionEvent(ctx context.Context, userID, sessionID, kind string, payload any) (store.SessionEvent, error)
+}
+
+func (h *Hub) handleSessionSync(ident vpcrypto.AgentIdentity, connectedAt time.Time, raw json.RawMessage) {
+	if h.store == nil {
+		return
+	}
+	var frame SessionSyncFrame
+	if err := json.Unmarshal(raw, &frame); err != nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	h.reconcileActiveSessions(ctx, h.store, ident, connectedAt, frame.ActiveSessionIDs)
+}
+
+func (h *Hub) reconcileActiveSessions(ctx context.Context, rs sessionReconcileStore, ident vpcrypto.AgentIdentity, connectedAt time.Time, activeSessionIDs []string) {
+	if rs == nil {
+		return
+	}
+	sessions, err := rs.ListActiveAgentSessionsByAgent(ctx, ident.UserID, ident.AgentID)
+	if err != nil || len(sessions) == 0 {
+		return
+	}
+	activeSet := make(map[string]bool, len(activeSessionIDs))
+	for _, id := range activeSessionIDs {
+		if trimmed := strings.TrimSpace(id); trimmed != "" {
+			activeSet[trimmed] = true
+		}
+	}
+
+	const recoveryMsg = "エージェント上で実行プロセスが見つからないため、セッションを中断終了として復旧しました。"
+	recoveryPayload, _ := json.Marshal(map[string]any{
+		"message":   recoveryMsg,
+		"recovered": true,
+	})
+
+	for _, sess := range sessions {
+		if activeSet[sess.ID] {
+			continue
+		}
+		if h.isRecentSessionStart(sess.ID) {
+			continue
+		}
+		if !connectedAt.IsZero() && sess.UpdatedAt.After(connectedAt) {
+			continue
+		}
+		if ev, err := rs.AppendSessionEvent(ctx, ident.UserID, sess.ID, "system", map[string]any{
+			"message":   recoveryMsg,
+			"recovered": true,
+		}); err == nil {
+			h.events.Publish(ident.UserID, "session.event", ev)
+		}
+		if err := rs.UpdateAgentSessionStatus(ctx, ident.UserID, sess.ID, "failed"); err != nil {
+			slog.Warn("failed to update orphaned session status", "user_id", ident.UserID, "agent_id", ident.AgentID, "session_id", sess.ID, "err", err)
+			continue
+		}
+		h.events.Publish(ident.UserID, "session.status", map[string]any{
+			"session_id": sess.ID,
+			"task_id":    sess.TaskID,
+			"status":     "failed",
+		})
+		if sess.TaskID != "" {
+			h.applyTaskAutomationTransition(ctx, rs, ident.UserID, sess.TaskID, sess.ID, "failed", recoveryPayload, recoveryMsg)
+		}
+		h.emitSessionNotification(SessionNotificationEvent{
+			UserID:  ident.UserID,
+			Session: sess,
+			Kind:    "session.failed",
+			Detail:  recoveryMsg,
+		})
+		h.emitSessionStatus(ident.UserID, sess, "failed", recoveryMsg)
+		slog.Warn("reconciled orphaned active agent session on sync", "user_id", ident.UserID, "agent_id", ident.AgentID, "session_id", sess.ID, "prev_status", sess.Status)
+	}
+}
+
 func (h *Hub) handleSessionEvent(ident vpcrypto.AgentIdentity, raw json.RawMessage) {
 	var f SessionEventFrame
 	if err := json.Unmarshal(raw, &f); err != nil || f.SessionID == "" {
@@ -485,58 +613,49 @@ func (h *Hub) handleSessionEvent(ident vpcrypto.AgentIdentity, raw json.RawMessa
 			"status":     f.Status,
 		})
 		// Agent automation state management: automatically track running, waiting_permission, failed, cancelled, and completed transitions on the Kanban task.
-		var completedDetail string
 		if f.Status == "completed" {
-			var evStore sessionEventLister
-			if h.store != nil {
-				evStore = h.store
-			}
-			completedDetail = resolveCompletedSessionDetail(ctx, evStore, ident.UserID, sess, f.Payload)
-		}
-		if sess.TaskID != "" {
-			h.applyTaskAutomationTransition(ctx, h.store, ident.UserID, sess.TaskID, f.SessionID, f.Status, f.Payload, completedDetail)
-		}
-		switch f.Status {
-		case "waiting_permission":
-			if !permissionNotified && prevStatus != "waiting_permission" {
-				toolName, reqID, detail := extractPermissionDetails(f.Payload)
-				h.emitSessionNotification(SessionNotificationEvent{
-					UserID:    ident.UserID,
-					Session:   sess,
-					Kind:      "permission.requested",
-					Detail:    detail,
-					ToolName:  toolName,
-					RequestID: reqID,
-				})
-			}
-		case "completed":
 			if prevStatus != "completed" {
-				h.emitSessionNotification(SessionNotificationEvent{
-					UserID:  ident.UserID,
-					Session: sess,
-					Kind:    "session.completed",
-					Detail:  completedDetail,
-				})
-				h.emitSessionStatus(ident.UserID, sess, "completed", completedDetail)
-				if strings.TrimSpace(sess.KanbanWorkspaceID) != "" {
-					h.emitSessionCompleted(ident.UserID, sess)
+				var evStore sessionEventLister
+				if h.store != nil {
+					evStore = h.store
 				}
+				completedDetail := resolveCompletedSessionDetail(ctx, evStore, ident.UserID, sess, f.Payload)
+				payloadCopy := append(json.RawMessage(nil), f.Payload...)
+				go h.runSessionCompletedFlow(context.Background(), h.store, ident.UserID, sess, payloadCopy, completedDetail)
 			}
-		case "failed":
-			if prevStatus != "failed" {
-				detail := extractSessionPayloadNote(f.Payload, "")
-				h.emitSessionNotification(SessionNotificationEvent{
-					UserID:  ident.UserID,
-					Session: sess,
-					Kind:    "session.failed",
-					Detail:  detail,
-				})
-				h.emitSessionStatus(ident.UserID, sess, "failed", detail)
+		} else {
+			if sess.TaskID != "" {
+				h.applyTaskAutomationTransition(ctx, h.store, ident.UserID, sess.TaskID, f.SessionID, f.Status, f.Payload, "")
 			}
-		case "cancelled":
-			if prevStatus != "cancelled" {
-				detail := extractSessionPayloadNote(f.Payload, "")
-				h.emitSessionStatus(ident.UserID, sess, "cancelled", detail)
+			switch f.Status {
+			case "waiting_permission":
+				if !permissionNotified && prevStatus != "waiting_permission" {
+					toolName, reqID, detail := extractPermissionDetails(f.Payload)
+					h.emitSessionNotification(SessionNotificationEvent{
+						UserID:    ident.UserID,
+						Session:   sess,
+						Kind:      "permission.requested",
+						Detail:    detail,
+						ToolName:  toolName,
+						RequestID: reqID,
+					})
+				}
+			case "failed":
+				if prevStatus != "failed" {
+					detail := extractSessionPayloadNote(f.Payload, "")
+					h.emitSessionNotification(SessionNotificationEvent{
+						UserID:  ident.UserID,
+						Session: sess,
+						Kind:    "session.failed",
+						Detail:  detail,
+					})
+					h.emitSessionStatus(ident.UserID, sess, "failed", detail)
+				}
+			case "cancelled":
+				if prevStatus != "cancelled" {
+					detail := extractSessionPayloadNote(f.Payload, "")
+					h.emitSessionStatus(ident.UserID, sess, "cancelled", detail)
+				}
 			}
 		}
 	}
@@ -571,6 +690,10 @@ type taskAutomationStore interface {
 	GetTask(ctx context.Context, userID, taskID string) (store.Task, error)
 	UpdateTask(ctx context.Context, userID string, t store.Task) (store.Task, error)
 	FinishTaskAttemptBySession(ctx context.Context, userID, sessionID, status, summary string) error
+}
+
+func shouldEmitSessionCompleted(sess store.AgentSession) bool {
+	return strings.TrimSpace(sess.KanbanWorkspaceID) != "" || strings.TrimSpace(sess.TaskID) != ""
 }
 
 func isTerminalAutomationTaskStatus(status string) bool {
@@ -616,6 +739,38 @@ func extractSessionPayloadNote(payload json.RawMessage, fallback string) string 
 	return store.SanitizeAutomationNote(fallback)
 }
 
+// runSessionCompletedFlow executes completion side-effects in deterministic order:
+// 1. Apply any vp-workspace-actions emitted by the session (e.g. closing the task as "done" and creating follow-up tasks)
+// 2. Reconcile the bound Kanban task's agent_status / status (preserving "done" and avoiding spurious in_review transitions/hooks)
+// 3. Emit completion notifications and terminal schedule/hook run updates.
+func (h *Hub) runSessionCompletedFlow(
+	ctx context.Context,
+	ts taskAutomationStore,
+	userID string,
+	sess store.AgentSession,
+	payload json.RawMessage,
+	completedDetail string,
+) {
+	if shouldEmitSessionCompleted(sess) {
+		h.hookMu.RLock()
+		fn := h.onSessionCompleted
+		h.hookMu.RUnlock()
+		if fn != nil {
+			fn(userID, sess)
+		}
+	}
+	if sess.TaskID != "" {
+		h.applyTaskAutomationTransition(ctx, ts, userID, sess.TaskID, sess.ID, "completed", payload, completedDetail)
+	}
+	h.emitSessionNotification(SessionNotificationEvent{
+		UserID:  userID,
+		Session: sess,
+		Kind:    "session.completed",
+		Detail:  completedDetail,
+	})
+	h.emitSessionStatus(userID, sess, "completed", completedDetail)
+}
+
 func (h *Hub) applyTaskAutomationTransition(ctx context.Context, ts taskAutomationStore, userID, taskID, sessionID, sessionStatus string, payload json.RawMessage, resolvedDetail string) {
 	if ts == nil || strings.TrimSpace(taskID) == "" {
 		return
@@ -649,21 +804,29 @@ func (h *Hub) applyTaskAutomationTransition(ctx context.Context, ts taskAutomati
 			h.notifyTaskTransition(userID, before, updated)
 		}
 	case "completed":
+		alreadyTerminal := isTerminalAutomationTaskStatus(t.Status)
+		existingNote := strings.TrimSpace(t.AutomationNote)
 		summary := strings.TrimSpace(resolvedDetail)
 		if summary == "" {
 			if cand := extractSessionPayloadNote(payload, ""); cand != "" && !IsGenericSessionCompletionNote(cand) {
 				summary = cand
 			}
 		}
-		if summary == "" {
-			if existing := strings.TrimSpace(t.AutomationNote); existing != "" && !IsGenericSessionCompletionNote(existing) {
-				summary = existing
+		if alreadyTerminal && existingNote != "" && !IsGenericSessionCompletionNote(existingNote) {
+			summary = existingNote
+		} else if summary == "" {
+			if existingNote != "" && !IsGenericSessionCompletionNote(existingNote) {
+				summary = existingNote
 			} else {
 				summary = "Agent completed attempt and is ready for review"
 			}
 		}
 		summary = store.SanitizeAutomationNote(summary)
-		_ = ts.FinishTaskAttemptBySession(ctx, userID, sessionID, "review", summary)
+		attemptStatus := "review"
+		if alreadyTerminal {
+			attemptStatus = "completed"
+		}
+		_ = ts.FinishTaskAttemptBySession(ctx, userID, sessionID, attemptStatus, summary)
 		t.AgentStatus = "completed"
 		t.AutomationNote = summary
 		if isActiveAutomationTaskStatus(t.Status) || t.Status == "needs_attention" {
@@ -712,6 +875,12 @@ func (h *Hub) Call(ctx context.Context, userID, agentID, method string, params a
 	rawParams, err := json.Marshal(params)
 	if err != nil {
 		return err
+	}
+	if method == "session.start" {
+		var sp StartSessionParams
+		if json.Unmarshal(rawParams, &sp) == nil && sp.SessionID != "" {
+			h.recordRecentSessionStart(sp.SessionID)
+		}
 	}
 	reqID := uuid.NewString()
 	respCh := make(chan Envelope, 1)

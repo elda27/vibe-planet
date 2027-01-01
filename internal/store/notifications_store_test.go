@@ -97,3 +97,41 @@ func TestSanitizeNotificationTargetIDs(t *testing.T) {
 		t.Fatalf("expected empty slice, got %+v", empty)
 	}
 }
+
+func TestIsAutomatedSessionRole(t *testing.T) {
+	cases := []struct {
+		role string
+		want bool
+	}{
+		{"", false},
+		{"   ", false},
+		{"user", false},
+		{"USER", false},
+		{"workspace_chat", false},
+		{" Workspace_Chat ", false},
+		{"workspace_schedule", true},
+		{"WORKSPACE_SCHEDULE", true},
+		{"workspace_auto", true},
+		{"kanban_hook", true},
+		{"custom_automated_role", true},
+	}
+	for _, tc := range cases {
+		if got := IsAutomatedSessionRole(tc.role); got != tc.want {
+			t.Errorf("IsAutomatedSessionRole(%q) = %v, want %v", tc.role, got, tc.want)
+		}
+		if got := (AgentSession{SessionRole: tc.role}).IsAutomated(); got != tc.want {
+			t.Errorf("AgentSession{SessionRole:%q}.IsAutomated() = %v, want %v", tc.role, got, tc.want)
+		}
+	}
+}
+
+func TestNotificationQueriesExcludeAutomatedSessions(t *testing.T) {
+	for _, role := range []string{"workspace_chat", "user"} {
+		if !strings.Contains(userNotifiableSessionFilterSQL, "'"+role+"'") {
+			t.Errorf("userNotifiableSessionFilterSQL missing allowed user role %q: %s", role, userNotifiableSessionFilterSQL)
+		}
+	}
+	if !strings.Contains(userNotifiableSessionFilterSQL, "agent_sessions") {
+		t.Errorf("userNotifiableSessionFilterSQL should join agent_sessions to filter automated session notifications: %s", userNotifiableSessionFilterSQL)
+	}
+}

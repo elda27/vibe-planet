@@ -15,6 +15,16 @@ import (
 const (
 	MaxNotificationsPerUser     = 200
 	MaxPushSubscriptionsPerUser = 20
+
+	// userNotifiableSessionFilterSQL excludes notifications linked to automated sessions
+	// (scheduled tasks, autopilot runs, kanban hooks) while preserving standalone and
+	// user-initiated conversation notifications ("", "user", "workspace_chat").
+	userNotifiableSessionFilterSQL = `
+		LEFT JOIN agent_sessions s
+		  ON s.owner_user_id = n.owner_user_id AND s.id = n.session_id
+		WHERE n.owner_user_id = $1
+		  AND (n.session_id = '' OR s.id IS NULL OR LOWER(BTRIM(s.session_role)) IN ('', 'user', 'workspace_chat'))
+	`
 )
 
 type Notification struct {
@@ -153,18 +163,19 @@ func (s *Store) ListNotifications(ctx context.Context, userID string, limit int,
 		var err error
 		if unreadOnly {
 			rows, err = tx.Query(ctx, `
-				SELECT id, owner_user_id, kind, severity, title, body, session_id, task_id, agent_id, url, metadata, read_at, created_at
-				FROM notifications
-				WHERE owner_user_id = $1 AND read_at IS NULL
-				ORDER BY created_at DESC
+				SELECT n.id, n.owner_user_id, n.kind, n.severity, n.title, n.body, n.session_id, n.task_id, n.agent_id, n.url, n.metadata, n.read_at, n.created_at
+				FROM notifications n
+			`+userNotifiableSessionFilterSQL+`
+				  AND n.read_at IS NULL
+				ORDER BY n.created_at DESC
 				LIMIT $2
 			`, userID, limit)
 		} else {
 			rows, err = tx.Query(ctx, `
-				SELECT id, owner_user_id, kind, severity, title, body, session_id, task_id, agent_id, url, metadata, read_at, created_at
-				FROM notifications
-				WHERE owner_user_id = $1
-				ORDER BY created_at DESC
+				SELECT n.id, n.owner_user_id, n.kind, n.severity, n.title, n.body, n.session_id, n.task_id, n.agent_id, n.url, n.metadata, n.read_at, n.created_at
+				FROM notifications n
+			`+userNotifiableSessionFilterSQL+`
+				ORDER BY n.created_at DESC
 				LIMIT $2
 			`, userID, limit)
 		}
@@ -191,7 +202,10 @@ func (s *Store) CountUnreadNotifications(ctx context.Context, userID string) (in
 	var count int
 	err := s.WithUserTx(ctx, userID, func(tx pgx.Tx) error {
 		return tx.QueryRow(ctx, `
-			SELECT COUNT(*) FROM notifications WHERE owner_user_id = $1 AND read_at IS NULL
+			SELECT COUNT(*)
+			FROM notifications n
+		`+userNotifiableSessionFilterSQL+`
+			  AND n.read_at IS NULL
 		`, userID).Scan(&count)
 	})
 	return count, err

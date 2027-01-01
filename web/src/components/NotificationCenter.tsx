@@ -195,7 +195,7 @@ export function NotificationCenter({
                 <Bell className="w-7 h-7 text-slate-700 mx-auto mb-2" />
                 <div className="text-xs text-slate-400">通知はまだありません</div>
                 <div className="text-[11px] text-slate-500 mt-1">
-                  セッションの完了・失敗や権限承認待ちが発生するとここに届きます
+                  チャットでの応答完了・失敗や承認/回答待ちが発生するとここに届きます（定期実行などの自動セッションは対象外）
                 </div>
               </div>
             ) : (

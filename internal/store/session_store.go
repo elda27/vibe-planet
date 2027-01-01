@@ -4,11 +4,23 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 )
+
+// IsAutomatedSessionRole reports whether a session_role represents an automated
+// background execution (such as scheduled tasks, workspace autopilot, or kanban hooks)
+// rather than a direct user-initiated conversation ("", "user", "workspace_chat").
+func IsAutomatedSessionRole(role string) bool {
+	normalized := strings.ToLower(strings.TrimSpace(role))
+	if normalized == "" || normalized == "workspace_chat" || normalized == "user" {
+		return false
+	}
+	return true
+}
 
 type AgentSession struct {
 	ID                string    `json:"id"`
@@ -30,6 +42,10 @@ type AgentSession struct {
 	Prompt            string    `json:"prompt"`
 	CreatedAt         time.Time `json:"created_at"`
 	UpdatedAt         time.Time `json:"updated_at"`
+}
+
+func (s AgentSession) IsAutomated() bool {
+	return IsAutomatedSessionRole(s.SessionRole)
 }
 
 const agentSessionSelectCols = `id, owner_user_id, COALESCE(workspace_id, ''), project_id, kanban_workspace_id, session_role, agent_id, task_id, work_dir, external_session_id, permission_mode, provider, model, reasoning_effort, title, status, prompt, created_at, updated_at`
@@ -155,6 +171,31 @@ func (s *Store) ListAgentSessionsByKanbanWorkspace(ctx context.Context, userID, 
 			ORDER BY updated_at DESC
 			LIMIT $3
 		`, userID, kanbanWorkspaceID, limit)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var as AgentSession
+			if err := scanAgentSession(rows, &as); err != nil {
+				return err
+			}
+			out = append(out, as)
+		}
+		return rows.Err()
+	})
+	return out, err
+}
+
+func (s *Store) ListActiveAgentSessionsByAgent(ctx context.Context, userID, agentID string) ([]AgentSession, error) {
+	out := []AgentSession{}
+	err := s.WithUserTx(ctx, userID, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, `
+			SELECT `+agentSessionSelectCols+`
+			FROM agent_sessions
+			WHERE owner_user_id = $1 AND agent_id = $2 AND status IN ('running', 'waiting_permission')
+			ORDER BY updated_at ASC
+		`, userID, agentID)
 		if err != nil {
 			return err
 		}
