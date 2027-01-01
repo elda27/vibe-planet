@@ -1099,3 +1099,115 @@ test('renders notification toast at the top of the screen below the app bar on d
   await page.goto('/#settings/notifications');
   await expect(page.getByText('画面を開いているときに画面上部に通知バナーを表示します。')).toBeVisible();
 });
+
+test('excludes automated sessions (scheduled tasks, autopilot, hooks) from notifications and displays exclusion notice', async ({ page }) => {
+  let wsRoute: WebSocketRoute | null = null;
+  await setupBaseRoutes(page, {
+    sessions: [
+      {
+        id: 'sess-sched-1',
+        agent_id: 'agent-1',
+        provider: 'claude',
+        title: '[Schedule: Nightly] repo',
+        session_role: 'workspace_schedule',
+        status: 'completed',
+        prompt: 'nightly check',
+        created_at: '2026-12-16T10:00:00Z',
+        updated_at: '2026-12-16T10:05:00Z',
+      },
+      {
+        id: 'sess-user-1',
+        agent_id: 'agent-1',
+        provider: 'claude',
+        title: 'User Question',
+        session_role: '',
+        status: 'completed',
+        prompt: 'help me debug',
+        created_at: '2026-12-16T10:01:00Z',
+        updated_at: '2026-12-16T10:06:00Z',
+      },
+    ],
+    initialNotifications: [
+      {
+        id: 'notif-sched-legacy',
+        kind: 'session.completed',
+        severity: 'success',
+        title: 'セッション完了: [Schedule: Nightly] repo',
+        body: '定期実行が完了しました',
+        session_id: 'sess-sched-1',
+        url: '/#workspace/kw-1/s/sess-sched-1',
+        metadata: { session_role: 'workspace_schedule' },
+        created_at: '2026-12-16T10:05:00Z',
+      },
+    ],
+    onEventsSocket: (ws) => {
+      wsRoute = ws;
+    },
+  });
+
+  await page.goto('/#kanban');
+  const bell = page.getByTestId('notification-bell-button');
+  await expect(bell).toBeVisible();
+  // Automated scheduled task notification must be filtered out (badge stays hidden)
+  await expect(page.getByTestId('notification-unread-badge')).toHaveCount(0);
+
+  // Empty state explains that automated sessions are excluded
+  await bell.click();
+  const popover = page.getByTestId('notification-popover');
+  await expect(popover).toBeVisible();
+  await expect(popover).toContainText('通知はまだありません');
+  await expect(popover).toContainText('定期実行などの自動セッションは対象外');
+  await expect(popover).not.toContainText('[Schedule: Nightly]');
+  await bell.click();
+
+  // Real-time automated notifications over WS (scheduled, autopilot, hook) must also be ignored
+  await expect.poll(() => wsRoute).not.toBeNull();
+  for (const [id, role, title] of [
+    ['notif-ws-sched', 'workspace_schedule', '[Schedule: Hourly] check'],
+    ['notif-ws-auto', 'workspace_auto', '[Auto] background sync'],
+    ['notif-ws-hook', 'kanban_hook', '[Auto Review] PR #12'],
+  ] as const) {
+    wsRoute!.send(
+      JSON.stringify({
+        type: 'notification.created',
+        payload: {
+          id,
+          kind: 'session.completed',
+          severity: 'success',
+          title: `セッション完了: ${title}`,
+          body: 'automated output',
+          session_id: `sess-${id}`,
+          url: `/#chat/s/sess-${id}`,
+          metadata: { session_role: role },
+          created_at: '2026-12-16T10:10:00Z',
+        },
+      })
+    );
+  }
+  await expect(page.getByTestId('notification-unread-badge')).toHaveCount(0);
+  await expect(page.getByTestId('notification-toast')).toHaveCount(0);
+
+  // A user-initiated session notification still arrives normally with badge and toast
+  wsRoute!.send(
+    JSON.stringify({
+      type: 'notification.created',
+      payload: {
+        id: 'notif-user-live',
+        kind: 'session.completed',
+        severity: 'success',
+        title: 'セッション完了: User Question',
+        body: '原因を特定しました',
+        session_id: 'sess-user-1',
+        url: '/#chat/s/sess-user-1',
+        metadata: { provider: 'claude' },
+        created_at: '2026-12-16T10:11:00Z',
+      },
+    })
+  );
+  await expect(page.getByTestId('notification-unread-badge')).toHaveText('1');
+  await expect(page.getByTestId('notification-toast')).toContainText('セッション完了: User Question');
+
+  // Notification settings page clearly notes exclusion of automated sessions
+  await page.goto('/#settings/notifications');
+  await expect(page.getByText(/定期実行・自律実行・Kanban Hook などの自動セッションは通知されません/)).toBeVisible();
+});

@@ -306,6 +306,10 @@ func (s *Server) handleSessionNotification(ev hub.SessionNotificationEvent) {
 	if ev.UserID == "" || ev.Session.ID == "" {
 		return
 	}
+	// Only notify for user-initiated conversations; exclude scheduled tasks, autopilot runs, and kanban hooks.
+	if ev.Session.IsAutomated() {
+		return
+	}
 	sessLabel := strings.TrimSpace(ev.Session.Title)
 	if sessLabel == "" {
 		sessLabel = ev.Session.Provider

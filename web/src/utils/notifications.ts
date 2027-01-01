@@ -1,4 +1,5 @@
 import { NotificationRecord, PushSubscriptionView, apiFetch } from '../api/client';
+import { isAutomatedSession, isAutomatedSessionRole } from './conversationOrigin';
 
 export type BrowserPushPermission = NotificationPermission | 'unsupported';
 
@@ -443,6 +444,27 @@ export function notificationMatchesTarget(notif: NotificationRecord, target: Not
   }
   if (target.taskIds.length > 0 && notif.task_id && target.taskIds.includes(notif.task_id)) {
     return true;
+  }
+  return false;
+}
+
+export function isAutomatedSessionNotification(
+  notif: NotificationRecord,
+  sessions: Array<{ id: string; session_role?: string }>
+): boolean {
+  const metaRole =
+    notif.metadata && typeof notif.metadata.session_role === 'string'
+      ? notif.metadata.session_role
+      : '';
+  if (isAutomatedSessionRole(metaRole)) {
+    return true;
+  }
+  const sid = notif.session_id || extractSessionIdFromNotificationURL(notif.url);
+  if (sid) {
+    const matched = sessions.find((s) => s.id === sid);
+    if (matched && isAutomatedSession(matched)) {
+      return true;
+    }
   }
   return false;
 }

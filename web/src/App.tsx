@@ -49,6 +49,7 @@ import {
   NotificationViewTarget,
   collectSessionIdsFromUnreadConversations,
   getCurrentBrowserPushSubscription,
+  isAutomatedSessionNotification,
   isWebPushSupported,
   notificationMatchesTarget,
   resolveViewingNotificationTarget,
@@ -1128,8 +1129,12 @@ export function App() {
         getCurrentBrowserPushSubscription(),
       ]);
       if (seqAtStart === notifMutationSeqRef.current) {
-        const nextList = listRes.notifications || [];
-        const nextUnread = listRes.unread_count || 0;
+        const rawList = listRes.notifications || [];
+        const nextList = rawList.filter((n) => !isAutomatedSessionNotification(n, sessionsRef.current));
+        const removedUnread = rawList.filter(
+          (n) => !n.read_at && isAutomatedSessionNotification(n, sessionsRef.current)
+        ).length;
+        const nextUnread = Math.max(0, (listRes.unread_count || 0) - removedUnread);
         notificationsRef.current = nextList;
         notificationUnreadCountRef.current = nextUnread;
         setNotifications(nextList);
@@ -1476,6 +1481,24 @@ export function App() {
     }
     loadNotifications();
   }, [user, loadNotifications]);
+
+  // Prune any cached automated-session notifications once session roles are hydrated
+  useEffect(() => {
+    if (notificationsRef.current.length === 0 || sessions.length === 0) return;
+    const removed = notificationsRef.current.filter((n) => isAutomatedSessionNotification(n, sessions));
+    if (removed.length === 0) return;
+    const removedIds = new Set(removed.map((n) => n.id));
+    const removedUnread = removed.filter((n) => !n.read_at).length;
+    const nextList = notificationsRef.current.filter((n) => !removedIds.has(n.id));
+    notificationsRef.current = nextList;
+    setNotifications(nextList);
+    if (removedUnread > 0) {
+      const nextCount = Math.max(0, notificationUnreadCountRef.current - removedUnread);
+      notificationUnreadCountRef.current = nextCount;
+      setNotificationUnreadCount(nextCount);
+    }
+    dismissToastsByIds(removedIds);
+  }, [sessions, dismissToastsByIds]);
 
   // Automatically mark notifications as read when viewing the target session/task via any route
   useEffect(() => {
@@ -1922,8 +1945,11 @@ export function App() {
             }
             scheduleDataSync();
           } else if (msg.type === 'notification.created' && msg.payload?.id) {
-            notifMutationSeqRef.current += 1;
             const created = msg.payload as NotificationRecord;
+            if (isAutomatedSessionNotification(created, sessionsRef.current)) {
+              return;
+            }
+            notifMutationSeqRef.current += 1;
             const exists = notificationsRef.current.some((n) => n.id === created.id);
             const currentTarget = isTabVisible()
               ? resolveViewingNotificationTarget({

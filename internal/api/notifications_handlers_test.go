@@ -846,3 +846,100 @@ func TestHandleSessionNotificationCompletedDetailQuality(t *testing.T) {
 		t.Fatalf("expected provider/model in notification metadata, got %+v", meta)
 	}
 }
+
+func TestHandleSessionNotificationExcludesAutomatedSessions(t *testing.T) {
+	srv, ns, h := newNotificationTestServer(t, true)
+
+	var pushDelivered int
+	var mu sync.Mutex
+	pushSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		pushDelivered++
+		mu.Unlock()
+		w.WriteHeader(http.StatusCreated)
+	}))
+	defer pushSrv.Close()
+
+	p256dh, authSecret := makeValidPushKeys(t)
+	_, _ = ns.UpsertPushSubscription(context.Background(), "u-alice", store.PushSubscription{
+		Endpoint:    pushSrv.URL + "/ok",
+		P256DH:      p256dh,
+		AuthSecret:  authSecret,
+		DeviceLabel: "Active Browser",
+	})
+
+	aliceCh, unsubAlice := h.Events().Subscribe("u-alice")
+	defer unsubAlice()
+
+	// All automated session roles (scheduled tasks, autopilot, kanban hooks) MUST NOT create notifications,
+	// publish WS notification.created events, or send Web Push across all event kinds.
+	automatedRoles := []string{"workspace_schedule", "workspace_auto", "kanban_hook"}
+	eventKinds := []string{"session.completed", "session.failed", "permission.requested"}
+	for _, role := range automatedRoles {
+		for _, kind := range eventKinds {
+			srv.handleSessionNotification(hub.SessionNotificationEvent{
+				UserID: "u-alice",
+				Session: store.AgentSession{
+					ID:                "sess-" + role + "-" + kind,
+					Title:             "[Schedule: Daily Audit] repo",
+					KanbanWorkspaceID: "kw-1",
+					SessionRole:       role,
+					Provider:          "claude",
+				},
+				Kind:     kind,
+				ToolName: "bash",
+				Detail:   "automated run detail",
+			})
+		}
+	}
+
+	if cnt, _ := ns.CountUnreadNotifications(context.Background(), "u-alice"); cnt != 0 {
+		t.Fatalf("expected 0 notifications for automated sessions, got %d", cnt)
+	}
+	select {
+	case ev := <-aliceCh:
+		t.Fatalf("expected no WS notification event for automated sessions, got %+v", ev)
+	default:
+	}
+	mu.Lock()
+	gotPushAfterAuto := pushDelivered
+	mu.Unlock()
+	if gotPushAfterAuto != 0 {
+		t.Fatalf("expected 0 Web Push deliveries for automated sessions, got %d", gotPushAfterAuto)
+	}
+
+	// User-initiated sessions ("", "user", "workspace_chat") MUST still notify for completed, failed, and permission.requested.
+	userCases := []struct {
+		id   string
+		role string
+		kind string
+	}{
+		{id: "sess-user-chat", role: "", kind: "session.completed"},
+		{id: "sess-explicit-user", role: "user", kind: "session.failed"},
+		{id: "sess-ws-chat", role: "workspace_chat", kind: "permission.requested"},
+	}
+	for _, tc := range userCases {
+		srv.handleSessionNotification(hub.SessionNotificationEvent{
+			UserID: "u-alice",
+			Session: store.AgentSession{
+				ID:          tc.id,
+				Title:       "User Inquiry " + tc.id,
+				SessionRole: tc.role,
+				Provider:    "claude",
+			},
+			Kind:     tc.kind,
+			ToolName: "bash",
+			Detail:   "waiting for user",
+		})
+	}
+
+	if cnt, _ := ns.CountUnreadNotifications(context.Background(), "u-alice"); cnt != len(userCases) {
+		t.Fatalf("expected %d notifications for user-initiated sessions, got %d", len(userCases), cnt)
+	}
+	mu.Lock()
+	gotPushAfterUser := pushDelivered
+	mu.Unlock()
+	if gotPushAfterUser != len(userCases) {
+		t.Fatalf("expected %d Web Push deliveries for user-initiated sessions, got %d", len(userCases), gotPushAfterUser)
+	}
+}
