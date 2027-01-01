@@ -390,6 +390,49 @@ func buildPromptWithAttachmentNotes(prompt string, attachments []savedAttachment
 	return sb.String(), imagePaths
 }
 
+// lineCallbackWriter implements io.Writer and invokes onLine for each completed line.
+// Using it directly on exec.Cmd.Stderr together with cmd.WaitDelay avoids indefinite
+// blocks when a descendant process inherits stderr and outlives the direct child.
+type lineCallbackWriter struct {
+	mu     sync.Mutex
+	buf    strings.Builder
+	onLine func(string)
+}
+
+func newLineCallbackWriter(onLine func(string)) *lineCallbackWriter {
+	return &lineCallbackWriter{onLine: onLine}
+}
+
+func (w *lineCallbackWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	var lines []string
+	for _, b := range p {
+		if b == '\n' {
+			lines = append(lines, strings.TrimSuffix(w.buf.String(), "\r"))
+			w.buf.Reset()
+		} else if w.buf.Len() < 512*1024 {
+			w.buf.WriteByte(b)
+		}
+	}
+	w.mu.Unlock()
+	if w.onLine != nil {
+		for _, line := range lines {
+			w.onLine(line)
+		}
+	}
+	return len(p), nil
+}
+
+func (w *lineCallbackWriter) Flush() {
+	w.mu.Lock()
+	rem := strings.TrimSuffix(w.buf.String(), "\r")
+	w.buf.Reset()
+	w.mu.Unlock()
+	if rem != "" && w.onLine != nil {
+		w.onLine(rem)
+	}
+}
+
 // -----------------------------------------------------------------------------
 // Shared newline-delimited JSON-RPC 2.0 stdio transport (used by agy ACP & Codex app-server)
 // -----------------------------------------------------------------------------
@@ -448,6 +491,8 @@ func newJSONRPCConn(
 	return c
 }
 
+const maxJSONRPCLineBytes = 64 * 1024 * 1024
+
 func (c *jsonRPCConn) readLoop(r io.Reader) {
 	defer func() {
 		close(c.done)
@@ -459,59 +504,85 @@ func (c *jsonRPCConn) readLoop(r io.Reader) {
 		c.pendMu.Unlock()
 	}()
 
-	sc := bufio.NewScanner(r)
-	sc.Buffer(make([]byte, 0, 64*1024), 8*1024*1024)
-	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
-		if line == "" || !strings.HasPrefix(line, "{") {
-			continue
-		}
-		var env rpcEnvelope
-		if err := json.Unmarshal([]byte(line), &env); err != nil {
-			continue
-		}
-
-		// Case 1: Server-initiated request (has both method and id)
-		if env.Method != "" && len(env.ID) > 0 && string(env.ID) != "null" {
-			idCopy := append(json.RawMessage(nil), env.ID...)
-			methodCopy := env.Method
-			paramsCopy := append(json.RawMessage(nil), env.Params...)
-			go func() {
-				var res any
-				var rerr *rpcError
-				if c.onRequest != nil {
-					res, rerr = c.onRequest(context.Background(), methodCopy, paramsCopy)
-				} else {
-					rerr = &rpcError{Code: -32601, Message: "method not handled: " + methodCopy}
+	br := bufio.NewReaderSize(r, 64*1024)
+	for {
+		lineBytes, err := readLineBounded(br, maxJSONRPCLineBytes)
+		if len(lineBytes) > 0 {
+			line := strings.TrimSpace(string(lineBytes))
+			if line != "" && strings.HasPrefix(line, "{") {
+				var env rpcEnvelope
+				if json.Unmarshal([]byte(line), &env) == nil {
+					// Case 1: Server-initiated request (has both method and id)
+					if env.Method != "" && len(env.ID) > 0 && string(env.ID) != "null" {
+						idCopy := append(json.RawMessage(nil), env.ID...)
+						methodCopy := env.Method
+						paramsCopy := append(json.RawMessage(nil), env.Params...)
+						go func() {
+							var res any
+							var rerr *rpcError
+							if c.onRequest != nil {
+								res, rerr = c.onRequest(context.Background(), methodCopy, paramsCopy)
+							} else {
+								rerr = &rpcError{Code: -32601, Message: "method not handled: " + methodCopy}
+							}
+							_ = c.reply(idCopy, res, rerr)
+						}()
+					} else if env.Method != "" {
+						// Case 2: Notification (has method, no id)
+						if c.onNotification != nil {
+							c.onNotification(env.Method, env.Params)
+						}
+					} else if len(env.ID) > 0 && string(env.ID) != "null" {
+						// Case 3: Response to our Call (has id, no method)
+						key := normalizeRPCID(env.ID)
+						c.pendMu.Lock()
+						ch, ok := c.pending[key]
+						if ok {
+							delete(c.pending, key)
+						}
+						c.pendMu.Unlock()
+						if ok {
+							ch <- env
+						}
+					}
 				}
-				_ = c.reply(idCopy, res, rerr)
-			}()
-			continue
+			}
 		}
-
-		// Case 2: Notification (has method, no id)
-		if env.Method != "" {
-			if c.onNotification != nil {
-				c.onNotification(env.Method, env.Params)
+		if err != nil {
+			if !errors.Is(err, io.EOF) {
+				c.err = err
 			}
-			continue
-		}
-
-		// Case 3: Response to our Call (has id, no method)
-		if len(env.ID) > 0 && string(env.ID) != "null" {
-			key := normalizeRPCID(env.ID)
-			c.pendMu.Lock()
-			ch, ok := c.pending[key]
-			if ok {
-				delete(c.pending, key)
-			}
-			c.pendMu.Unlock()
-			if ok {
-				ch <- env
-			}
+			return
 		}
 	}
-	c.err = sc.Err()
+}
+
+func readLineBounded(br *bufio.Reader, maxBytes int) ([]byte, error) {
+	var buf []byte
+	exceeded := false
+	for {
+		chunk, isPrefix, err := br.ReadLine()
+		if len(chunk) > 0 && !exceeded {
+			if len(buf)+len(chunk) <= maxBytes {
+				buf = append(buf, chunk...)
+			} else {
+				exceeded = true
+				buf = nil
+			}
+		}
+		if err != nil {
+			if exceeded {
+				return nil, err
+			}
+			return buf, err
+		}
+		if !isPrefix {
+			if exceeded {
+				return nil, nil
+			}
+			return buf, nil
+		}
+	}
 }
 
 func normalizeRPCID(raw json.RawMessage) string {

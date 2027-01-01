@@ -205,7 +205,8 @@ func RenderWorkspaceSkill(kw store.KanbanWorkspace, projects []store.Project) (R
 		b.WriteString("\n")
 	}
 	b.WriteString("- **人の確認・承認待ちは `in_review` に集約**し、確認種別は `review:*` ラベルで識別する。\n")
-	b.WriteString("- **異常・失敗・ロールバックは別枠 `needs_attention`** へ分離し、最優先で止血・切り戻しを行う。\n\n")
+	b.WriteString("- **異常・失敗・ロールバックは別枠 `needs_attention`** へ分離し、最優先で止血・切り戻しを行う。\n")
+	b.WriteString("- **最初に完了条件 (`completion_criteria`) を設定し、達成したら必ず `done` へ遷移**させる。スコープ外の残件・後続作業は元タスクを抱え込まず `parent_task_id` + `route:followup` の別タスクとして起票し、元タスクは `status: \"done\"` でクローズする（`outcome:*` ラベルが有効な場合は `outcome:fixed` 等を付与）。\n\n")
 
 	// Enabled labels grouped by namespace
 	enabledLabels := make([]store.KanbanLabelDef, 0, len(kw.LabelCatalog))
@@ -376,7 +377,8 @@ func RenderWorkspaceSkill(kw store.KanbanWorkspace, projects []store.Project) (R
 
 	b.WriteString("## 6. Vibe Planet MCP ツール操作リファレンス\n\n")
 	fmt.Fprintf(&b, "- タスク一覧取得: `list_tasks` に `kanban_workspace_id: %q` を指定して優先度上位から確認する。\n", wsID)
-	b.WriteString("- ラベル・状態・メモ更新: `update_task` で `add_labels` / `remove_labels` / `status` / `automation_note` を更新する（例：`phase:investigating` を外し `review:pre-update` を付けて `status: \"in_review\"` へ遷移）。\n")
+	b.WriteString("- ラベル・完了条件・状態・メモ更新: `update_task` で `completion_criteria` / `decision_brief` / `add_labels` / `remove_labels` / `status` / `automation_note` を更新する（着手時に `completion_criteria` が未設定なら最初に設定し、承認待ちなら `phase:investigating` を外し `review:pre-update` を付けて `status: \"in_review\"` へ遷移）。\n")
+	b.WriteString("- 通常タスク完了 & 残件切り出し: 設定した `completion_criteria` をすべて満たし人の追加確認が不要であれば、`update_task` で `status: \"done\"`、`automation_note` と `decision_brief.checks_completed` に完了根拠を記録する（ラベル規約が有効な場合は `add_labels: [\"outcome:fixed\"]` とし、`review:*` / `phase:*` を `remove_labels` で外す）。スコープ外の残件や後続対応がある場合は `create_task` に `parent_task_id`・`labels: [\"route:followup\"]`・残件固有の `completion_criteria` を指定して別タスク起票する。\n")
 	b.WriteString("- ステータス移動のみ: `move_task` (`task_id`, `status`)。\n")
 	b.WriteString("- ロールバック／別系統起票: 元タスクを `status: \"done\"` + `add_labels: [\"outcome:rolled-back\"]` で証跡クローズし、`create_task` に `parent_task_id` と適切な責務先 `project_id`・`labels`（`route:rollback` / `route:compat-fix` / `route:followup`）を指定して新規起票する。\n")
 

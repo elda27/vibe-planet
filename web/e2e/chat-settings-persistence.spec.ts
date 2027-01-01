@@ -295,8 +295,10 @@ test.describe('Chat Settings Persistence', () => {
     const permissionSelect = page.getByLabel('Permission mode');
 
     await expect(agentSelect).toBeVisible();
+    await expect(agentSelect).toHaveValue('');
     await projectSelect.selectOption('proj-2');
-    await expect(agentSelect).toHaveValue('agent-2');
+    await expect(agentSelect).toHaveValue('');
+    await expect(agentSelect.locator('option[value=""]')).toContainText('devbox-2');
     await expect(workDirInput).toHaveValue('/workspace/beta');
 
     await workDirInput.fill('/workspace/beta/subdir');
@@ -310,6 +312,7 @@ test.describe('Chat Settings Persistence', () => {
     await expect.poll(() => createdBodies.length).toBe(1);
     expect(createdBodies[0]).toMatchObject({
       agent_id: 'agent-2',
+      project_id: 'proj-2',
       work_dir: '/workspace/beta/subdir',
       provider: 'codex',
       model: 'gpt-5.4',
@@ -317,10 +320,11 @@ test.describe('Chat Settings Persistence', () => {
       permission_mode: 'workspace-write',
     });
 
-    // Return to New Chat -> last chat settings must be preserved
+    // Return to New Chat -> last chat settings must be preserved (with Agent still Auto)
     await openNewChatFromHistory(page);
 
-    await expect(agentSelect).toHaveValue('agent-2');
+    await expect(agentSelect).toHaveValue('');
+    await expect(agentSelect.locator('option[value=""]')).toContainText('devbox-2');
     await expect(projectSelect).toHaveValue('proj-2');
     await expect(workDirInput).toHaveValue('/workspace/beta/subdir');
     await expect(providerGroup.getByRole('button', { name: 'Codex', exact: true })).toHaveAttribute(
@@ -331,10 +335,11 @@ test.describe('Chat Settings Persistence', () => {
     await expect(page.getByRole('button', { name: 'Reasoning effort', exact: true })).toContainText('XHigh');
     await expect(permissionSelect).toHaveValue('workspace-write');
 
-    // Reload page -> settings remain persisted from localStorage
+    // Reload page -> settings remain persisted from localStorage (Agent stays Auto)
     await page.reload();
 
-    await expect(agentSelect).toHaveValue('agent-2');
+    await expect(agentSelect).toHaveValue('');
+    await expect(agentSelect.locator('option[value=""]')).toContainText('devbox-2');
     await expect(projectSelect).toHaveValue('proj-2');
     await expect(workDirInput).toHaveValue('/workspace/beta/subdir');
     await expect(providerGroup.getByRole('button', { name: 'Codex', exact: true })).toHaveAttribute(
@@ -352,12 +357,109 @@ test.describe('Chat Settings Persistence', () => {
     await expect.poll(() => createdBodies.length).toBe(2);
     expect(createdBodies[1]).toMatchObject({
       agent_id: 'agent-2',
+      project_id: 'proj-2',
       work_dir: '/workspace/beta/subdir',
       provider: 'codex',
       model: 'gpt-5.4',
       reasoning_effort: 'xhigh',
       permission_mode: 'workspace-write',
     });
+  });
+
+  test('keeps Agent on Auto when switching projects across machines, after follow-up sends, and across reload', async ({
+    page,
+  }) => {
+    const managedBeta = {
+      id: 'sess-beta-auto',
+      agent_id: 'agent-2',
+      project_id: 'proj-2',
+      provider: 'claude',
+      model: 'opus',
+      reasoning_effort: 'high',
+      permission_mode: 'default',
+      work_dir: '/workspace/beta',
+      title: 'Beta Auto Followup',
+      status: 'completed',
+      prompt: 'Review beta',
+      created_at: '2026-12-14T09:00:00Z',
+      updated_at: '2026-12-14T09:05:00Z',
+    };
+    const { createdBodies, promptBodies } = await setupRoutes(page, {
+      sessions: [managedBeta],
+      sessionEvents: {
+        'sess-beta-auto': [
+          {
+            id: 1,
+            session_id: 'sess-beta-auto',
+            kind: 'user_prompt',
+            payload: { text: 'Review beta' },
+            created_at: '2026-12-14T09:00:00Z',
+          },
+        ],
+      },
+    });
+
+    await page.goto('/');
+
+    const agentSelect = page.getByLabel('Agent');
+    const projectSelect = page.getByLabel('Project');
+    const workDirInput = page.getByLabel('Working directory');
+
+    await expect(agentSelect).toHaveValue('');
+
+    // 1. Select proj-2 (on agent-2) -> Agent stays Auto and proj-1 (on agent-1) stays selectable
+    await projectSelect.selectOption('proj-2');
+    await expect(agentSelect).toHaveValue('');
+    await expect(agentSelect.locator('option[value=""]')).toContainText('devbox-2');
+    await expect(workDirInput).toHaveValue('/workspace/beta');
+    const optionsAfterProj2 = await projectSelect
+      .locator('option')
+      .evaluateAll((els) => els.map((el) => (el as HTMLOptionElement).value));
+    expect(optionsAfterProj2).toContain('proj-1');
+    expect(optionsAfterProj2).toContain('proj-2');
+
+    // 2. Switch directly to proj-1 (on agent-1) without touching Agent -> Agent stays Auto
+    await projectSelect.selectOption('proj-1');
+    await expect(agentSelect).toHaveValue('');
+    await expect(agentSelect.locator('option[value=""]')).toContainText('devbox-1');
+    await expect(workDirInput).toHaveValue('/workspace/alpha');
+
+    // 3. Switch back to proj-2 and start a session -> routes to agent-2 while keeping Auto saved
+    await projectSelect.selectOption('proj-2');
+    await page.locator('textarea').fill('Start on beta with Auto agent');
+    await page.getByRole('button', { name: 'Start', exact: true }).click();
+    await expect.poll(() => createdBodies.length).toBe(1);
+    expect(createdBodies[0]).toMatchObject({ agent_id: 'agent-2', project_id: 'proj-2' });
+
+    // 4. Send a follow-up in a completed managed session -> Agent must STILL stay Auto on New Chat
+    await page.goto('/#chat/s/sess-beta-auto');
+    await expect(page.getByText('Review beta')).toBeVisible();
+    await page.locator('textarea').fill('Follow up on beta');
+    await page.getByRole('button', { name: 'Send', exact: true }).click();
+    await expect.poll(() => promptBodies.length).toBe(1);
+
+    await openNewChatFromHistory(page);
+    await expect(agentSelect).toHaveValue('');
+    await expect(projectSelect).toHaveValue('proj-2');
+    await projectSelect.selectOption('proj-1');
+    await expect(agentSelect).toHaveValue('');
+    await expect(agentSelect.locator('option[value=""]')).toContainText('devbox-1');
+
+    // 5. Start chat on proj-1 -> routes to agent-1 while keeping Auto persisted across reload
+    await page.locator('textarea').fill('Now instruct alpha while still Auto');
+    await page.getByRole('button', { name: 'Start', exact: true }).click();
+    await expect.poll(() => createdBodies.length).toBe(2);
+    expect(createdBodies[1]).toMatchObject({ agent_id: 'agent-1', project_id: 'proj-1' });
+
+    await page.reload();
+    await openNewChatFromHistory(page);
+    await expect(agentSelect).toHaveValue('');
+    await expect(projectSelect).toHaveValue('proj-1');
+    const optionsAfterReload = await projectSelect
+      .locator('option')
+      .evaluateAll((els) => els.map((el) => (el as HTMLOptionElement).value));
+    expect(optionsAfterReload).toContain('proj-1');
+    expect(optionsAfterReload).toContain('proj-2');
   });
 
   test('updates persisted settings on managed/local send and ignores view-only visits or failed sends', async ({
@@ -438,7 +540,8 @@ test.describe('Chat Settings Persistence', () => {
     const providerGroup = page.getByRole('group', { name: 'Provider' });
     const permissionSelect = page.getByLabel('Permission mode');
 
-    // 1. Start a chat with Claude Code + Sonnet + Medium + acceptEdits on proj-1
+    // 1. Start a chat with explicitly pinned agent-1 + Claude Code + Sonnet + Medium + acceptEdits on proj-1
+    await agentSelect.selectOption('agent-1');
     await projectSelect.selectOption('proj-1');
     await providerGroup.getByRole('button', { name: 'Claude Code', exact: true }).click();
     await selectModelAndEffort(page, 'Sonnet', 'Medium');

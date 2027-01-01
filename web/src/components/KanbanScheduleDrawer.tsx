@@ -34,6 +34,7 @@ interface Props {
   agents?: Agent[];
   liveEvents: LiveEvent[];
   onClose: () => void;
+  onOpenSession?: (sessionId: string) => void;
   onWorkspaceUpdated: (updated: KanbanWorkspace) => void;
   onEditWorkspace: (ws: KanbanWorkspace) => void;
 }
@@ -45,6 +46,7 @@ export function KanbanScheduleDrawer({
   agents = [],
   liveEvents,
   onClose,
+  onOpenSession,
   onWorkspaceUpdated,
   onEditWorkspace,
 }: Props) {
@@ -491,8 +493,17 @@ export function KanbanScheduleDrawer({
                       <div className="text-rose-300 break-words">{run.error_message}</div>
                     )}
                     {run.session_id && (
-                      <div className="text-[10px] font-mono text-slate-500">
-                        Session: {run.session_id}
+                      <div className="flex items-center justify-between gap-2 text-[10px] font-mono text-slate-500">
+                        <span className="truncate">Session: {run.session_id}</span>
+                        {onOpenSession && (
+                          <button
+                            type="button"
+                            onClick={() => onOpenSession(run.session_id!)}
+                            className="shrink-0 font-sans text-indigo-300 hover:text-indigo-200 underline"
+                          >
+                            ログを開く
+                          </button>
+                        )}
                       </div>
                     )}
                   </div>

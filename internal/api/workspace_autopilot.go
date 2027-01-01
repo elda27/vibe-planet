@@ -72,16 +72,99 @@ type WorkspaceAction struct {
 }
 
 type WorkspaceActionTask struct {
-	ProjectID      string   `json:"project_id,omitempty"`
-	Title          string   `json:"title,omitempty"`
-	Description    string   `json:"description,omitempty"`
-	Status         string   `json:"status,omitempty"`
-	Priority       string   `json:"priority,omitempty"`
-	Labels         []string `json:"labels,omitempty"`
-	AddLabels      []string `json:"add_labels,omitempty"`
-	RemoveLabels   []string `json:"remove_labels,omitempty"`
-	AutomationNote string   `json:"automation_note,omitempty"`
-	ParentTaskID   string   `json:"parent_task_id,omitempty"`
+	ProjectID          string                   `json:"project_id,omitempty"`
+	Title              string                   `json:"title,omitempty"`
+	Description        string                   `json:"description,omitempty"`
+	Status             string                   `json:"status,omitempty"`
+	Priority           string                   `json:"priority,omitempty"`
+	Labels             []string                 `json:"labels,omitempty"`
+	AddLabels          []string                 `json:"add_labels,omitempty"`
+	RemoveLabels       []string                 `json:"remove_labels,omitempty"`
+	AutomationNote     string                   `json:"automation_note,omitempty"`
+	ParentTaskID       string                   `json:"parent_task_id,omitempty"`
+	CompletionCriteria []string                 `json:"completion_criteria,omitempty"`
+	DecisionBrief      *store.TaskDecisionBrief `json:"decision_brief,omitempty"`
+}
+
+func sanitizeCompletionCriteria(items []string) []string {
+	if len(items) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(items))
+	out := make([]string, 0, len(items))
+	for _, raw := range items {
+		s := strings.Join(strings.Fields(strings.TrimSpace(raw)), " ")
+		if s == "" {
+			continue
+		}
+		runes := []rune(s)
+		if len(runes) > 240 {
+			s = string(runes[:240]) + "…"
+		}
+		k := strings.ToLower(s)
+		if seen[k] {
+			continue
+		}
+		seen[k] = true
+		out = append(out, s)
+		if len(out) >= 20 {
+			break
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func mergeTaskDecisionBrief(existing store.TaskDecisionBrief, incoming *store.TaskDecisionBrief, criteria []string) store.TaskDecisionBrief {
+	out := existing
+	if incoming != nil {
+		if v := strings.TrimSpace(incoming.Summary); v != "" {
+			out.Summary = v
+		}
+		if len(incoming.CompletionCriteria) > 0 {
+			out.CompletionCriteria = sanitizeCompletionCriteria(incoming.CompletionCriteria)
+		}
+		if v := strings.TrimSpace(incoming.SideEffects); v != "" {
+			out.SideEffects = v
+		}
+		if v := strings.TrimSpace(incoming.BackupPlan); v != "" {
+			out.BackupPlan = v
+		}
+		if v := strings.TrimSpace(incoming.ProposedAction); v != "" {
+			out.ProposedAction = v
+		}
+		if v := strings.TrimSpace(incoming.StopReason); v != "" {
+			out.StopReason = v
+		}
+		if v := strings.TrimSpace(incoming.DetectedEnv); v != "" {
+			out.DetectedEnv = v
+		}
+		if v := strings.TrimSpace(incoming.EnvEvidence); v != "" {
+			out.EnvEvidence = v
+		}
+		if len(incoming.ChecksCompleted) > 0 {
+			out.ChecksCompleted = sanitizeCompletionCriteria(incoming.ChecksCompleted)
+		}
+		if len(incoming.Questions) > 0 {
+			out.Questions = incoming.Questions
+		}
+	}
+	if len(criteria) > 0 {
+		out.CompletionCriteria = sanitizeCompletionCriteria(criteria)
+	}
+	return out
+}
+
+func ensureFollowUpRouteLabel(labels []string) []string {
+	cleaned := cleanStringList(labels, 32)
+	for _, l := range cleaned {
+		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(l)), "route:") {
+			return cleaned
+		}
+	}
+	return mergeUniqueLabels(cleaned, []string{"route:followup"}, 32)
 }
 
 type WorkspaceActionRun struct {
@@ -375,8 +458,12 @@ func buildWorkspaceChatPrompt(
 - あなたは Workspace の自律オーケストレーターです。人が細かい設定をしなくても、やりたいことをチャットで受け取り、必要な自動化（定期スケジュール・カンバン連動トリガー・即時実行・人への確認タスク起票）を自動で組みます。
 - 【スコープ厳守（最重要）】調査・ファイル読み取り・コマンド実行・脆弱性スキャン・報告・タスク起票は、必ず上記の「対象プロジェクト」（およびその path 配下）のみに限定してください。Workspace 外のプロジェクト、親ディレクトリ（..）、隣接する別リポジトリや他ディレクトリのファイルを絶対に読み取り・スキャン・報告・起票してはなりません。
 - MCP list_projects / list_tasks を使用する場合は必ず kanban_workspace_id: "` + kw.ID + `" を指定し、Workspace 内のリソースのみを参照してください。対象プロジェクトが未指定・存在しない場合は他プロジェクトを代わりに調査せず、対象プロジェクトが未設定・未存在である旨のみを報告してください。
-- カンバンは AI と人の対話用ボードです。人の承認・判断・確認が必要なときだけ status="in_review" や "needs_attention" にタスクを起票・更新してください。
-- タスクを新規起票 (create_task) する前に、必ず上記の「現在のカンバンタスク」のタイトル・説明・ラベル・メモを確認して重複を判断してください。同じ課題や同趣旨の未完了タスクが既にある場合は新規起票せず、追加情報や状態変更があるときだけ update_task (task_id 指定) で更新し、変化がなければ起票も更新もしないでください。
+- カンバンは AI と人の対話用ボードです。人の承認・判断・確認が必要なときは status="in_review"、異常・失敗時は "needs_attention" に起票・更新してください。
+- 【完了条件の先設定と残件の切り出し（最重要）】
+  1. 新規タスクを起票 (create_task) するとき、または完了条件が未設定の既存タスクに着手するときは、最初に「何を満たせば完了 (done) とするか」を検証可能な 1〜5 項目に言語化し、completion_criteria に設定してください。
+  2. 設定した完了条件をすべて満たし人の追加承認が不要であれば、スコープ外や後続の残件があることを理由に in_review / in_progress のまま放置せず、必ず update_task (task_id 指定) で status="done" に更新し、automation_note（および decision_brief.checks_completed）に完了根拠を記録してください（outcome:* ラベルが有効な場合は outcome:fixed 等の付与も可）。
+  3. 完了条件に含まれない残件・追加改善・別フェーズ作業が見つかった場合は、元タスクを抱え込まず create_task（parent_task_id に元タスク ID、labels: ["route:followup"]、その残件固有の completion_criteria を設定）で別タスクとして起票し、元タスク自体は status="done" でクローズしてください。
+- タスクを新規起票 (create_task) する前に、必ず上記の「現在のカンバンタスク」のタイトル・説明・完了条件・ラベル・メモを確認して重複を判断してください。同じ課題や同趣旨の未完了タスクが既にある場合は新規起票せず、追加情報や状態変更（完了時の status="done" を含む）があるときだけ update_task (task_id 指定) で更新し、変化がなければ起票も更新もしないでください。
 - 自動化の設定変更・追加・削除・即時実行・カンバン操作を行うときは、通常の日本語/ユーザー言語での簡潔な返答に加えて、返答末尾に以下の fenced JSON ブロックを出力してください（サーバーが自動で解釈して即反映します）。
 - provider / model は必ず上記の「人が許可したハーネス & モデル」の中から選んでください。
 - 特定プロジェクト向けのスケジュールでは project_id を指定し、agent_id は省略するかそのプロジェクトの担当マシン (agent_id) と一致させてください（別マシンの agent_id は指定不可です）。
@@ -417,8 +504,8 @@ func buildWorkspaceChatPrompt(
     },
     {"type": "delete_trigger", "column_id": "in_review", "hook_id": "..."},
     {"type": "update_workspace", "description": "Workspaceの方針・メモ"},
-    {"type": "create_task", "task": {"project_id": "<project_id>", "title": "...", "description": "...", "status": "in_review", "priority": "high", "labels": ["..."], "automation_note": "..."}},
-    {"type": "update_task", "task_id": "<task_id>", "task": {"status": "in_review", "automation_note": "..."}},
+    {"type": "create_task", "task": {"project_id": "<project_id>", "title": "...", "description": "...", "status": "in_review", "priority": "high", "labels": ["..."], "parent_task_id": "<残件切り出し時は元task_id>", "completion_criteria": ["検証可能な完了条件1", "検証可能な完了条件2"], "automation_note": "..."}},
+    {"type": "update_task", "task_id": "<task_id>", "task": {"status": "done", "completion_criteria": ["完了条件1"], "decision_brief": {"checks_completed": ["完了条件1"]}, "automation_note": "完了条件を達成した根拠（残件は route:followup の別タスクへ起票済）"}},
     {"type": "run_agent_task", "run": {"project_id": "<project_id>", "provider": "<許可済みprovider>", "model": "<許可済みmodel>", "title": "...", "prompt": "...", "track_as_task": true}}
   ]
 }
@@ -472,7 +559,9 @@ func collectLatestTurnAssistantText(events []store.SessionEvent) string {
 }
 
 func (s *Server) processWorkspaceSessionActions(userID string, sess store.AgentSession) {
-	if s.store == nil || s.resources == nil || strings.TrimSpace(sess.KanbanWorkspaceID) == "" {
+	wsID := strings.TrimSpace(sess.KanbanWorkspaceID)
+	taskID := strings.TrimSpace(sess.TaskID)
+	if s.store == nil || s.resources == nil || (wsID == "" && taskID == "") {
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -511,22 +600,330 @@ func (s *Server) processWorkspaceSessionActions(userID string, sess store.AgentS
 	}
 	if len(actions) == 0 {
 		if reWorkspaceActionsFence.MatchString(turnText) {
-			slog.Warn("workspace autopilot: vp-workspace-actions fence found but no valid actions parsed", "session_id", sess.ID, "workspace_id", sess.KanbanWorkspaceID)
+			slog.Warn("workspace autopilot: vp-workspace-actions fence found but no valid actions parsed", "session_id", sess.ID, "workspace_id", wsID, "task_id", taskID)
 		}
 		return
 	}
 
-	results := s.executeWorkspaceActionsWithSession(ctx, userID, sess.KanbanWorkspaceID, sess.SessionRole, sess.ID, actions)
+	var results []WorkspaceActionResult
+	if wsID != "" {
+		results = s.executeWorkspaceActionsForSession(ctx, userID, wsID, sess.SessionRole, sess.ID, taskID, actions)
+	} else {
+		results = s.executeTaskSessionActions(ctx, userID, sess, actions)
+	}
 	if len(results) == 0 {
 		return
 	}
-	ev, aerr := s.store.AppendSessionEvent(ctx, userID, sess.ID, "workspace_actions", map[string]any{
-		"workspace_id": sess.KanbanWorkspaceID,
-		"results":      results,
-	})
+	evPayload := map[string]any{
+		"results": results,
+	}
+	if wsID != "" {
+		evPayload["workspace_id"] = wsID
+	}
+	if taskID != "" {
+		evPayload["task_id"] = taskID
+	}
+	ev, aerr := s.store.AppendSessionEvent(ctx, userID, sess.ID, "workspace_actions", evPayload)
 	if aerr == nil && s.hub != nil {
 		s.hub.Events().Publish(userID, "session.event", ev)
 	}
+}
+
+// executeTaskSessionActions safely applies vp-workspace-actions emitted by a task-bound session
+// (e.g. Kanban task chat, task attempt, or column hook). To enforce least privilege and tenant
+// isolation, only update_task targeting the session's own bound TaskID and create_task for
+// follow-up tasks strictly scoped to the bound task's project and parent_task_id are permitted.
+func (s *Server) executeTaskSessionActions(
+	ctx context.Context,
+	userID string,
+	sess store.AgentSession,
+	actions []WorkspaceAction,
+) []WorkspaceActionResult {
+	boundTaskID := strings.TrimSpace(sess.TaskID)
+	if s.resources == nil || boundTaskID == "" || len(actions) == 0 {
+		return nil
+	}
+
+	boundTask, berr := s.resources.GetTask(ctx, userID, boundTaskID)
+	if berr != nil {
+		results := make([]WorkspaceActionResult, 0, len(actions))
+		for _, act := range actions {
+			results = append(results, WorkspaceActionResult{
+				Type:    strings.ToLower(strings.TrimSpace(act.Type)),
+				Status:  "rejected",
+				Summary: "対象タスクが見つかりません",
+			})
+		}
+		return results
+	}
+
+	var openProjectTasksByKey map[string]store.Task
+	ensureProjectOpenTasks := func() {
+		if openProjectTasksByKey != nil {
+			return
+		}
+		openProjectTasksByKey = make(map[string]store.Task)
+		if tasks, terr := s.resources.ListTasks(ctx, userID, boundTask.ProjectID, ""); terr == nil {
+			for _, tk := range tasks {
+				if isKanbanTaskClosedStatus(tk.Status) {
+					continue
+				}
+				key := normalizeKanbanTaskTitleKey(tk.Title)
+				if _, exists := openProjectTasksByKey[key]; !exists {
+					openProjectTasksByKey[key] = tk
+				}
+			}
+		}
+	}
+
+	results := make([]WorkspaceActionResult, 0, len(actions))
+	for _, act := range actions {
+		actType := strings.ToLower(strings.TrimSpace(act.Type))
+		switch actType {
+		case "update_task":
+			if act.Task == nil {
+				results = append(results, WorkspaceActionResult{
+					Type:    actType,
+					Status:  "error",
+					Summary: "タスク更新内容が空です",
+				})
+				continue
+			}
+			targetID := strings.TrimSpace(act.TaskID)
+			if targetID == "" {
+				targetID = boundTaskID
+			}
+			if targetID != boundTaskID {
+				results = append(results, WorkspaceActionResult{
+					Type:    actType,
+					Status:  "rejected",
+					Summary: "別タスクへの更新を拒否しました",
+					Detail:  "task_id does not match the session's bound task",
+				})
+				continue
+			}
+
+			existing, gerr := s.resources.GetTask(ctx, userID, boundTaskID)
+			if gerr != nil {
+				results = append(results, WorkspaceActionResult{
+					Type:    actType,
+					Status:  "rejected",
+					Summary: "対象タスクが見つかりません",
+				})
+				continue
+			}
+
+			next := existing
+			if t := strings.TrimSpace(act.Task.Title); t != "" {
+				next.Title = t
+			}
+			if d := strings.TrimSpace(act.Task.Description); d != "" {
+				next.Description = d
+			}
+			if st := strings.TrimSpace(act.Task.Status); st != "" && store.IsValidTaskStatus(st) {
+				next.Status = st
+			}
+			if pr := strings.TrimSpace(act.Task.Priority); store.ValidTaskPriorities[pr] {
+				next.Priority = pr
+			}
+			if act.Task.AutomationNote != "" {
+				next.AutomationNote = store.SanitizeAutomationNote(act.Task.AutomationNote)
+			}
+			if act.Task.DecisionBrief != nil || len(act.Task.CompletionCriteria) > 0 {
+				next.DecisionBrief = mergeTaskDecisionBrief(next.DecisionBrief, act.Task.DecisionBrief, act.Task.CompletionCriteria)
+			}
+			if len(act.Task.Labels) > 0 {
+				next.Labels = cleanStringList(act.Task.Labels, 32)
+			}
+			if len(act.Task.AddLabels) > 0 || len(act.Task.RemoveLabels) > 0 {
+				removeSet := make(map[string]bool, len(act.Task.RemoveLabels))
+				for _, rl := range act.Task.RemoveLabels {
+					removeSet[strings.ToLower(strings.TrimSpace(rl))] = true
+				}
+				seen := make(map[string]bool)
+				merged := make([]string, 0, len(next.Labels)+len(act.Task.AddLabels))
+				for _, l := range next.Labels {
+					k := strings.ToLower(strings.TrimSpace(l))
+					if k == "" || removeSet[k] || seen[k] {
+						continue
+					}
+					seen[k] = true
+					merged = append(merged, strings.TrimSpace(l))
+				}
+				for _, al := range act.Task.AddLabels {
+					k := strings.ToLower(strings.TrimSpace(al))
+					if k == "" || removeSet[k] || seen[k] {
+						continue
+					}
+					seen[k] = true
+					merged = append(merged, strings.TrimSpace(al))
+				}
+				next.Labels = merged
+			}
+
+			updatedTask, uerr := s.resources.UpdateTask(ctx, userID, next)
+			if uerr != nil {
+				results = append(results, WorkspaceActionResult{
+					Type:    actType,
+					Status:  "error",
+					Summary: "タスク更新に失敗しました",
+					Detail:  uerr.Error(),
+				})
+				continue
+			}
+			boundTask = updatedTask
+			if s.hub != nil {
+				s.hub.Events().Publish(userID, "task.updated", updatedTask)
+			}
+			s.triggerKanbanColumnHooks(userID, &existing, updatedTask, hookDispatchOptions{Source: "task_session"})
+			results = append(results, WorkspaceActionResult{
+				Type:    actType,
+				Status:  "applied",
+				Summary: fmt.Sprintf("タスク「%s」を更新 (%s)", updatedTask.Title, updatedTask.Status),
+			})
+
+		case "create_task":
+			if act.Task == nil || strings.TrimSpace(act.Task.Title) == "" {
+				results = append(results, WorkspaceActionResult{
+					Type:    actType,
+					Status:  "error",
+					Summary: "別タスクのタイトルが空です",
+				})
+				continue
+			}
+			reqProjID := strings.TrimSpace(act.Task.ProjectID)
+			if reqProjID != "" && reqProjID != boundTask.ProjectID {
+				results = append(results, WorkspaceActionResult{
+					Type:    actType,
+					Status:  "rejected",
+					Summary: "別プロジェクトへのタスク起票を拒否しました",
+					Detail:  "task-bound sessions may only create follow-up tasks in the bound task's project",
+				})
+				continue
+			}
+			reqParentID := strings.TrimSpace(act.Task.ParentTaskID)
+			if reqParentID != "" && reqParentID != boundTaskID {
+				results = append(results, WorkspaceActionResult{
+					Type:    actType,
+					Status:  "rejected",
+					Summary: "別タスクを親とした起票を拒否しました",
+					Detail:  "follow-up task parent_task_id must match the session's bound task",
+				})
+				continue
+			}
+
+			st := strings.TrimSpace(act.Task.Status)
+			if st == "" || !store.IsValidTaskStatus(st) {
+				st = "todo"
+			}
+			prio := strings.TrimSpace(act.Task.Priority)
+			if !store.ValidTaskPriorities[prio] {
+				prio = "medium"
+			}
+			titleTrimmed := strings.TrimSpace(act.Task.Title)
+			labels := ensureFollowUpRouteLabel(act.Task.Labels)
+			note := store.SanitizeAutomationNote(act.Task.AutomationNote)
+			brief := mergeTaskDecisionBrief(store.TaskDecisionBrief{}, act.Task.DecisionBrief, act.Task.CompletionCriteria)
+
+			ensureProjectOpenTasks()
+			dedupeKey := normalizeKanbanTaskTitleKey(titleTrimmed)
+			if existing, dup := openProjectTasksByKey[dedupeKey]; dup {
+				next := existing
+				changed := false
+				if desc := strings.TrimSpace(act.Task.Description); desc != "" && strings.TrimSpace(next.Description) == "" {
+					next.Description = desc
+					changed = true
+				}
+				if note != "" && note != strings.TrimSpace(next.AutomationNote) {
+					next.AutomationNote = note
+					changed = true
+				}
+				if act.Task.DecisionBrief != nil || len(act.Task.CompletionCriteria) > 0 {
+					mergedBrief := mergeTaskDecisionBrief(next.DecisionBrief, act.Task.DecisionBrief, act.Task.CompletionCriteria)
+					if len(mergedBrief.CompletionCriteria) != len(next.DecisionBrief.CompletionCriteria) || mergedBrief.Summary != next.DecisionBrief.Summary {
+						next.DecisionBrief = mergedBrief
+						changed = true
+					}
+				}
+				mergedLabels := mergeUniqueLabels(next.Labels, labels, 32)
+				if len(mergedLabels) != len(next.Labels) {
+					next.Labels = mergedLabels
+					changed = true
+				}
+				if changed {
+					updatedTask, uerr := s.resources.UpdateTask(ctx, userID, next)
+					if uerr != nil {
+						results = append(results, WorkspaceActionResult{Type: actType, Status: "error", Summary: "重複タスクの更新に失敗しました", Detail: uerr.Error()})
+						continue
+					}
+					openProjectTasksByKey[dedupeKey] = updatedTask
+					if s.hub != nil {
+						s.hub.Events().Publish(userID, "task.updated", updatedTask)
+					}
+					results = append(results, WorkspaceActionResult{
+						Type:    actType,
+						Status:  "applied",
+						Summary: fmt.Sprintf("既存残件タスク「%s」と重複するため新規起票せず更新しました (%s)", updatedTask.Title, updatedTask.Status),
+					})
+				} else {
+					results = append(results, WorkspaceActionResult{
+						Type:    actType,
+						Status:  "applied",
+						Summary: fmt.Sprintf("既存残件タスク「%s」と重複するため新規起票をスキップしました", existing.Title),
+					})
+				}
+				continue
+			}
+
+			created, cerr := s.resources.CreateTask(ctx, userID, store.Task{
+				ProjectID:      boundTask.ProjectID,
+				Title:          titleTrimmed,
+				Description:    strings.TrimSpace(act.Task.Description),
+				Status:         st,
+				Priority:       prio,
+				Labels:         labels,
+				TargetProvider: firstNonEmpty(boundTask.TargetProvider, "claude"),
+				AutomationNote: note,
+				ParentTaskID:   boundTaskID,
+				DecisionBrief:  brief,
+			})
+			if cerr != nil {
+				results = append(results, WorkspaceActionResult{
+					Type:    actType,
+					Status:  "error",
+					Summary: "残件タスク起票に失敗しました",
+					Detail:  cerr.Error(),
+				})
+				continue
+			}
+			if !isKanbanTaskClosedStatus(created.Status) {
+				openProjectTasksByKey[dedupeKey] = created
+			}
+			if s.hub != nil {
+				s.hub.Events().Publish(userID, "task.created", created)
+			}
+			s.triggerKanbanColumnHooks(userID, nil, created, hookDispatchOptions{Source: "task_session"})
+			results = append(results, WorkspaceActionResult{
+				Type:    actType,
+				Status:  "applied",
+				Summary: fmt.Sprintf("残件タスク「%s」を別タスクとして起票 (%s)", created.Title, created.Status),
+			})
+
+		default:
+			results = append(results, WorkspaceActionResult{
+				Type:    actType,
+				Status:  "rejected",
+				Summary: "タスクセッションからは対象タスクの update_task と同一プロジェクト内の残件 create_task のみ許可されています",
+				Detail:  "task-bound sessions may only update their bound task or create scoped follow-up tasks",
+			})
+		}
+	}
+
+	s.recordAudit(ctx, userID, "ai", "task.session.action.apply", "task", boundTaskID, "", map[string]any{
+		"session_id":   sess.ID,
+		"action_count": len(results),
+	})
+	return results
 }
 
 func (s *Server) executeWorkspaceActions(
@@ -536,7 +933,7 @@ func (s *Server) executeWorkspaceActions(
 	sessionRole string,
 	actions []WorkspaceAction,
 ) []WorkspaceActionResult {
-	return s.executeWorkspaceActionsWithSession(ctx, userID, workspaceID, sessionRole, "", actions)
+	return s.executeWorkspaceActionsForSession(ctx, userID, workspaceID, sessionRole, "", "", actions)
 }
 
 func (s *Server) executeWorkspaceActionsWithSession(
@@ -545,6 +942,18 @@ func (s *Server) executeWorkspaceActionsWithSession(
 	workspaceID string,
 	sessionRole string,
 	sourceSessionID string,
+	actions []WorkspaceAction,
+) []WorkspaceActionResult {
+	return s.executeWorkspaceActionsForSession(ctx, userID, workspaceID, sessionRole, sourceSessionID, "", actions)
+}
+
+func (s *Server) executeWorkspaceActionsForSession(
+	ctx context.Context,
+	userID string,
+	workspaceID string,
+	sessionRole string,
+	sourceSessionID string,
+	boundTaskID string,
 	actions []WorkspaceAction,
 ) []WorkspaceActionResult {
 	if s.resources == nil || len(actions) == 0 {
@@ -972,6 +1381,13 @@ func (s *Server) executeWorkspaceActionsWithSession(
 						changed = true
 					}
 				}
+				if act.Task.DecisionBrief != nil || len(act.Task.CompletionCriteria) > 0 {
+					mergedBrief := mergeTaskDecisionBrief(next.DecisionBrief, act.Task.DecisionBrief, act.Task.CompletionCriteria)
+					if len(mergedBrief.CompletionCriteria) != len(next.DecisionBrief.CompletionCriteria) || mergedBrief.Summary != next.DecisionBrief.Summary {
+						next.DecisionBrief = mergedBrief
+						changed = true
+					}
+				}
 				if srcSid := strings.TrimSpace(sourceSessionID); srcSid != "" && next.ActiveSessionID != srcSid {
 					next.ActiveSessionID = srcSid
 					changed = true
@@ -1012,6 +1428,7 @@ func (s *Server) executeWorkspaceActionsWithSession(
 				ActiveSessionID: strings.TrimSpace(sourceSessionID),
 				AutomationNote:  note,
 				ParentTaskID:    strings.TrimSpace(act.Task.ParentTaskID),
+				DecisionBrief:   mergeTaskDecisionBrief(store.TaskDecisionBrief{}, act.Task.DecisionBrief, act.Task.CompletionCriteria),
 			})
 			if cerr != nil {
 				results = append(results, WorkspaceActionResult{Type: actType, Status: "error", Summary: "タスク起票に失敗しました", Detail: cerr.Error()})
@@ -1031,6 +1448,9 @@ func (s *Server) executeWorkspaceActionsWithSession(
 
 		case "update_task":
 			tid := strings.TrimSpace(act.TaskID)
+			if tid == "" {
+				tid = strings.TrimSpace(boundTaskID)
+			}
 			if tid == "" || act.Task == nil {
 				results = append(results, WorkspaceActionResult{Type: actType, Status: "error", Summary: "更新対象タスクが指定されていません"})
 				continue
@@ -1065,6 +1485,9 @@ func (s *Server) executeWorkspaceActionsWithSession(
 				next.AutomationNote = store.SanitizeAutomationNote(act.Task.AutomationNote)
 			} else if next.Status == "needs_attention" && strings.TrimSpace(next.AutomationNote) == "" {
 				next.AutomationNote = store.SanitizeAutomationNote(fmt.Sprintf("Workspace AI (%s) が要対応へ更新しました（判断内容は会話履歴を参照してください）", kw.Name))
+			}
+			if act.Task.DecisionBrief != nil || len(act.Task.CompletionCriteria) > 0 {
+				next.DecisionBrief = mergeTaskDecisionBrief(next.DecisionBrief, act.Task.DecisionBrief, act.Task.CompletionCriteria)
 			}
 			if srcSid := strings.TrimSpace(sourceSessionID); srcSid != "" {
 				if strings.TrimSpace(next.ActiveSessionID) == "" || next.Status == "needs_attention" || next.Status == "in_review" {
@@ -1434,6 +1857,9 @@ func formatKanbanTasksForPrompt(tasks []store.Task, maxTasks int) string {
 		if len(tk.Labels) > 0 {
 			fmt.Fprintf(&b, " labels=[%s]", strings.Join(tk.Labels, ", "))
 		}
+		if len(tk.DecisionBrief.CompletionCriteria) > 0 {
+			fmt.Fprintf(&b, " criteria=[%s]", truncatePromptSnippet(strings.Join(tk.DecisionBrief.CompletionCriteria, " / "), 180))
+		}
 		if desc := truncatePromptSnippet(tk.Description, 120); desc != "" {
 			fmt.Fprintf(&b, " desc=%q", desc)
 		}
@@ -1532,12 +1958,14 @@ func appendAutonomousKanbanHint(prompt string, kw store.KanbanWorkspace, proj *s
 	fmt.Fprintf(&b, "- MCP list_projects / list_tasks を呼ぶ場合は必ず `kanban_workspace_id: %q` を指定し、Workspace 内のリソースのみを参照してください。\n", kw.ID)
 	b.WriteString("\n現在のカンバンタスク（未完了・起票前に必ずタイトル・内容・ラベル・メモを確認してください）:\n")
 	b.WriteString(formatKanbanTasksForPrompt(openTasks, 50))
-	b.WriteString("\nカンバン起票・更新の判断ルール（重複防止）:\n")
-	b.WriteString("1. 起票前に必ず上記の既存カンバンタスクの内容を確認し、今回見つけた事項と同一・重複・包含関係にないか判断してください。\n")
+	b.WriteString("\nカンバン起票・完了条件設定・クローズ・残件分離のルール（重複防止 & 確実な完了）:\n")
+	b.WriteString("1. 起票前に必ず上記の既存カンバンタスクの内容（タイトル・説明・完了条件・メモ）を確認し、今回見つけた事項と同一・重複・包含関係にないか判断してください。\n")
 	b.WriteString("2. 既に同じ内容・同趣旨の未完了タスクがある場合は **絶対に `create_task` で重複起票せず**、新しい知見・状態変化があるときだけ `update_task`（該当 `task_id` を指定）で `automation_note` 等を更新してください。変化がなければ起票も更新も不要です。\n")
-	b.WriteString("3. 既存タスクに該当しない新規の要確認・要承認・要対応事項を見つけた場合のみ、MCP ツールまたは返答末尾の `vp-workspace-actions` ブロックで `create_task` してください（正常・問題なしの場合は起票不要です）:\n")
+	b.WriteString("3. **最初に完了条件を設定する**: 新規タスクを起票するときや、完了条件 (`completion_criteria`) が未設定の既存タスクを進めるときは、検証可能な 1〜5 項目の `completion_criteria` を最初に設定してください。\n")
+	b.WriteString("4. **完了条件を満たしたら必ず `status: \"done\"` にし、残件は別タスクへ切り出す**: 既存タスクの完了条件が達成済みまたは課題が解消済みと確認できた場合（人の追加承認が不要な場合）は、スコープ外や後続の残件があることを理由に未完了のまま放置せず、MCP `update_task`（または `move_task`）か返答末尾の `vp-workspace-actions` ブロックで該当 `task_id` の `status` を `\"done\"` に更新し、`automation_note` と `decision_brief.checks_completed` に完了根拠を記録してください。残件・後続対応があれば `create_task`（`parent_task_id` に元 `task_id`、`labels: [\"route:followup\"]`、残件固有の `completion_criteria` を設定）で別タスクとして起票してください。\n")
+	b.WriteString("5. 既存タスクに該当しない新規の要確認・要承認・要対応事項を見つけた場合のみ、MCP ツールまたは返答末尾の `vp-workspace-actions` ブロックで `completion_criteria` 付きで `create_task` してください（正常・問題なしの場合は起票不要です）:\n")
 	b.WriteString("```vp-workspace-actions\n")
-	fmt.Fprintf(&b, "{\"actions\":[{\"type\":\"create_task\",\"task\":{\"project_id\":%q,\"title\":\"...\",\"description\":\"...\",\"status\":\"in_review\",\"priority\":\"high\",\"automation_note\":\"...\"}},{\"type\":\"update_task\",\"task_id\":\"<既存task_id>\",\"task\":{\"status\":\"in_review\",\"automation_note\":\"最新の調査所見\"}}]}\n", pid)
+	fmt.Fprintf(&b, "{\"actions\":[{\"type\":\"update_task\",\"task_id\":\"<既存task_id>\",\"task\":{\"status\":\"done\",\"completion_criteria\":[\"完了条件1\"],\"decision_brief\":{\"checks_completed\":[\"完了条件1\"]},\"automation_note\":\"完了条件を達成・解消確認済みの根拠\"}},{\"type\":\"create_task\",\"task\":{\"project_id\":%q,\"title\":\"残件: ...\",\"description\":\"...\",\"status\":\"todo\",\"priority\":\"medium\",\"parent_task_id\":\"<元task_id>\",\"labels\":[\"route:followup\"],\"completion_criteria\":[\"別タスクの完了条件\"],\"automation_note\":\"...\"}}]}\n", pid)
 	b.WriteString("```\n")
 	return b.String()
 }
@@ -1876,6 +2304,33 @@ func (s *Server) handleWorkspaceChat(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func resolveWorkspaceReuseWorkDir(
+	ag store.Agent,
+	primaryProj *store.Project,
+	matchedProjects []store.Project,
+	existingWorkDir string,
+	dirExists func(string) bool,
+) (string, bool) {
+	trimmed := strings.TrimSpace(existingWorkDir)
+	needsDirFix := trimmed == "" ||
+		(dirExists != nil && !dirExists(trimmed)) ||
+		(len(matchedProjects) > 0 && !isWorkDirWithinMatchedProjects(trimmed, matchedProjects))
+	if !needsDirFix {
+		return trimmed, true
+	}
+	if len(matchedProjects) > 0 {
+		if strictDir := selectStrictWorkspaceWorkDir(ag, primaryProj, matchedProjects, dirExists); strictDir != "" {
+			return strictDir, true
+		}
+		if strictAny := selectStrictWorkspaceWorkDir(ag, nil, matchedProjects, dirExists); strictAny != "" {
+			return strictAny, true
+		}
+		return "", false
+	}
+	verified := selectVerifiedWorkspaceWorkDir(ag, primaryProj, matchedProjects, dirExists)
+	return verified, true
+}
+
 func (s *Server) launchWorkspaceChatSession(
 	ctx context.Context,
 	userID string,
@@ -1895,28 +2350,15 @@ func (s *Server) launchWorkspaceChatSession(
 			if belongsToWorkspace &&
 				shouldReuseWorkspaceChatSession(existing, in.Provider, in.AgentID) &&
 				s.hub.IsOnline(userID, existing.AgentID) {
-				needsDirFix := strings.TrimSpace(existing.WorkDir) == "" ||
-					!s.probeAgentDirExists(ctx, userID, existing.AgentID, existing.WorkDir) ||
-					(len(matchedProjects) > 0 && !isWorkDirWithinMatchedProjects(existing.WorkDir, matchedProjects))
-				if needsDirFix {
-					if ag, aerr := s.resources.GetAgent(ctx, userID, existing.AgentID); aerr == nil {
-						probe := func(dir string) bool {
-							return s.probeAgentDirExists(ctx, userID, ag.ID, dir)
-						}
-						if len(matchedProjects) > 0 {
-							if strictDir := selectStrictWorkspaceWorkDir(ag, primaryProj, matchedProjects, probe); strictDir != "" {
-								existing.WorkDir = strictDir
-							} else if strictAny := selectStrictWorkspaceWorkDir(ag, nil, matchedProjects, probe); strictAny != "" {
-								existing.WorkDir = strictAny
-							}
-						} else {
-							existing.WorkDir = selectVerifiedWorkspaceWorkDir(ag, primaryProj, matchedProjects, probe)
-						}
-					} else {
-						existing.WorkDir = ""
+				if ag, aerr := s.resources.GetAgent(ctx, userID, existing.AgentID); aerr == nil {
+					probe := func(dir string) bool {
+						return s.probeAgentDirExists(ctx, userID, ag.ID, dir)
+					}
+					if resolvedDir, ok := resolveWorkspaceReuseWorkDir(ag, primaryProj, matchedProjects, existing.WorkDir, probe); ok {
+						existing.WorkDir = resolvedDir
+						return s.continueWorkspaceChatSession(ctx, userID, existing, in)
 					}
 				}
-				return s.continueWorkspaceChatSession(ctx, userID, existing, in)
 			}
 		}
 	}

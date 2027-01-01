@@ -27,6 +27,8 @@ import (
 	"github.com/elda27/vibe-planet/internal/version"
 )
 
+const maxPendingSessionEvents = 2048
+
 // Daemon is the remote execution daemon that connects to vibe-planet-server via mTLS HTTPS
 // (with automatic Proof-of-Possession WSS fallback) and executes Paseo workspace/agent/PTY RPCs.
 type Daemon struct {
@@ -45,6 +47,11 @@ type Daemon struct {
 	writeMu sync.Mutex
 	ws      *websocket.Conn
 
+	sessionEventsMu sync.Mutex
+	pendingEvents   []hub.SessionEventFrame
+	eventFlushMu    sync.Mutex
+	eventFlushCh    chan struct{}
+
 	terminals         *TerminalManager
 	runner            *SessionRunner
 	modelsCache       *providerModelCache
@@ -62,6 +69,7 @@ func NewDaemon(stateDir string, extraAllowedRoots []string) *Daemon {
 		stateDir:      stateDir,
 		explicitRoots: explicit,
 		allowedRoots:  append([]string(nil), explicit...),
+		eventFlushCh:  make(chan struct{}, 1),
 		reconnectCh:   make(chan struct{}, 1),
 		modelsCache:   newProviderModelCache(),
 		commandsCache: newProviderCommandCache(),
@@ -84,9 +92,89 @@ func NewDaemon(stateDir string, extraAllowedRoots []string) *Daemon {
 		},
 	)
 	d.runner = NewSessionRunner(func(frame hub.SessionEventFrame) {
-		_ = d.sendFrame(hub.FrameSessionEvent, frame)
+		d.enqueueSessionEvent(frame)
 	})
 	return d
+}
+
+func isCriticalSessionEvent(f hub.SessionEventFrame) bool {
+	return strings.TrimSpace(f.Status) != "" ||
+		strings.TrimSpace(f.ExternalSessionID) != "" ||
+		f.Kind == "permission_request" ||
+		f.Kind == "auth_required"
+}
+
+func (d *Daemon) enqueueSessionEvent(frame hub.SessionEventFrame) {
+	d.sessionEventsMu.Lock()
+	if len(d.pendingEvents) >= maxPendingSessionEvents {
+		evictIdx := -1
+		for i, existing := range d.pendingEvents {
+			if !isCriticalSessionEvent(existing) {
+				evictIdx = i
+				break
+			}
+		}
+		if evictIdx < 0 {
+			evictIdx = 0
+		}
+		d.pendingEvents = append(d.pendingEvents[:evictIdx], d.pendingEvents[evictIdx+1:]...)
+	}
+	d.pendingEvents = append(d.pendingEvents, frame)
+	d.sessionEventsMu.Unlock()
+
+	if !d.flushPendingSessionEvents() {
+		select {
+		case d.eventFlushCh <- struct{}{}:
+		default:
+		}
+	}
+}
+
+func (d *Daemon) pendingSessionEventCount() int {
+	d.sessionEventsMu.Lock()
+	defer d.sessionEventsMu.Unlock()
+	return len(d.pendingEvents)
+}
+
+func (d *Daemon) flushPendingSessionEvents() bool {
+	d.eventFlushMu.Lock()
+	defer d.eventFlushMu.Unlock()
+
+	for {
+		d.sessionEventsMu.Lock()
+		if len(d.pendingEvents) == 0 {
+			d.sessionEventsMu.Unlock()
+			return true
+		}
+		frame := d.pendingEvents[0]
+		d.sessionEventsMu.Unlock()
+
+		if err := d.sendFrame(hub.FrameSessionEvent, frame); err != nil {
+			return false
+		}
+
+		d.sessionEventsMu.Lock()
+		if len(d.pendingEvents) <= 1 {
+			d.pendingEvents = nil
+		} else {
+			d.pendingEvents[0] = hub.SessionEventFrame{}
+			d.pendingEvents = d.pendingEvents[1:]
+		}
+		d.sessionEventsMu.Unlock()
+	}
+}
+
+func (d *Daemon) sendSessionSync() error {
+	var activeIDs []string
+	if d.runner != nil {
+		activeIDs = d.runner.ActiveSessionIDs()
+	}
+	if activeIDs == nil {
+		activeIDs = []string{}
+	}
+	return d.sendFrame(hub.FrameSessionSync, hub.SessionSyncFrame{
+		ActiveSessionIDs: activeIDs,
+	})
 }
 
 // Run maintains a persistent, auto-reconnecting, auto-renewing mTLS connection until ctx is cancelled.
@@ -351,16 +439,43 @@ func (d *Daemon) connectAndServe(ctx context.Context) error {
 		return err
 	}
 
+	// Flush any session events buffered while disconnected (e.g. final deltas or
+	// terminal completed/failed status frames) BEFORE sending active session sync,
+	// so recently completed turns are never misclassified as orphaned.
+	sessionSynced := false
+	if d.flushPendingSessionEvents() {
+		if err := d.sendSessionSync(); err == nil {
+			sessionSynced = true
+		}
+	}
+
 	hbCtx, hbCancel := context.WithCancel(ctx)
 	defer hbCancel()
 	go func() {
 		tk := time.NewTicker(25 * time.Second)
+		retryTk := time.NewTicker(2 * time.Second)
 		defer tk.Stop()
+		defer retryTk.Stop()
+		synced := sessionSynced
+		tryFlushAndSync := func() {
+			if d.pendingSessionEventCount() > 0 || !synced {
+				if d.flushPendingSessionEvents() && !synced {
+					if err := d.sendSessionSync(); err == nil {
+						synced = true
+					}
+				}
+			}
+		}
 		for {
 			select {
 			case <-hbCtx.Done():
 				return
+			case <-d.eventFlushCh:
+				tryFlushAndSync()
+			case <-retryTk.C:
+				tryFlushAndSync()
 			case <-tk.C:
+				tryFlushAndSync()
 				_ = d.sendFrame(hub.FrameHeartbeat, map[string]any{"ts": time.Now().UTC().Unix()})
 			}
 		}
@@ -791,6 +906,10 @@ func (d *Daemon) handleRPC(ctx context.Context, env hub.Envelope) {
 			args = resolveProviderLoginArgs(ctx, p.Provider, resolvedBin, args)
 			wt, err := d.resolveSessionWorkDir(p.WorktreePath)
 			if err != nil {
+				// Provider CLI login only needs an authorized working directory to run the login flow.
+				wt, err = d.resolveSessionWorkDir("")
+			}
+			if err != nil {
 				d.sendRPCResult(env.ID, nil, err)
 				return
 			}
@@ -1029,7 +1148,7 @@ func (d *Daemon) resolveSessionWorkDir(requested string) (string, error) {
 		if fi, serr := os.Stat(validated); serr == nil && fi.IsDir() {
 			return validated, nil
 		}
-		slog.Warn("requested session work_dir does not exist; falling back to authorized root", "requested", validated)
+		return "", fmt.Errorf("requested working directory %q does not exist on this agent", validated)
 	}
 	for _, root := range d.getAllowedRoots() {
 		root = strings.TrimSpace(root)

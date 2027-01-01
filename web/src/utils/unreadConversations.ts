@@ -1,7 +1,9 @@
 import { AgentSession, LocalHistorySession } from '../api/client';
 import type { ChatSelection } from '../pages/ChatPage';
+import { collectAutomatedExternalKeys, isAutomatedSession } from './conversationOrigin';
 
 export const UNREAD_CONVERSATIONS_STORAGE_KEY = 'vp_chat_unread_sessions';
+export const UNREAD_AUTOMATED_STORAGE_KEY = 'vp_kanban_unread_auto_sessions';
 
 export type UnreadCompletionStatus = 'completed' | 'failed';
 
@@ -25,6 +27,10 @@ export function isCompletionStatus(status?: string): status is UnreadCompletionS
 
 export function getUnreadStorageKey(userId?: string): string {
   return userId ? `${UNREAD_CONVERSATIONS_STORAGE_KEY}:${userId}` : UNREAD_CONVERSATIONS_STORAGE_KEY;
+}
+
+export function getUnreadAutomatedStorageKey(userId?: string): string {
+  return userId ? `${UNREAD_AUTOMATED_STORAGE_KEY}:${userId}` : UNREAD_AUTOMATED_STORAGE_KEY;
 }
 
 function makeExtKey(agentId?: string, externalSessionId?: string): string {
@@ -74,6 +80,31 @@ export function saveUnreadConversations(map: UnreadConversationMap, userId?: str
   if (typeof window === 'undefined') return;
   try {
     const key = getUnreadStorageKey(userId);
+    if (Object.keys(map).length === 0) {
+      window.localStorage.removeItem(key);
+    } else {
+      window.localStorage.setItem(key, JSON.stringify(map));
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function readUnreadAutomatedSessions(userId?: string): UnreadConversationMap {
+  if (typeof window === 'undefined') return {};
+  try {
+    const raw = window.localStorage.getItem(getUnreadAutomatedStorageKey(userId));
+    if (!raw) return {};
+    return sanitizeUnreadMap(JSON.parse(raw));
+  } catch {
+    return {};
+  }
+}
+
+export function saveUnreadAutomatedSessions(map: UnreadConversationMap, userId?: string): void {
+  if (typeof window === 'undefined') return;
+  try {
+    const key = getUnreadAutomatedStorageKey(userId);
     if (Object.keys(map).length === 0) {
       window.localStorage.removeItem(key);
     } else {
@@ -249,6 +280,7 @@ export function enrichAndPruneUnread(
   if (Object.keys(prev).length === 0) return prev;
 
   const sessionById = new Map(sessions.map((s) => [s.id, s]));
+  const automatedExtKeys = collectAutomatedExternalKeys(sessions);
   const activeExtKeys = new Set<string>();
   for (const s of sessions) {
     if (isActiveSessionStatus(s.status)) {
@@ -273,7 +305,7 @@ export function enrichAndPruneUnread(
 
   for (const entry of entries) {
     const sess = sessionById.get(entry.sessionId);
-    if (sess && isActiveSessionStatus(sess.status)) {
+    if (sess && (isActiveSessionStatus(sess.status) || isAutomatedSession(sess))) {
       changed = true;
       continue;
     }
@@ -282,7 +314,7 @@ export function enrichAndPruneUnread(
     const externalSessionId = sess?.external_session_id || entry.externalSessionId;
     const extKey = makeExtKey(agentId, externalSessionId);
 
-    if (extKey && activeExtKeys.has(extKey)) {
+    if (extKey && (activeExtKeys.has(extKey) || automatedExtKeys.has(extKey))) {
       changed = true;
       continue;
     }
@@ -319,7 +351,7 @@ export function isManagedSessionUnread(
   unreadMap: UnreadConversationMap,
   session?: AgentSession
 ): boolean {
-  if (!session || isActiveSessionStatus(session.status)) return false;
+  if (!session || isActiveSessionStatus(session.status) || isAutomatedSession(session)) return false;
   if (unreadMap[session.id]) return true;
   const extKey = makeExtKey(session.agent_id, session.external_session_id);
   if (!extKey) return false;
@@ -345,6 +377,7 @@ export function isUnifiedConversationUnread(
   item: { managed?: AgentSession; local?: LocalHistorySession; status?: string }
 ): boolean {
   if (isActiveSessionStatus(item.status)) return false;
+  if (item.managed && isAutomatedSession(item.managed)) return false;
   if (item.managed && isManagedSessionUnread(unreadMap, item.managed)) {
     return true;
   }
@@ -363,6 +396,7 @@ export function countUnreadConversations(
   if (entries.length === 0) return 0;
 
   const sessionById = new Map(sessions.map((s) => [s.id, s]));
+  const automatedExtKeys = collectAutomatedExternalKeys(sessions);
   const activeExtKeys = new Set<string>();
   for (const s of sessions) {
     if (isActiveSessionStatus(s.status)) {
@@ -379,13 +413,55 @@ export function countUnreadConversations(
   const countedKeys = new Set<string>();
   for (const entry of entries) {
     const sess = sessionById.get(entry.sessionId);
-    if (sess && isActiveSessionStatus(sess.status)) continue;
+    if (sess && (isActiveSessionStatus(sess.status) || isAutomatedSession(sess))) continue;
     const agentId = sess?.agent_id || entry.agentId;
     const externalSessionId = sess?.external_session_id || entry.externalSessionId;
     const extKey = makeExtKey(agentId, externalSessionId);
-    if (extKey && activeExtKeys.has(extKey)) continue;
+    if (extKey && (activeExtKeys.has(extKey) || automatedExtKeys.has(extKey))) continue;
     if (!sess && (!extKey || !localExtKeys.has(extKey))) continue;
     countedKeys.add(extKey ? `ext:${extKey}` : `managed:${entry.sessionId}`);
   }
   return countedKeys.size;
+}
+
+export function enrichAndPruneAutomatedUnread(
+  prev: UnreadConversationMap,
+  sessions: AgentSession[],
+  hydrated: boolean
+): UnreadConversationMap {
+  if (Object.keys(prev).length === 0) return prev;
+  const sessionById = new Map(sessions.map((s) => [s.id, s]));
+  let changed = false;
+  const next: UnreadConversationMap = {};
+
+  for (const [id, entry] of Object.entries(prev)) {
+    const sess = sessionById.get(entry.sessionId);
+    if (sess && (isActiveSessionStatus(sess.status) || !isAutomatedSession(sess))) {
+      changed = true;
+      continue;
+    }
+    if (hydrated && !sess) {
+      changed = true;
+      continue;
+    }
+    next[id] = entry;
+  }
+
+  return changed ? next : prev;
+}
+
+export function countUnreadAutomatedSessions(
+  unreadMap: UnreadConversationMap,
+  sessions: AgentSession[]
+): number {
+  const entries = Object.values(unreadMap);
+  if (entries.length === 0) return 0;
+  const sessionById = new Map(sessions.map((s) => [s.id, s]));
+  let count = 0;
+  for (const entry of entries) {
+    const sess = sessionById.get(entry.sessionId);
+    if (!sess || !isAutomatedSession(sess) || isActiveSessionStatus(sess.status)) continue;
+    count += 1;
+  }
+  return count;
 }

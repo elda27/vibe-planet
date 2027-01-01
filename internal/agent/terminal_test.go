@@ -65,15 +65,11 @@ func TestResolveSessionWorkDirForShell(t *testing.T) {
 		t.Fatalf("got managed worktree %q, want %q", gotManagedWT, wantManagedWT)
 	}
 
-	// Non-existent subdirectory INSIDE allowed_roots falls back safely to the existing allowed root
-	// instead of crashing subprocess startup with chdir: no such file or directory.
+	// Non-existent subdirectory INSIDE allowed_roots MUST be rejected (never silently fall back
+	// to a parent authorized root when an explicit project/work_dir is missing on this machine).
 	missingInside := filepath.Join(allowed, "deleted-repo")
-	gotFallback, err := d.resolveSessionWorkDir(missingInside)
-	if err != nil {
-		t.Fatalf("resolveSessionWorkDir missing inside allowed_root failed: %v", err)
-	}
-	if gotFallback != wantAllowed {
-		t.Fatalf("expected fallback to %q when authorized subdir is missing, got %q", wantAllowed, gotFallback)
+	if gotFallback, err := d.resolveSessionWorkDir(missingInside); err == nil {
+		t.Fatalf("expected missing explicit work_dir inside allowed_roots to be rejected, got fallback %q", gotFallback)
 	}
 
 	// Non-existent path OUTSIDE allowed_roots is still rejected (never falls back across sandbox boundary)

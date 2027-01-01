@@ -40,6 +40,13 @@ func resolveProvisionAgentID(
 		return "", fmt.Errorf("project %q is assigned to agent %s, which conflicts with requested agent %s", proj.Name, projAgentID, reqAgentID)
 	}
 	if target := firstNonEmpty(reqAgentID, projAgentID); target != "" {
+		if repoPath := strings.TrimSpace(proj.RepoPath); repoPath != "" && strings.TrimSpace(proj.RepoURL) == "" && dirExists != nil {
+			if isOnline == nil || isOnline(target) {
+				if !dirExists(target, repoPath) {
+					return "", fmt.Errorf("project %q directory %q does not exist on agent %s", proj.Name, repoPath, target)
+				}
+			}
+		}
 		return target, nil
 	}
 

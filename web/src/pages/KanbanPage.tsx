@@ -4,6 +4,7 @@ import {
   AlertTriangle,
   ArrowUpDown,
   BookOpen,
+  Bot,
   CalendarClock,
   CheckCheck,
   CheckCircle2,
@@ -26,6 +27,7 @@ import {
   MessageSquare,
   Minimize2,
   MoreHorizontal,
+  MoreVertical,
   Pencil,
   Play,
   Plus,
@@ -68,6 +70,7 @@ import {
 } from '../api/client';
 import { ChatReviewPanel } from '../components/ChatReviewPanel';
 import { ChatTimeline } from '../components/ChatTimeline';
+import { MarkdownContent } from '../components/MarkdownContent';
 import { GitHubSyncModal } from '../components/GitHubSyncModal';
 import { ImportProjectsModal } from '../components/ImportProjectsModal';
 import { KanbanCelBuilder } from '../components/KanbanCelBuilder';
@@ -104,6 +107,19 @@ import {
 } from '../utils/cel';
 import { labelBadgeClass, toggleLabelWithCatalog } from '../utils/kanbanPresets';
 import { groupTasksByParent } from '../utils/kanbanGrouping';
+import { isOriginatingParentSession, resolveTaskChatSessions } from '../utils/taskChatSessions';
+import {
+  getOfflineAllowedRootsMismatchReason,
+  probeAgentDirectoryExists,
+  probeOnlineAgentsForDir,
+} from '../utils/projects';
+import {
+  AutomatedSessionKind,
+  getAutomatedOriginMeta,
+  getAutomatedSessionKind,
+  isAutomatedSession,
+} from '../utils/conversationOrigin';
+import { UnreadConversationMap, isActiveSessionStatus } from '../utils/unreadConversations';
 
 interface Props {
   projects: Project[];
@@ -126,6 +142,9 @@ interface Props {
   onOpenWorkspaceChat?: (workspaceId: string) => void;
   onOpenChatSession?: (sessionId: string) => void;
   onOpenModelSettings?: () => void;
+  unreadAutomatedSessions?: UnreadConversationMap;
+  onClearAutomatedUnread?: (sessionId: string) => void;
+  onClearAllAutomatedUnread?: (sessionIds?: string[]) => void;
   liveEvents: LiveEvent[];
   syncGeneration?: number;
 }
@@ -158,6 +177,21 @@ function loadCollapsedColumns(): Record<string, boolean> {
   }
 }
 
+function parseCompletionCriteriaLines(raw: string): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const line of raw.split(/\r?\n/)) {
+    const cleaned = line.replace(/^\s*(?:[-*•]|\d+[.)])\s+/, '').trim();
+    if (!cleaned) continue;
+    const key = cleaned.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(cleaned);
+    if (out.length >= 20) break;
+  }
+  return out;
+}
+
 export function KanbanPage({
   projects,
   agents,
@@ -179,6 +213,9 @@ export function KanbanPage({
   onOpenWorkspaceChat,
   onOpenChatSession,
   onOpenModelSettings,
+  unreadAutomatedSessions = {},
+  onClearAutomatedUnread,
+  onClearAllAutomatedUnread,
   liveEvents,
   syncGeneration,
 }: Props) {
@@ -217,6 +254,8 @@ export function KanbanPage({
   const [collapsedParentGroups, setCollapsedParentGroups] = useState<Record<string, boolean>>({});
   const [showWorkspaceModal, setShowWorkspaceModal] = useState(false);
   const [editingWorkspace, setEditingWorkspace] = useState<KanbanWorkspace | null>(null);
+  const [showAutomatedDrawer, setShowAutomatedDrawer] = useState(false);
+  const [automatedKindFilter, setAutomatedKindFilter] = useState<'all' | AutomatedSessionKind | 'running'>('all');
   const [localShowScheduleDrawer, setLocalShowScheduleDrawer] = useState(false);
   const showScheduleDrawer = scheduleDrawerOpen !== undefined ? scheduleDrawerOpen : localShowScheduleDrawer;
   const setShowScheduleDrawer = useCallback(
@@ -265,6 +304,7 @@ export function KanbanPage({
   const [taskProjectId, setTaskProjectId] = useState('');
   const [taskTitle, setTaskTitle] = useState('');
   const [taskDesc, setTaskDesc] = useState('');
+  const [taskCompletionCriteria, setTaskCompletionCriteria] = useState('');
   const [taskPriority, setTaskPriority] = useState<TaskPriority>('medium');
   const [taskStatus, setTaskStatus] = useState<TaskStatus>('todo');
   const [taskProvider, setTaskProvider] = useState('shell');
@@ -277,6 +317,7 @@ export function KanbanPage({
   const [isEditingTask, setIsEditingTask] = useState(false);
   const [editTitle, setEditTitle] = useState('');
   const [editDesc, setEditDesc] = useState('');
+  const [editCompletionCriteria, setEditCompletionCriteria] = useState('');
   const [editStatus, setEditStatus] = useState<TaskStatus>('todo');
   const [editPriority, setEditPriority] = useState<TaskPriority>('medium');
   const [editProvider, setEditProvider] = useState('shell');
@@ -295,6 +336,9 @@ export function KanbanPage({
   const [chatPrompt, setChatPrompt] = useState('');
   const [chatBusy, setChatBusy] = useState(false);
   const [chatStartingNew, setChatStartingNew] = useState(false);
+  const [activeSessionFallback, setActiveSessionFallback] = useState<AgentSession | null>(null);
+  const [taskChatMenuOpen, setTaskChatMenuOpen] = useState(false);
+  const taskChatMenuRef = useRef<HTMLDivElement | null>(null);
   const [drawerExpanded, setDrawerExpanded] = useState(false);
   const [drawerWorkspaceMode, setDrawerWorkspaceMode] = useState<'chat' | 'studio'>('chat');
   const [hookRunsExpanded, setHookRunsExpanded] = useState(false);
@@ -374,9 +418,18 @@ export function KanbanPage({
 
   const enrichedTasks = useMemo<Task[]>(() => {
     if (sessions.length === 0) return tasks;
+    const latestTaskSessionByTaskId = new Map<string, AgentSession>();
+    for (const s of sessions) {
+      if (s.task_id && !latestTaskSessionByTaskId.has(s.task_id)) {
+        latestTaskSessionByTaskId.set(s.task_id, s);
+      }
+    }
     return tasks.map((t) => {
-      if (!t.active_session_id) return t;
-      const liveSess = sessionById.get(t.active_session_id);
+      const taskDirectSess = latestTaskSessionByTaskId.get(t.id);
+      const activeSess = t.active_session_id ? sessionById.get(t.active_session_id) : undefined;
+      const liveSess =
+        taskDirectSess ||
+        (activeSess && !isOriginatingParentSession(activeSess, t.id) ? activeSess : undefined);
       if (!liveSess?.status) return t;
       const liveStatus = liveSess.status as AgentAutomationStatus;
       if (!t.agent_status || liveStatus === 'running' || liveStatus === 'waiting_permission') {
@@ -509,6 +562,49 @@ export function KanbanPage({
     [enrichedTasks, workspaceScopedProjectIds]
   );
 
+  const taskById = useMemo(() => {
+    const map = new Map<string, Task>();
+    for (const t of enrichedTasks) map.set(t.id, t);
+    return map;
+  }, [enrichedTasks]);
+
+  const automatedSessionsInScope = useMemo(() => {
+    return sessions
+      .filter((s) => {
+        if (!isAutomatedSession(s)) return false;
+        if (!activeKanbanWorkspace) return true;
+        if (s.kanban_workspace_id && s.kanban_workspace_id === activeKanbanWorkspace.id) return true;
+        if (s.project_id && workspaceScopedProjectIds.has(s.project_id)) return true;
+        if (s.task_id) {
+          const linked = taskById.get(s.task_id);
+          if (linked && workspaceScopedProjectIds.has(linked.project_id)) return true;
+        }
+        return false;
+      })
+      .sort((a, b) => (b.updated_at || b.created_at || '').localeCompare(a.updated_at || a.created_at || ''));
+  }, [sessions, activeKanbanWorkspace, workspaceScopedProjectIds, taskById]);
+
+  const unreadAutomatedInScopeCount = useMemo(
+    () =>
+      automatedSessionsInScope.filter(
+        (s) => !isActiveSessionStatus(s.status) && Boolean(unreadAutomatedSessions[s.id])
+      ).length,
+    [automatedSessionsInScope, unreadAutomatedSessions]
+  );
+
+  const runningAutomatedInScopeCount = useMemo(
+    () => automatedSessionsInScope.filter((s) => isActiveSessionStatus(s.status)).length,
+    [automatedSessionsInScope]
+  );
+
+  const filteredAutomatedSessions = useMemo(() => {
+    return automatedSessionsInScope.filter((s) => {
+      if (automatedKindFilter === 'all') return true;
+      if (automatedKindFilter === 'running') return isActiveSessionStatus(s.status);
+      return getAutomatedSessionKind(s) === automatedKindFilter;
+    });
+  }, [automatedSessionsInScope, automatedKindFilter]);
+
   const automationStats = useMemo(() => {
     let working = 0;
     let needsAttention = 0;
@@ -586,6 +682,8 @@ export function KanbanPage({
       setAttempts([]);
       setHookRuns([]);
       setTaskSessions([]);
+      setActiveSessionFallback(null);
+      setTaskChatMenuOpen(false);
       setSelectedHistorySessionId('');
       setHistoryEvents([]);
       setChatPrompt('');
@@ -595,6 +693,8 @@ export function KanbanPage({
     }
     setChatPrompt('');
     setChatStartingNew(false);
+    setActiveSessionFallback(null);
+    setTaskChatMenuOpen(false);
     setDrawerWorkspaceMode('chat');
     setHookRunsExpanded(false);
     setRunAgentId(selectedTask.target_agent_id || '');
@@ -602,6 +702,7 @@ export function KanbanPage({
     setIsEditingTask(false);
     setEditTitle(selectedTask.title);
     setEditDesc(selectedTask.description || '');
+    setEditCompletionCriteria((selectedTask.decision_brief?.completion_criteria || []).join('\n'));
     setEditStatus(selectedTask.status);
     setEditPriority(selectedTask.priority);
     setEditProvider(selectedTask.target_provider || 'shell');
@@ -611,16 +712,56 @@ export function KanbanPage({
     setEditParentTaskId(selectedTask.parent_task_id || '');
     setEditParentIssueNum(selectedTask.parent_issue_number ? String(selectedTask.parent_issue_number) : '');
     setEditParentIssueTitle(selectedTask.parent_issue_title || '');
+    let cancelled = false;
     apiFetch<{ attempts: TaskAttempt[] }>(`/api/v1/tasks/${selectedTask.id}/attempts`)
-      .then((res) => setAttempts(res.attempts || []))
+      .then((res) => {
+        if (!cancelled) setAttempts(res.attempts || []);
+      })
       .catch(() => {});
     apiFetch<{ runs: KanbanHookRun[] }>(`/api/v1/tasks/${selectedTask.id}/hook-runs`)
-      .then((res) => setHookRuns(res.runs || []))
+      .then((res) => {
+        if (!cancelled) setHookRuns(res.runs || []);
+      })
       .catch(() => {});
     apiFetch<{ sessions: AgentSession[] }>(`/api/v1/sessions?task_id=${encodeURIComponent(selectedTask.id)}`)
-      .then((res) => setTaskSessions(res.sessions || []))
-      .catch(() => setTaskSessions([]));
+      .then((res) => {
+        if (!cancelled) setTaskSessions(res.sessions || []);
+      })
+      .catch(() => {
+        if (!cancelled) setTaskSessions([]);
+      });
+    const activeSid = (selectedTask.active_session_id || '').trim();
+    if (activeSid && !sessionById.has(activeSid)) {
+      apiFetch<{ session?: AgentSession }>(`/api/v1/sessions/${encodeURIComponent(activeSid)}`)
+        .then((res) => {
+          if (!cancelled && res?.session?.id) {
+            setActiveSessionFallback(res.session);
+          }
+        })
+        .catch(() => {});
+    }
+    return () => {
+      cancelled = true;
+    };
   }, [selectedTask?.id, selectedTask?.active_session_id]);
+
+  useEffect(() => {
+    if (!taskChatMenuOpen) return;
+    const handlePointerDown = (e: MouseEvent) => {
+      if (taskChatMenuRef.current && !taskChatMenuRef.current.contains(e.target as Node)) {
+        setTaskChatMenuOpen(false);
+      }
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setTaskChatMenuOpen(false);
+    };
+    document.addEventListener('mousedown', handlePointerDown);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handlePointerDown);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [taskChatMenuOpen]);
 
   useEffect(() => {
     if (!selectedTask || liveEvents.length === 0) return;
@@ -643,6 +784,7 @@ export function KanbanPage({
     onSelectTask(task);
     setEditTitle(task.title);
     setEditDesc(task.description || '');
+    setEditCompletionCriteria((task.decision_brief?.completion_criteria || []).join('\n'));
     setEditStatus(task.status);
     setEditPriority(task.priority);
     setEditProvider(task.target_provider || 'shell');
@@ -662,6 +804,7 @@ export function KanbanPage({
     setError('');
     try {
       const parsedParentNum = parseInt(editParentIssueNum.trim(), 10);
+      const parsedCriteria = parseCompletionCriteriaLines(editCompletionCriteria);
       const updated = await apiFetch<Task>(`/api/v1/tasks/${selectedTask.id}`, {
         method: 'PUT',
         body: JSON.stringify({
@@ -679,6 +822,10 @@ export function KanbanPage({
           parent_task_id: editParentTaskId,
           parent_issue_number: Number.isFinite(parsedParentNum) && parsedParentNum > 0 ? parsedParentNum : 0,
           parent_issue_title: editParentIssueTitle.trim(),
+          decision_brief: {
+            ...(selectedTask.decision_brief || {}),
+            completion_criteria: parsedCriteria,
+          },
         }),
       });
       onSelectTask(updated);
@@ -884,6 +1031,7 @@ export function KanbanPage({
     setTaskDesc('');
     setTaskLabels('');
     setTaskStatus(statusSelectOptions[0]?.id || 'todo');
+    setTaskCompletionCriteria('');
     setTaskParentTaskId(prefillParent?.taskId || '');
     setTaskParentIssueNum(prefillParent?.issueNum ? String(prefillParent.issueNum) : '');
     setTaskParentIssueTitle(prefillParent?.issueTitle || '');
@@ -901,6 +1049,7 @@ export function KanbanPage({
     setError('');
     try {
       const parsedParentNum = parseInt(taskParentIssueNum.trim(), 10);
+      const parsedCriteria = parseCompletionCriteriaLines(taskCompletionCriteria);
       await apiFetch('/api/v1/tasks', {
         method: 'POST',
         body: JSON.stringify({
@@ -917,10 +1066,14 @@ export function KanbanPage({
           parent_task_id: taskParentTaskId,
           parent_issue_number: Number.isFinite(parsedParentNum) && parsedParentNum > 0 ? parsedParentNum : 0,
           parent_issue_title: taskParentIssueTitle.trim(),
+          ...(parsedCriteria.length > 0
+            ? { decision_brief: { completion_criteria: parsedCriteria } }
+            : {}),
         }),
       });
       setTaskTitle('');
       setTaskDesc('');
+      setTaskCompletionCriteria('');
       setTaskLabels('');
       setTaskParentTaskId('');
       setTaskParentIssueNum('');
@@ -980,6 +1133,11 @@ export function KanbanPage({
   const handleSendTaskChat = async (task: Task, overrideText?: string) => {
     const text = (overrideText !== undefined ? overrideText : chatPrompt).trim();
     if (!text || chatBusy) return;
+    if (taskChatTargetBlockedReason) {
+      setError(taskChatTargetBlockedReason);
+      return;
+    }
+    if (isTaskDirCheckPending) return;
     setChatBusy(true);
     setError('');
     try {
@@ -1003,13 +1161,15 @@ export function KanbanPage({
         }
         onRefresh();
       } else {
-        const effectiveAgentId =
-          runAgentId || task.target_agent_id || proj?.agent_id || agents.find((a) => a.status === 'online')?.id || '';
+        const effectiveAgentId = proj?.agent_id
+          ? proj.agent_id
+          : runAgentId || task.target_agent_id || '';
         const sess = await apiFetch<AgentSession>('/api/v1/sessions', {
           method: 'POST',
           body: JSON.stringify({
             task_id: task.id,
-            agent_id: effectiveAgentId,
+            project_id: task.project_id || undefined,
+            agent_id: effectiveAgentId || undefined,
             work_dir: activeWorkspace?.worktree_path || proj?.repo_path || '',
             provider: effectiveProvider,
             model: '',
@@ -1082,53 +1242,19 @@ export function KanbanPage({
     ? workspaces.find((w) => w.id === selectedTask.active_workspace_id)
     : undefined;
 
-  const linkedSessionOptions = useMemo(() => {
-    if (!selectedTask) return [];
-    const seen = new Set<string>();
-    const out: Array<{ id: string; label: string; provider?: string; status?: string }> = [];
-    const pushSession = (id: string, label: string, provider?: string, status?: string) => {
-      const trimmed = (id || '').trim();
-      if (!trimmed || seen.has(trimmed)) return;
-      seen.add(trimmed);
-      out.push({ id: trimmed, label, provider, status });
-    };
-    const sessById = new Map(taskSessions.map((s) => [s.id, s]));
-    if (selectedTask.active_session_id) {
-      const meta = sessById.get(selectedTask.active_session_id);
-      pushSession(
-        selectedTask.active_session_id,
-        meta?.title || `最新セッション (${selectedTask.active_session_id.slice(0, 12)})`,
-        meta?.provider,
-        meta?.status
-      );
+  const { taskSessionOptions, originSession } = useMemo(() => {
+    if (!selectedTask) {
+      return { taskSessionOptions: [], originSession: null };
     }
-    for (const s of taskSessions) {
-      pushSession(s.id, s.title || `Session ${s.id.slice(0, 12)}`, s.provider, s.status);
-    }
-    for (const a of attempts) {
-      if (a.session_id) {
-        const meta = sessById.get(a.session_id);
-        pushSession(
-          a.session_id,
-          meta?.title || `${a.branch || 'Attempt'} (${a.provider})`,
-          meta?.provider || a.provider,
-          meta?.status || a.status
-        );
-      }
-    }
-    for (const r of hookRuns) {
-      if (r.session_id) {
-        const meta = sessById.get(r.session_id);
-        pushSession(
-          r.session_id,
-          meta?.title || `Hook: ${r.hook_name || r.hook_id}`,
-          meta?.provider,
-          meta?.status || r.status
-        );
-      }
-    }
-    return out;
-  }, [selectedTask, taskSessions, attempts, hookRuns]);
+    return resolveTaskChatSessions({
+      task: selectedTask,
+      taskSessions,
+      allSessionsById: sessionById,
+      activeSessionFallback,
+      attempts,
+      hookRuns,
+    });
+  }, [selectedTask, taskSessions, sessionById, activeSessionFallback, attempts, hookRuns]);
 
   useEffect(() => {
     if (!selectedTask) {
@@ -1136,15 +1262,15 @@ export function KanbanPage({
       setHistoryEvents([]);
       return;
     }
-    if (linkedSessionOptions.length === 0) {
+    if (taskSessionOptions.length === 0) {
       setSelectedHistorySessionId('');
       setHistoryEvents([]);
       return;
     }
-    if (!selectedHistorySessionId || !linkedSessionOptions.some((o) => o.id === selectedHistorySessionId)) {
-      setSelectedHistorySessionId(linkedSessionOptions[0].id);
+    if (!selectedHistorySessionId || !taskSessionOptions.some((o) => o.id === selectedHistorySessionId)) {
+      setSelectedHistorySessionId(taskSessionOptions[0].id);
     }
-  }, [selectedTask?.id, linkedSessionOptions, selectedHistorySessionId]);
+  }, [selectedTask?.id, taskSessionOptions, selectedHistorySessionId]);
 
   useEffect(() => {
     if (!selectedTask || !selectedHistorySessionId) {
@@ -1187,6 +1313,179 @@ export function KanbanPage({
       sessionById.get(selectedHistorySessionId)
     );
   }, [taskSessions, sessionById, selectedHistorySessionId]);
+
+  const agentById = useMemo(() => new Map(agents.map((a) => [a.id, a])), [agents]);
+  const selectedTaskProject = selectedTask ? projectById.get(selectedTask.project_id) : undefined;
+  const isContinuingTaskSession = Boolean(selectedHistorySessionId && !chatStartingNew && activeHistorySession);
+  const taskChatTargetAgentId = useMemo(() => {
+    if (!selectedTask) return '';
+    if (isContinuingTaskSession && activeHistorySession) {
+      return activeHistorySession.agent_id || '';
+    }
+    return selectedTaskProject?.agent_id
+      ? selectedTaskProject.agent_id
+      : runAgentId || selectedTask.target_agent_id || '';
+  }, [selectedTask, isContinuingTaskSession, activeHistorySession, selectedTaskProject?.agent_id, runAgentId]);
+
+  const taskChatCheckDir = useMemo(() => {
+    if (!selectedTask) return '';
+    if (isContinuingTaskSession && activeHistorySession) {
+      if (activeHistorySession.external_session_id) return '';
+      return (
+        activeWorkspace?.worktree_path ||
+        activeHistorySession.work_dir ||
+        selectedTaskProject?.repo_path ||
+        ''
+      ).trim();
+    }
+    return (activeWorkspace?.worktree_path || selectedTaskProject?.repo_path || '').trim();
+  }, [selectedTask, isContinuingTaskSession, activeHistorySession, activeWorkspace?.worktree_path, selectedTaskProject?.repo_path]);
+
+  const [taskDirCheck, setTaskDirCheck] = useState<{
+    mode: 'explicit' | 'auto';
+    agentId: string;
+    path: string;
+    status: 'idle' | 'checking' | 'exists' | 'missing';
+    reason?: string;
+  }>({ mode: 'explicit', agentId: '', path: '', status: 'idle' });
+
+  const onlineAgentsSig = useMemo(
+    () =>
+      agents
+        .filter((a) => a.status === 'online')
+        .map((a) => `${a.id}:${(a.allowed_roots || []).join('|')}`)
+        .join(','),
+    [agents]
+  );
+  const taskChatTargetAgent = taskChatTargetAgentId ? agentById.get(taskChatTargetAgentId) || null : null;
+
+  useEffect(() => {
+    if (!selectedTask || !taskChatCheckDir) {
+      setTaskDirCheck({ mode: 'explicit', agentId: '', path: '', status: 'idle' });
+      return;
+    }
+    const probePath = taskChatCheckDir;
+    let cancelled = false;
+
+    if (taskChatTargetAgentId) {
+      if (!taskChatTargetAgent || taskChatTargetAgent.status !== 'online') {
+        setTaskDirCheck({
+          mode: 'explicit',
+          agentId: taskChatTargetAgentId,
+          path: probePath,
+          status: 'idle',
+        });
+        return;
+      }
+      const probeAgentId = taskChatTargetAgent.id;
+      const probeAgentName = taskChatTargetAgent.name;
+      setTaskDirCheck({ mode: 'explicit', agentId: probeAgentId, path: probePath, status: 'checking' });
+      probeAgentDirectoryExists(probeAgentId, probePath).then((res) => {
+        if (cancelled) return;
+        if (res.status === 'missing') {
+          setTaskDirCheck({
+            mode: 'explicit',
+            agentId: probeAgentId,
+            path: probePath,
+            status: 'missing',
+            reason:
+              res.errorMessage ||
+              `マシン（${probeAgentName}）にディレクトリ「${probePath}」が存在しないため、メッセージを送信できません。`,
+          });
+        } else if (res.status === 'exists') {
+          setTaskDirCheck({ mode: 'explicit', agentId: probeAgentId, path: probePath, status: 'exists' });
+        } else {
+          setTaskDirCheck({ mode: 'explicit', agentId: probeAgentId, path: probePath, status: 'idle' });
+        }
+      });
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    const curOnline = agents.filter((a) => a.status === 'online');
+    if (curOnline.length === 0) {
+      setTaskDirCheck({ mode: 'auto', agentId: '', path: probePath, status: 'idle' });
+      return;
+    }
+    setTaskDirCheck({ mode: 'auto', agentId: '', path: probePath, status: 'checking' });
+    probeOnlineAgentsForDir(curOnline, probePath).then((res) => {
+      if (cancelled) return;
+      if (res.status === 'exists' && res.agent) {
+        setTaskDirCheck({ mode: 'auto', agentId: res.agent.id, path: probePath, status: 'exists' });
+      } else if (res.status === 'missing') {
+        setTaskDirCheck({
+          mode: 'auto',
+          agentId: '',
+          path: probePath,
+          status: 'missing',
+          reason: `オンラインのマシンにディレクトリ「${probePath}」が存在しないため、メッセージを送信できません。`,
+        });
+      } else {
+        setTaskDirCheck({ mode: 'auto', agentId: '', path: probePath, status: 'idle' });
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    selectedTask?.id,
+    taskChatTargetAgentId,
+    taskChatTargetAgent?.name,
+    taskChatTargetAgent?.status,
+    onlineAgentsSig,
+    taskChatCheckDir,
+  ]);
+
+  const isTaskDirCheckPending = useMemo(() => {
+    if (!selectedTask || !taskChatCheckDir) return false;
+    if (taskChatTargetAgentId) {
+      const ag = agentById.get(taskChatTargetAgentId);
+      if (!ag || ag.status !== 'online') return false;
+      return (
+        taskDirCheck.mode !== 'explicit' ||
+        taskDirCheck.agentId !== ag.id ||
+        taskDirCheck.path !== taskChatCheckDir ||
+        taskDirCheck.status === 'checking'
+      );
+    }
+    if (!agents.some((a) => a.status === 'online')) return false;
+    return (
+      taskDirCheck.mode !== 'auto' ||
+      taskDirCheck.path !== taskChatCheckDir ||
+      taskDirCheck.status === 'checking'
+    );
+  }, [selectedTask, taskChatCheckDir, taskChatTargetAgentId, agentById, agents, taskDirCheck]);
+
+  const taskChatTargetBlockedReason = useMemo<string | null>(() => {
+    if (!selectedTask || !taskChatCheckDir) return null;
+    if (taskChatTargetAgentId) {
+      const offlineMismatch = getOfflineAllowedRootsMismatchReason(
+        agentById.get(taskChatTargetAgentId),
+        taskChatCheckDir
+      );
+      if (offlineMismatch) {
+        return offlineMismatch;
+      }
+    }
+    if (taskDirCheck.status === 'missing' && taskDirCheck.path === taskChatCheckDir) {
+      if (taskChatTargetAgentId && taskDirCheck.mode === 'explicit' && taskDirCheck.agentId === taskChatTargetAgentId) {
+        const agName = agentById.get(taskChatTargetAgentId)?.name || taskChatTargetAgentId;
+        return (
+          taskDirCheck.reason ||
+          `マシン（${agName}）にディレクトリ「${taskChatCheckDir}」が存在しないため、メッセージを送信できません。`
+        );
+      }
+      if (!taskChatTargetAgentId && taskDirCheck.mode === 'auto') {
+        return (
+          taskDirCheck.reason ||
+          `オンラインのマシンにディレクトリ「${taskChatCheckDir}」が存在しないため、メッセージを送信できません。`
+        );
+      }
+    }
+    return null;
+  }, [selectedTask, taskChatCheckDir, taskChatTargetAgentId, agentById, taskDirCheck]);
 
   const isHistorySessionRunning =
     activeHistorySession?.status === 'running' ||
@@ -1875,6 +2174,41 @@ export function KanbanPage({
             </button>
           );
         })()}
+
+        <button
+          type="button"
+          data-testid="kanban-auto-sessions-btn"
+          onClick={() => {
+            setShowAutomatedDrawer(true);
+            if (unreadAutomatedInScopeCount > 0) {
+              onClearAllAutomatedUnread?.(automatedSessionsInScope.map((s) => s.id));
+            }
+          }}
+          title="定期実行・自律実行・Hook などの自動実行ログ（チャット未読ではなくカンバン側で管理）"
+          className={`relative shrink-0 inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs border transition ${
+            unreadAutomatedInScopeCount > 0 || runningAutomatedInScopeCount > 0
+              ? 'bg-amber-500/15 border-amber-500/45 text-amber-200 hover:bg-amber-500/25'
+              : 'bg-slate-900/90 border-slate-800 text-slate-300 hover:bg-slate-800 hover:text-white'
+          }`}
+        >
+          <Bot className="w-3.5 h-3.5 shrink-0 text-amber-400" />
+          <span className="hidden sm:inline">自動実行</span>
+          <span className="text-[10px] px-1.5 rounded-full bg-black/25 font-mono">
+            {automatedSessionsInScope.length}
+          </span>
+          {unreadAutomatedInScopeCount > 0 ? (
+            <span
+              data-testid="kanban-auto-unread-dot"
+              title={`新着の自動実行完了が ${unreadAutomatedInScopeCount} 件あります`}
+              className="absolute -right-0.5 -top-0.5 w-2.5 h-2.5 rounded-full bg-amber-400 ring-2 ring-slate-950 shadow-[0_0_8px_rgba(251,191,36,0.75)]"
+            />
+          ) : runningAutomatedInScopeCount > 0 ? (
+            <span
+              title={`自動実行が ${runningAutomatedInScopeCount} 件稼働中`}
+              className="w-1.5 h-1.5 rounded-full bg-amber-400 animate-pulse shrink-0"
+            />
+          ) : null}
+        </button>
 
         <div className="flex-1 hidden sm:block" />
 
@@ -2850,8 +3184,8 @@ export function KanbanPage({
         const reviewAgentId =
           activeHistorySession?.agent_id ||
           activeWorkspace?.agent_id ||
-          selectedTask.target_agent_id ||
           taskProject?.agent_id ||
+          selectedTask.target_agent_id ||
           '';
         const reviewWorkDir =
           activeWorkspace?.worktree_path ||
@@ -2977,15 +3311,63 @@ export function KanbanPage({
                 >
                   {selectedTask.title}
                 </h2>
+                {Array.isArray(selectedTask.decision_brief?.completion_criteria) &&
+                  selectedTask.decision_brief.completion_criteria.length > 0 && (() => {
+                    const criteria = selectedTask.decision_brief!.completion_criteria!;
+                    const completedSet = new Set(
+                      (selectedTask.decision_brief?.checks_completed || []).map((c) => c.trim().toLowerCase())
+                    );
+                    const doneCount = isTerminal
+                      ? criteria.length
+                      : criteria.filter((c) => completedSet.has(c.trim().toLowerCase())).length;
+                    return (
+                      <div
+                        data-testid="task-completion-criteria"
+                        className="mt-1.5 rounded-lg bg-emerald-950/25 border border-emerald-500/25 px-3 py-2 text-xs space-y-1"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="inline-flex items-center gap-1.5 font-medium text-emerald-200 text-[11px]">
+                            <CheckCheck className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                            完了条件
+                          </span>
+                          <span className="text-[10px] font-mono text-emerald-300/90">
+                            {doneCount} / {criteria.length}
+                          </span>
+                        </div>
+                        <ul className="space-y-0.5 text-[11px]">
+                          {criteria.map((item, idx) => {
+                            const checked = isTerminal || completedSet.has(item.trim().toLowerCase());
+                            return (
+                              <li
+                                key={`${idx}-${item}`}
+                                className={`flex items-start gap-1.5 ${
+                                  checked ? 'text-emerald-200/90' : 'text-slate-300'
+                                }`}
+                              >
+                                <CheckCircle2
+                                  className={`w-3.5 h-3.5 shrink-0 mt-0.5 ${
+                                    checked ? 'text-emerald-400' : 'text-slate-600'
+                                  }`}
+                                />
+                                <span className={checked ? 'line-through decoration-emerald-500/50' : ''}>
+                                  {item}
+                                </span>
+                              </li>
+                            );
+                          })}
+                        </ul>
+                      </div>
+                    );
+                  })()}
               </div>
 
               {/* MAIN CONTENT AREA (Full-width ChatTimeline or switchable Worktree Studio) */}
               <div
                 data-testid="task-chat-pane"
-                className="flex-1 min-h-0 flex flex-col px-4 pt-2.5 pb-2 sm:px-5 sm:pt-3 gap-2 overflow-hidden"
+                className="flex-1 min-h-0 flex flex-col overflow-hidden"
               >
                 {activeWorkspace && (
-                  <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 rounded-lg bg-indigo-500/10 border border-indigo-500/30 text-[11px] text-indigo-200">
+                  <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 px-4 sm:px-5 py-1.5 bg-indigo-500/10 border-b border-indigo-500/25 text-[11px] text-indigo-200">
                     <div className="flex items-center gap-1.5 min-w-0">
                       <GitBranch className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
                       <span className="font-mono text-indigo-200 truncate">
@@ -3022,12 +3404,12 @@ export function KanbanPage({
                 {hookRuns.length > 0 && (
                   <div
                     data-testid="task-hook-runs"
-                    className="shrink-0 rounded-xl bg-slate-900/80 border border-slate-800 overflow-hidden"
+                    className="shrink-0 bg-slate-900/60 border-b border-slate-800/80 overflow-hidden"
                   >
                     <button
                       type="button"
                       onClick={() => setHookRunsExpanded((v) => !v)}
-                      className="w-full flex items-center justify-between gap-2 px-3 py-1.5 text-xs font-medium text-amber-300 hover:bg-slate-800/60 transition"
+                      className="w-full flex items-center justify-between gap-2 px-4 sm:px-5 py-1.5 text-xs font-medium text-amber-300 hover:bg-slate-800/60 transition"
                     >
                       <span className="inline-flex items-center gap-1.5 min-w-0">
                         {hookRunsExpanded ? (
@@ -3052,7 +3434,7 @@ export function KanbanPage({
                       </span>
                     </button>
                     {hookRunsExpanded && (
-                      <div className="px-3 pb-2.5 space-y-1.5 max-h-32 overflow-y-auto border-t border-slate-800/80 pt-2">
+                      <div className="px-4 sm:px-5 pb-2.5 space-y-1.5 max-h-32 overflow-y-auto border-t border-slate-800/80 pt-2">
                         {hookRuns.map((run) => {
                           const statusStyle =
                             run.status === 'succeeded'
@@ -3109,149 +3491,304 @@ export function KanbanPage({
                 )}
 
                 {showStudioMode && activeWorkspace ? (
-                  <div className="flex-1 min-h-0 flex flex-col">
+                  <div className="flex-1 min-h-0 flex flex-col p-3 sm:p-4 overflow-hidden">
                     <WorkspaceStudio
                       workspace={activeWorkspace}
                       taskId={selectedTask.id}
-                      initialSessionId={selectedTask.active_session_id}
+                      initialSessionId={selectedHistorySessionId || undefined}
                       liveEvents={liveEvents}
                       syncGeneration={syncGeneration}
                       onActiveSessionChange={onViewingSessionChange}
                     />
                   </div>
-                ) : linkedSessionOptions.length > 0 && !chatStartingNew ? (
-                  <div
-                    data-testid="task-session-history"
-                    className="flex-1 min-h-0 flex flex-col rounded-xl bg-slate-900/60 border border-slate-800 overflow-hidden"
-                  >
-                    <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 px-3 py-2 border-b border-slate-800 bg-slate-900/90">
-                      <div className="flex items-center gap-1.5 text-xs font-medium text-slate-200 min-w-0">
-                        <MessageSquare className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
-                        <span className="truncate">AI 会話・レビューログ</span>
-                      </div>
-                      <div className="flex flex-wrap items-center gap-1.5 max-w-full">
-                        {linkedSessionOptions.length > 1 ? (
-                          <select
-                            value={selectedHistorySessionId}
-                            onChange={(e) => setSelectedHistorySessionId(e.target.value)}
-                            className="bg-slate-950 border border-slate-700 rounded px-2 py-1 text-[11px] text-slate-200 max-w-full"
-                          >
-                            {linkedSessionOptions.map((opt) => (
-                              <option key={opt.id} value={opt.id}>
-                                {opt.label}
-                                {opt.provider ? ` (${opt.provider})` : ''}
-                              </option>
-                            ))}
-                          </select>
-                        ) : (
-                          <span className="text-[11px] font-mono text-slate-400 truncate max-w-[180px]">
-                            {linkedSessionOptions[0].label}
-                          </span>
-                        )}
-                        <button
-                          type="button"
-                          data-testid="task-chat-new-btn"
-                          onClick={() => {
-                            setChatStartingNew(true);
-                            setChatPrompt('');
-                          }}
-                          className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-[11px] shrink-0"
-                          title="新しいチャットセッションを開始"
-                        >
-                          <Plus className="w-3 h-3" /> 新規
-                        </button>
-                        {onOpenChatSession && selectedHistorySessionId && (
-                          <button
-                            type="button"
-                            data-testid="task-chat-open-full-btn"
-                            onClick={() => onOpenChatSession(selectedHistorySessionId)}
-                            className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-slate-800/80 hover:bg-slate-700 border border-slate-700 text-slate-300 text-[11px] shrink-0"
-                            title="チャット画面で開く"
-                          >
-                            <ExternalLink className="w-3 h-3" /> チャット画面
-                          </button>
-                        )}
-                      </div>
-                    </div>
+                ) : (() => {
+                  const hasActiveTaskSession = taskSessionOptions.length > 0 && !chatStartingNew;
+                  const activeWorkspaceMainChatId = activeKanbanWorkspace
+                    ? activeKanbanWorkspace.chat_session_id ||
+                      sessions.find(
+                        (s) => s.kanban_workspace_id === activeKanbanWorkspace.id && s.session_role === 'workspace_chat'
+                      )?.id ||
+                      ''
+                    : '';
+                  const showOpenOriginItem = Boolean(originSession && onOpenChatSession);
+                  const showOpenFullTaskItem = Boolean(hasActiveTaskSession && selectedHistorySessionId && onOpenChatSession);
+                  const showOpenWorkspaceItem = Boolean(
+                    activeKanbanWorkspace &&
+                      onOpenWorkspaceChat &&
+                      (!originSession || originSession.id !== activeWorkspaceMainChatId)
+                  );
+                  const hasMoreMenuItems = showOpenOriginItem || showOpenFullTaskItem || showOpenWorkspaceItem;
+                  const hasTaskContext = Boolean(
+                    selectedTask.description?.trim() ||
+                      selectedTask.automation_note?.trim() ||
+                      (selectedTask.labels && selectedTask.labels.length > 0)
+                  );
+
+                  return (
                     <div
-                      data-testid="task-session-history-messages"
+                      data-testid={hasActiveTaskSession ? 'task-session-history' : 'task-chat-container'}
                       className="flex-1 min-h-0 flex flex-col overflow-hidden"
                     >
-                      {historyLoading && historyEvents.length === 0 ? (
-                        <div className="flex-1 flex items-center justify-center py-8 text-slate-400 gap-2 text-xs">
-                          <Loader2 className="w-4 h-4 animate-spin" /> 会話履歴を読み込み中...
+                      <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 px-4 sm:px-5 py-2 border-b border-slate-800/70 bg-slate-900/40">
+                        <div className="flex items-center gap-1.5 text-xs font-medium text-slate-200 min-w-0">
+                          <MessageSquare className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
+                          <span className="truncate">タスクチャット</span>
+                        </div>
+                        <div className="flex items-center gap-1.5 max-w-full">
+                          {hasActiveTaskSession &&
+                            (taskSessionOptions.length > 1 ? (
+                              <select
+                                value={selectedHistorySessionId}
+                                onChange={(e) => setSelectedHistorySessionId(e.target.value)}
+                                className="bg-slate-950 border border-slate-700 rounded px-2 py-1 text-[11px] text-slate-200 max-w-[200px]"
+                              >
+                                {taskSessionOptions.map((opt) => (
+                                  <option key={opt.id} value={opt.id}>
+                                    {opt.label}
+                                    {opt.provider ? ` (${opt.provider})` : ''}
+                                  </option>
+                                ))}
+                              </select>
+                            ) : (
+                              <span className="text-[11px] font-mono text-slate-400 truncate max-w-[180px]">
+                                {taskSessionOptions[0].label}
+                              </span>
+                            ))}
+                          {hasActiveTaskSession && (
+                            <button
+                              type="button"
+                              data-testid="task-chat-new-btn"
+                              onClick={() => {
+                                setChatStartingNew(true);
+                                setChatPrompt('');
+                              }}
+                              className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-[11px] shrink-0"
+                              title="このタスクの新しいチャットを開始"
+                            >
+                              <Plus className="w-3 h-3" /> 新規
+                            </button>
+                          )}
+                          {hasMoreMenuItems && (
+                            <div ref={taskChatMenuRef} className="relative shrink-0">
+                              <button
+                                type="button"
+                                data-testid="task-chat-more-btn"
+                                aria-label="チャットメニュー"
+                                aria-expanded={taskChatMenuOpen}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setTaskChatMenuOpen((v) => !v);
+                                }}
+                                className={`inline-flex items-center justify-center p-1.5 rounded-md border text-[11px] transition ${
+                                  taskChatMenuOpen
+                                    ? 'bg-slate-700 border-indigo-500/60 text-white'
+                                    : 'bg-slate-800/80 hover:bg-slate-700 border-slate-700 text-slate-300'
+                                }`}
+                                title="関連チャットを開く"
+                              >
+                                <MoreVertical className="w-3.5 h-3.5" />
+                              </button>
+                              {taskChatMenuOpen && (
+                                <div
+                                  data-testid="task-chat-more-menu"
+                                  className="absolute right-0 top-full mt-1 w-64 rounded-xl bg-slate-900 border border-slate-700 shadow-2xl shadow-black/60 py-1 z-30"
+                                >
+                                  {showOpenOriginItem && originSession && onOpenChatSession && (
+                                    <button
+                                      type="button"
+                                      data-testid="task-chat-open-origin-btn"
+                                      onClick={() => {
+                                        setTaskChatMenuOpen(false);
+                                        onOpenChatSession(originSession.id);
+                                      }}
+                                      className="w-full px-3 py-2 text-left hover:bg-slate-800/90 transition flex items-start gap-2"
+                                    >
+                                      <ExternalLink className="w-3.5 h-3.5 text-indigo-400 shrink-0 mt-0.5" />
+                                      <div className="min-w-0">
+                                        <div className="text-xs font-medium text-slate-100">起票元チャットを開く</div>
+                                        <div className="text-[11px] text-slate-400 truncate">
+                                          {originSession.roleLabel} · {originSession.label}
+                                        </div>
+                                      </div>
+                                    </button>
+                                  )}
+                                  {showOpenFullTaskItem && onOpenChatSession && (
+                                    <button
+                                      type="button"
+                                      data-testid="task-chat-open-full-btn"
+                                      onClick={() => {
+                                        setTaskChatMenuOpen(false);
+                                        onOpenChatSession(selectedHistorySessionId);
+                                      }}
+                                      className="w-full px-3 py-2 text-left hover:bg-slate-800/90 transition flex items-start gap-2"
+                                    >
+                                      <ExternalLink className="w-3.5 h-3.5 text-slate-300 shrink-0 mt-0.5" />
+                                      <div className="min-w-0">
+                                        <div className="text-xs font-medium text-slate-100">チャット画面で開く</div>
+                                        <div className="text-[11px] text-slate-400 truncate">
+                                          このタスクの会話を全画面で表示
+                                        </div>
+                                      </div>
+                                    </button>
+                                  )}
+                                  {showOpenWorkspaceItem && activeKanbanWorkspace && onOpenWorkspaceChat && (
+                                    <button
+                                      type="button"
+                                      data-testid="task-chat-open-workspace-btn"
+                                      onClick={() => {
+                                        setTaskChatMenuOpen(false);
+                                        onOpenWorkspaceChat(activeKanbanWorkspace.id);
+                                      }}
+                                      className="w-full px-3 py-2 text-left hover:bg-slate-800/90 transition flex items-start gap-2"
+                                    >
+                                      <Sparkles className="w-3.5 h-3.5 text-indigo-400 shrink-0 mt-0.5" />
+                                      <div className="min-w-0">
+                                        <div className="text-xs font-medium text-slate-100">Workspace チャットを開く</div>
+                                        <div className="text-[11px] text-slate-400 truncate">
+                                          {activeKanbanWorkspace.name}
+                                        </div>
+                                      </div>
+                                    </button>
+                                  )}
+                                </div>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      </div>
+
+                      {hasActiveTaskSession ? (
+                        <div
+                          data-testid="task-session-history-messages"
+                          className="flex-1 min-h-0 flex flex-col overflow-hidden"
+                        >
+                          {historyLoading && historyEvents.length === 0 ? (
+                            <div className="flex-1 flex items-center justify-center py-8 text-slate-400 gap-2 text-xs">
+                              <Loader2 className="w-4 h-4 animate-spin" /> 会話履歴を読み込み中...
+                            </div>
+                          ) : (
+                            <ChatTimeline
+                              conversationKey={`kanban-task:${selectedTask.id}:${selectedHistorySessionId}`}
+                              scrollTestId="task-detail-drawer-scroll"
+                              events={historyEvents}
+                              provider={activeHistorySession?.provider || selectedTask.target_provider}
+                              isRunning={isHistorySessionRunning}
+                              onStop={
+                                isHistorySessionRunning
+                                  ? () => handleStopTaskChat(selectedHistorySessionId)
+                                  : undefined
+                              }
+                              onRespondPermission={handleRespondTaskPermission}
+                              emptyMessage="このタスクのチャットにはまだメッセージがありません。下の入力欄から指示を送れます。"
+                            />
+                          )}
                         </div>
                       ) : (
-                        <ChatTimeline
-                          conversationKey={`kanban-task:${selectedTask.id}:${selectedHistorySessionId}`}
-                          scrollTestId="task-detail-drawer-scroll"
-                          events={historyEvents}
-                          provider={activeHistorySession?.provider || selectedTask.target_provider}
-                          isRunning={isHistorySessionRunning}
-                          onStop={
-                            isHistorySessionRunning
-                              ? () => handleStopTaskChat(selectedHistorySessionId)
-                              : undefined
-                          }
-                          onRespondPermission={handleRespondTaskPermission}
-                          emptyMessage="このセッションにはまだ会話イベントが記録されていません。下の入力欄から指示を送れます。"
-                        />
+                        <div
+                          data-testid="task-detail-drawer-scroll"
+                          className="flex-1 min-h-0 overflow-y-auto px-4 sm:px-5 py-4 flex flex-col gap-4"
+                        >
+                          {computeTaskNeedsAttention(selectedTask.status, selectedTask.agent_status) &&
+                          !selectedTask.automation_note?.trim() &&
+                          !selectedTask.description?.trim() &&
+                          !originSession &&
+                          !chatStartingNew ? (
+                            <div
+                              data-testid="task-needs-attention-empty-history"
+                              className="max-w-4xl mx-auto w-full flex-1 flex flex-col items-center justify-center rounded-xl border border-rose-500/30 bg-rose-950/15 text-slate-300 text-xs p-5 text-center gap-3"
+                            >
+                              <AlertTriangle className="w-6 h-6 text-rose-400 shrink-0" />
+                              <div className="font-semibold text-rose-200 text-sm">
+                                要対応ですが、判断メモ・会話履歴が記録されていません
+                              </div>
+                              <p className="text-slate-400 max-w-md leading-relaxed">
+                                このタスクにはエージェントの会話セッションや未処理理由メモが紐付いていません。
+                                GitHub Issue ラベル同期（<code className="text-slate-300">needs-attention</code> /{' '}
+                                <code className="text-slate-300">route:rollback</code>）、手動でのステータス移動、
+                                またはメモ未記入のまま起票・更新された可能性があります。
+                              </p>
+                              <div className="flex flex-wrap items-center justify-center gap-2 text-[11px] text-slate-400">
+                                <span className="px-2 py-0.5 rounded bg-slate-900 border border-slate-800 font-mono">
+                                  status: {selectedTask.status}
+                                </span>
+                                <span className="px-2 py-0.5 rounded bg-slate-900 border border-slate-800 font-mono">
+                                  agent_status: {selectedTask.agent_status || 'none'}
+                                </span>
+                              </div>
+                              <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+                                <button
+                                  type="button"
+                                  onClick={() => setIsEditingTask(true)}
+                                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-200 text-xs"
+                                >
+                                  <Pencil className="w-3.5 h-3.5" /> 編集してメモ・理由を追記
+                                </button>
+                              </div>
+                            </div>
+                          ) : (
+                            <div className="max-w-4xl mx-auto w-full flex-1 flex flex-col gap-4">
+                              {!chatStartingNew && hasTaskContext && (
+                                <div
+                                  data-testid="task-chat-context-card"
+                                  className="space-y-2.5 text-xs"
+                                >
+                                  <div className="flex flex-wrap items-center justify-between gap-2">
+                                    <span className="text-[11px] font-medium text-slate-400">タスク内容</span>
+                                    {selectedTask.labels && selectedTask.labels.length > 0 && (
+                                      <div className="flex flex-wrap items-center gap-1">
+                                        {selectedTask.labels.map((lbl) => (
+                                          <span
+                                            key={lbl}
+                                            className={`px-1.5 py-0.5 rounded text-[10px] border ${labelBadgeClass(
+                                              lbl,
+                                              activeLabelCatalog
+                                            )}`}
+                                          >
+                                            {lbl}
+                                          </span>
+                                        ))}
+                                      </div>
+                                    )}
+                                  </div>
+                                  {selectedTask.description?.trim() && (
+                                    <div className="text-slate-200 leading-relaxed break-words">
+                                      <MarkdownContent content={selectedTask.description} />
+                                    </div>
+                                  )}
+                                  {selectedTask.automation_note?.trim() && (
+                                    <div className="rounded-lg bg-amber-500/10 border border-amber-500/25 px-2.5 py-2 text-[11px] text-amber-200/90 whitespace-pre-wrap break-words">
+                                      {selectedTask.automation_note}
+                                    </div>
+                                  )}
+                                </div>
+                              )}
+                              <div
+                                className={`flex-1 flex flex-col items-center justify-center text-slate-500 text-xs py-6 px-2 text-center gap-1.5 min-h-[100px] ${
+                                  !chatStartingNew && hasTaskContext ? 'border-t border-slate-800/70' : ''
+                                }`}
+                              >
+                                <MessageSquare className="w-5 h-5 text-indigo-400/70" />
+                                <div className="text-slate-300 font-medium">
+                                  {chatStartingNew
+                                    ? 'このタスクの新しいチャットを開始します'
+                                    : 'このタスク専用のチャット'}
+                                </div>
+                                <div>
+                                  画面下部の入力欄から質問・調査・実装方針を送ると、このタスク専用のチャットを開始します。
+                                </div>
+                                {originSession && (
+                                  <div className="text-[11px] text-slate-400 pt-1">
+                                    起票元（{originSession.roleLabel}）の会話は右上の「⋮」メニューから開けます。
+                                  </div>
+                                )}
+                              </div>
+                            </div>
+                          )}
+                        </div>
                       )}
                     </div>
-                  </div>
-                ) : (
-                  <div
-                    data-testid="task-detail-drawer-scroll"
-                    className="flex-1 min-h-0 overflow-y-auto flex flex-col gap-3"
-                  >
-                    {computeTaskNeedsAttention(selectedTask.status, selectedTask.agent_status) &&
-                    !selectedTask.automation_note?.trim() &&
-                    !chatStartingNew ? (
-                      <div
-                        data-testid="task-needs-attention-empty-history"
-                        className="flex-1 flex flex-col items-center justify-center rounded-xl border border-rose-500/30 bg-rose-950/15 text-slate-300 text-xs p-5 text-center gap-3"
-                      >
-                        <AlertTriangle className="w-6 h-6 text-rose-400 shrink-0" />
-                        <div className="font-semibold text-rose-200 text-sm">
-                          要対応ですが、判断メモ・会話履歴が記録されていません
-                        </div>
-                        <p className="text-slate-400 max-w-md leading-relaxed">
-                          このタスクにはエージェントの会話セッションや未処理理由メモが紐付いていません。
-                          GitHub Issue ラベル同期（<code className="text-slate-300">needs-attention</code> /{' '}
-                          <code className="text-slate-300">route:rollback</code>）、手動でのステータス移動、
-                          またはメモ未記入のまま起票・更新された可能性があります。
-                        </p>
-                        <div className="flex flex-wrap items-center justify-center gap-2 text-[11px] text-slate-400">
-                          <span className="px-2 py-0.5 rounded bg-slate-900 border border-slate-800 font-mono">
-                            status: {selectedTask.status}
-                          </span>
-                          <span className="px-2 py-0.5 rounded bg-slate-900 border border-slate-800 font-mono">
-                            agent_status: {selectedTask.agent_status || 'none'}
-                          </span>
-                        </div>
-                        <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
-                          <button
-                            type="button"
-                            onClick={() => setIsEditingTask(true)}
-                            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-200 text-xs"
-                          >
-                            <Pencil className="w-3.5 h-3.5" /> 編集してメモ・理由を追記
-                          </button>
-                        </div>
-                      </div>
-                    ) : (
-                      <div className="flex-1 flex flex-col items-center justify-center rounded-xl border border-dashed border-slate-800 text-slate-500 text-xs p-6 text-center gap-2">
-                        <MessageSquare className="w-6 h-6 text-indigo-400/70" />
-                        <div className="text-slate-300 font-medium">
-                          {chatStartingNew
-                            ? '新しい AI チャットを開始します'
-                            : 'AI 会話・レビューログ'}
-                        </div>
-                        <div>画面下部の入力欄からいつでも追加質問や方針指示を送れます。</div>
-                      </div>
-                    )}
-                  </div>
-                )}
+                  );
+                })()}
               </div>
 
               {/* BOTTOM DOCK STACK (Worktree Review Dock + Collapsible Approval/Reject Dock + Composer) */}
@@ -3345,8 +3882,18 @@ export function KanbanPage({
                         e.preventDefault();
                         handleSendTaskChat(selectedTask);
                       }}
-                      className="shrink-0 px-4 sm:px-5 pt-2 pb-[max(0.75rem,env(safe-area-inset-bottom))] border-t border-slate-800/80 bg-slate-950/95"
+                      className="shrink-0 px-4 sm:px-5 pt-2 pb-[max(0.75rem,env(safe-area-inset-bottom))] border-t border-slate-800/80 bg-slate-950/95 space-y-2"
                     >
+                      {taskChatTargetBlockedReason && (
+                        <div
+                          data-testid="task-chat-target-unavailable-banner"
+                          role="alert"
+                          className="p-2.5 rounded-xl bg-rose-500/10 border border-rose-500/35 text-rose-200 text-xs flex items-start gap-2"
+                        >
+                          <AlertCircle className="w-4 h-4 shrink-0 text-rose-400 mt-0.5" />
+                          <span className="break-words leading-relaxed">{taskChatTargetBlockedReason}</span>
+                        </div>
+                      )}
                       <div
                         data-testid="task-bottom-overlay-card"
                         className="rounded-2xl px-3.5 py-2.5 border border-slate-700/90 bg-slate-900/95 space-y-1.5"
@@ -3357,7 +3904,7 @@ export function KanbanPage({
                             <span className="text-slate-200 font-medium truncate">AI へメッセージ送信</span>
                           </span>
                           <div className="flex items-center gap-2 shrink-0">
-                            {chatStartingNew && linkedSessionOptions.length > 0 && (
+                            {chatStartingNew && taskSessionOptions.length > 0 && (
                               <button
                                 type="button"
                                 onClick={() => setChatStartingNew(false)}
@@ -3389,7 +3936,11 @@ export function KanbanPage({
                                 handleSendTaskChat(selectedTask);
                               }
                             }}
-                            placeholder="質問・追加調査・方針を入力..."
+                            placeholder={
+                              taskChatTargetBlockedReason
+                                ? '対象マシンにフォルダが存在しないため送信できません'
+                                : '質問・追加調査・方針を入力...'
+                            }
                             className="flex-1 min-w-0 resize-none rounded-xl bg-slate-950/90 border border-slate-700 px-3 py-2 text-[13px] text-slate-100 placeholder-slate-500 focus:outline-none focus:border-indigo-500"
                           />
                           {isHistorySessionRunning && (
@@ -3406,7 +3957,16 @@ export function KanbanPage({
                           <button
                             type="submit"
                             data-testid="task-chat-send-btn"
-                            disabled={chatBusy || !chatPrompt.trim()}
+                            disabled={
+                              chatBusy ||
+                              !chatPrompt.trim() ||
+                              Boolean(taskChatTargetBlockedReason) ||
+                              isTaskDirCheckPending
+                            }
+                            title={
+                              taskChatTargetBlockedReason ||
+                              (isTaskDirCheckPending ? '対象マシンのディレクトリを確認中...' : undefined)
+                            }
                             className="shrink-0 inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white text-xs font-medium"
                           >
                             {chatBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Send className="w-3.5 h-3.5" />}
@@ -3541,7 +4101,12 @@ export function KanbanPage({
                   >
                     <option value="">Auto</option>
                     {agents
-                      .filter((a) => a.status !== 'revoked')
+                      .filter((a) => {
+                        if (a.status === 'revoked') return false;
+                        const editProj = selectedTask ? projectById.get(selectedTask.project_id) : undefined;
+                        if (editProj?.agent_id && a.id !== editProj.agent_id) return false;
+                        return true;
+                      })
                       .map((a) => (
                         <option key={a.id} value={a.id}>
                           {a.name}
@@ -3588,6 +4153,19 @@ export function KanbanPage({
                   value={editLabels}
                   onChange={(e) => setEditLabels(e.target.value)}
                   placeholder="kind:vuln, review:pre-update, env:prod"
+                  className="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-1.5 text-xs"
+                />
+              </div>
+              <div>
+                <label className="block text-xs text-slate-400 mb-1">
+                  完了条件 (1行1項目・達成したら自動完了、残件は別タスク起票)
+                </label>
+                <textarea
+                  data-testid="task-edit-completion-criteria"
+                  rows={3}
+                  value={editCompletionCriteria}
+                  onChange={(e) => setEditCompletionCriteria(e.target.value)}
+                  placeholder={'例:\n依存パッケージを最新パッチへ更新する\ngo test -race ./... が全件パスする'}
                   className="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-1.5 text-xs"
                 />
               </div>
@@ -3793,6 +4371,19 @@ export function KanbanPage({
                 onChange={(e) => setTaskDesc(e.target.value)}
                 placeholder="Describe what the coding agent should build or run..."
                 className="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-sm"
+              />
+            </div>
+            <div>
+              <label className="block text-xs text-slate-400 mb-1">
+                完了条件 (1行1項目・任意／未設定時は自動化が最初に設定)
+              </label>
+              <textarea
+                data-testid="new-task-completion-criteria-input"
+                rows={3}
+                value={taskCompletionCriteria}
+                onChange={(e) => setTaskCompletionCriteria(e.target.value)}
+                placeholder={'例:\n修正対象のテストが全件パスする\n残件は別タスク (route:followup) に切り出す'}
+                className="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-xs"
               />
             </div>
             <div className="grid grid-cols-3 gap-2">
@@ -4003,6 +4594,11 @@ export function KanbanPage({
         agents={agents}
         liveEvents={liveEvents}
         onClose={() => setShowScheduleDrawer(false)}
+        onOpenSession={(sid) => {
+          onClearAutomatedUnread?.(sid);
+          setShowScheduleDrawer(false);
+          onOpenChatSession?.(sid);
+        }}
         onWorkspaceUpdated={(updated) => {
           onKanbanWorkspacesChange?.((prev) => prev.map((w) => (w.id === updated.id ? updated : w)));
         }}
@@ -4011,6 +4607,168 @@ export function KanbanPage({
           setShowWorkspaceModal(true);
         }}
       />
+
+      {/* KANBAN AUTOMATED EXECUTION LOGS DRAWER */}
+      {showAutomatedDrawer && (
+        <div
+          className="fixed inset-0 z-50 bg-black/65 backdrop-blur-[2px] flex justify-end"
+          onClick={() => setShowAutomatedDrawer(false)}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="自動実行ログ"
+            data-testid="kanban-auto-sessions-drawer"
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-lg h-full bg-slate-950 border-l border-slate-800 shadow-2xl flex flex-col"
+          >
+            <div className="px-4 py-3 border-b border-slate-800 flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0">
+                <Bot className="w-4 h-4 text-amber-400 shrink-0" />
+                <div className="min-w-0">
+                  <h2 className="text-sm font-semibold text-white truncate">自動実行ログ</h2>
+                  <p className="text-[11px] text-slate-400 truncate">
+                    定期実行・自律実行・Hook の履歴（チャット未読には含まれません）
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowAutomatedDrawer(false)}
+                aria-label="自動実行ログを閉じる"
+                className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-900"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="px-4 py-2.5 border-b border-slate-800/80 flex flex-wrap items-center gap-1.5 text-[11px]">
+              {(
+                [
+                  ['all', `すべて (${automatedSessionsInScope.length})`],
+                  ['running', `実行中 (${runningAutomatedInScopeCount})`],
+                  ['schedule', '定期実行'],
+                  ['autopilot', '自律実行'],
+                  ['hook', 'Hook'],
+                ] as const
+              ).map(([id, label]) => (
+                <button
+                  key={id}
+                  type="button"
+                  onClick={() => setAutomatedKindFilter(id)}
+                  className={`px-2 py-1 rounded-md border transition ${
+                    automatedKindFilter === id
+                      ? 'bg-amber-500/20 border-amber-500/45 text-amber-200 font-medium'
+                      : 'bg-slate-900/70 border-slate-800 text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+
+            <div className="flex-1 overflow-y-auto p-3 space-y-2">
+              {filteredAutomatedSessions.length === 0 ? (
+                <div className="py-12 text-center space-y-2">
+                  <Bot className="w-7 h-7 text-slate-700 mx-auto" />
+                  <div className="text-xs text-slate-400">該当する自動実行セッションはありません</div>
+                </div>
+              ) : (
+                filteredAutomatedSessions.map((sess) => {
+                  const meta = getAutomatedOriginMeta(sess);
+                  const kind = meta?.kind || 'automated';
+                  const KindIcon =
+                    kind === 'schedule' ? CalendarClock : kind === 'hook' ? Zap : Bot;
+                  const linkedTask = sess.task_id ? taskById.get(sess.task_id) : undefined;
+                  const proj = sess.project_id ? projectById.get(sess.project_id) : undefined;
+                  const running = isActiveSessionStatus(sess.status);
+
+                  return (
+                    <div
+                      key={sess.id}
+                      data-origin="automated"
+                      data-automated-kind={kind}
+                      className="p-3 rounded-xl bg-amber-500/[0.04] border border-amber-500/25 border-dashed space-y-2"
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0 flex-1 space-y-1">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span
+                              className={`inline-flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded border font-medium ${
+                                kind === 'autopilot'
+                                  ? 'bg-violet-500/15 text-violet-300 border-violet-500/35'
+                                  : 'bg-amber-500/15 text-amber-300 border-amber-500/35'
+                              }`}
+                            >
+                              <KindIcon className="w-2.5 h-2.5 shrink-0" />
+                              <span>{meta?.badgeLabel || '自動実行'}</span>
+                            </span>
+                            <span
+                              className={`text-[10px] px-1.5 py-0.5 rounded border font-mono ${
+                                running
+                                  ? 'bg-indigo-500/15 text-indigo-300 border-indigo-500/35'
+                                  : sess.status === 'failed'
+                                    ? 'bg-rose-500/15 text-rose-300 border-rose-500/35'
+                                    : 'bg-emerald-500/15 text-emerald-300 border-emerald-500/35'
+                              }`}
+                            >
+                              {sess.status}
+                            </span>
+                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-900 border border-slate-800 font-mono text-slate-300">
+                              {sess.provider}
+                            </span>
+                            {proj && (
+                              <span className="text-[10px] text-slate-400 truncate max-w-[140px]">
+                                {proj.name}
+                              </span>
+                            )}
+                          </div>
+                          <div className="text-xs font-medium text-slate-100 break-words">
+                            {sess.title || sess.prompt || sess.id}
+                          </div>
+                        </div>
+                        <span className="text-[10px] font-mono text-slate-500 shrink-0">
+                          {new Date(sess.updated_at || sess.created_at).toLocaleString('ja-JP')}
+                        </span>
+                      </div>
+
+                      <div className="flex flex-wrap items-center justify-end gap-1.5 pt-1.5 border-t border-slate-800/70">
+                        {linkedTask && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setShowAutomatedDrawer(false);
+                              onSelectTask(linkedTask);
+                            }}
+                            className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-slate-900 hover:bg-slate-800 border border-slate-700 text-[11px] text-slate-200 transition"
+                          >
+                            <Eye className="w-3 h-3 text-indigo-400" />
+                            タスクを開く
+                          </button>
+                        )}
+                        {onOpenChatSession && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              onClearAutomatedUnread?.(sess.id);
+                              setShowAutomatedDrawer(false);
+                              onOpenChatSession(sess.id);
+                            }}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 text-[11px] font-medium text-amber-100 transition"
+                          >
+                            <ExternalLink className="w-3 h-3" />
+                            ログを開く
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })
+              )}
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* GITHUB ISSUE SYNC MODAL */}
       <GitHubSyncModal

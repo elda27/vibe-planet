@@ -127,18 +127,22 @@ func resolveSessionProjectBinding(
 	reqProvisionWorkspace bool,
 	reqBranch string,
 	reqCreateWorktree bool,
-) sessionProjectBinding {
+) (sessionProjectBinding, error) {
 	res := sessionProjectBinding{
 		AgentID:  strings.TrimSpace(reqAgentID),
 		WorkDir:  strings.TrimSpace(reqWorkDir),
 		Provider: strings.TrimSpace(reqProvider),
 	}
 	if proj == nil {
-		return res
+		return res, nil
+	}
+	projAgentID := strings.TrimSpace(proj.AgentID)
+	if projAgentID != "" && res.AgentID != "" && projAgentID != res.AgentID {
+		return sessionProjectBinding{}, fmt.Errorf("project %q is assigned to agent %s and cannot be opened on agent %s", proj.Name, projAgentID, res.AgentID)
 	}
 	res.ProjectID = strings.TrimSpace(proj.ID)
 	if res.AgentID == "" {
-		res.AgentID = strings.TrimSpace(proj.AgentID)
+		res.AgentID = projAgentID
 	}
 	if res.WorkDir == "" {
 		res.WorkDir = strings.TrimSpace(proj.RepoPath)
@@ -151,7 +155,95 @@ func resolveSessionProjectBinding(
 	if reqProvisionWorkspace || (strings.TrimSpace(reqBranch) != "" && !reqCreateWorktree && strings.TrimSpace(reqWorkDir) == "") {
 		res.ProvisionWorkspace = true
 	}
-	return res
+	return res, nil
+}
+
+func (s *Server) isAgentOnline(userID, agentID string) bool {
+	if s.isAgentOnlineFn != nil {
+		return s.isAgentOnlineFn(userID, agentID)
+	}
+	return s.hub != nil && s.hub.IsOnline(userID, agentID)
+}
+
+func (s *Server) checkAgentDirExists(ctx context.Context, userID, agentID, dir string) bool {
+	if s.dirExistsFn != nil {
+		return s.dirExistsFn(userID, agentID, dir)
+	}
+	return s.probeAgentDirExists(ctx, userID, agentID, dir)
+}
+
+func validateSessionPromptWorkDir(
+	agentID string,
+	agentName string,
+	workDir string,
+	externalSessionID string,
+	dirExists func(agentID, dir string) bool,
+) error {
+	if strings.TrimSpace(externalSessionID) != "" {
+		return nil
+	}
+	wd := strings.TrimSpace(workDir)
+	if wd == "" || dirExists == nil {
+		return nil
+	}
+	if !dirExists(agentID, wd) {
+		return fmt.Errorf("directory %q does not exist on agent %s", wd, firstNonEmpty(strings.TrimSpace(agentName), agentID))
+	}
+	return nil
+}
+
+func resolveDirectSessionTargetAgent(
+	requestedAgentID string,
+	requestedWorkDir string,
+	isExternalResume bool,
+	agents []store.Agent,
+	isOnline func(string) bool,
+	dirExists func(agentID, dir string) bool,
+) (store.Agent, error) {
+	reqAgentID := strings.TrimSpace(requestedAgentID)
+	reqWorkDir := strings.TrimSpace(requestedWorkDir)
+	onlineCheck := func(id string) bool {
+		return isOnline != nil && isOnline(id)
+	}
+
+	if reqAgentID != "" {
+		var target store.Agent
+		for _, a := range agents {
+			if a.ID == reqAgentID {
+				target = a
+				break
+			}
+		}
+		if target.ID == "" {
+			return store.Agent{}, store.ErrNotFound
+		}
+		if target.Status == "revoked" || !onlineCheck(target.ID) {
+			return store.Agent{}, hub.ErrAgentOffline
+		}
+		if !isExternalResume && reqWorkDir != "" && dirExists != nil && !dirExists(target.ID, reqWorkDir) {
+			return store.Agent{}, fmt.Errorf("directory %q does not exist on agent %s", reqWorkDir, firstNonEmpty(target.Name, target.ID))
+		}
+		return target, nil
+	}
+
+	online := make([]store.Agent, 0, len(agents))
+	for _, a := range agents {
+		if a.Status != "revoked" && onlineCheck(a.ID) {
+			online = append(online, a)
+		}
+	}
+	if len(online) == 0 {
+		return store.Agent{}, hub.ErrAgentOffline
+	}
+	if !isExternalResume && reqWorkDir != "" && dirExists != nil {
+		for _, a := range online {
+			if dirExists(a.ID, reqWorkDir) {
+				return a, nil
+			}
+		}
+		return store.Agent{}, fmt.Errorf("directory %q does not exist on any online agent", reqWorkDir)
+	}
+	return online[0], nil
 }
 
 func (s *Server) startAgentSession(ctx context.Context, userID, workspaceID, agentID, workDir, taskID, externalSessionID, permissionMode, provider, model, reasoningEffort, title, prompt string, attachments []hub.SessionAttachment, requirePerm bool) (store.AgentSession, error) {
@@ -262,6 +354,129 @@ func (s *Server) startAgentSessionEx(ctx context.Context, userID string, opts ag
 	return sess, nil
 }
 
+func formatCompletionCriteriaSection(criteria []string) string {
+	cleaned := sanitizeCompletionCriteria(criteria)
+	if len(cleaned) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("\n### このタスクの完了条件\n")
+	for i, c := range cleaned {
+		fmt.Fprintf(&b, "%d. %s\n", i+1, c)
+	}
+	return b.String()
+}
+
+func buildTaskStatusUpdateGuide(taskID string, hasCriteria bool) string {
+	tid := strings.TrimSpace(taskID)
+	if tid == "" {
+		tid = "<task_id>"
+	}
+	var b strings.Builder
+	b.WriteString("\n### 完了条件の設定・完了判定・残件の別タスク起票ルール\n")
+	if !hasCriteria {
+		b.WriteString("1. **最初に完了条件を設定する**: このタスクには完了条件 (`completion_criteria`) がまだ設定されていません。作業着手の最初に「今回のタスクでどこまで完了すれば `done` とするか」を検証可能な 1〜5 項目に言語化し、`update_task` で `completion_criteria` に記録してください。\n")
+	} else {
+		b.WriteString("1. **完了条件に沿って範囲を守る**: 上記の「このタスクの完了条件」を基準に作業・検証を進めてください（必要に応じて `completion_criteria` を具体化可）。\n")
+	}
+	b.WriteString("2. **完了条件を満たしたら必ず `status: \"done\"` にする**: 完了条件をすべて満たし人の追加承認が不要であれば、スコープ外や後続の残件があることを理由に `in_review` / `in_progress` のまま放置せず、必ず MCP `update_task`（または `move_task`）で `task_id: \"")
+	b.WriteString(tid)
+	b.WriteString("\"` の `status` を `\"done\"` に更新し、`automation_note` と `decision_brief.checks_completed` に達成根拠を記録してください。\n")
+	b.WriteString("3. **残件・スコープ外・後続作業は別タスクで起票する**: 今回の完了条件に含まれない残件・追加改善・別フェーズ作業が見つかった場合は、元タスクを抱え込まず `create_task`（`parent_task_id: \"")
+	b.WriteString(tid)
+	b.WriteString("\"`, `labels: [\"route:followup\"]`, その残件固有の `completion_criteria` を設定）で別タスクとして起票し、元タスク自体は完了条件の達成をもって `status: \"done\"` でクローズしてください。\n")
+	b.WriteString("4. **人判断・異常時のみ停止**: 人の確認・レビュー・承認が必須のゲートに該当する場合のみ `status: \"in_review\"`、異常・エラーで介入が必要な場合は `status: \"needs_attention\"` にしてください。\n")
+	b.WriteString("- MCP ツールが利用できない環境では、返答末尾に以下の fenced JSON ブロックを出力してください（サーバーが自動反映します。ステータス変更も残件起票も不要な単なる質問・相談のみの場合は不要です）:\n")
+	b.WriteString("```vp-workspace-actions\n")
+	fmt.Fprintf(&b, "{\"actions\":[{\"type\":\"update_task\",\"task_id\":%q,\"task\":{\"status\": \"done\",\"completion_criteria\":[\"完了条件1\",\"完了条件2\"],\"decision_brief\":{\"checks_completed\":[\"完了条件1\",\"完了条件2\"]},\"automation_note\":\"完了条件をすべて達成した根拠（残件があれば別タスク起票済）\"}},{\"type\":\"create_task\",\"task\":{\"title\":\"残件: ...\",\"description\":\"...\",\"status\":\"todo\",\"priority\":\"medium\",\"parent_task_id\":%q,\"labels\":[\"route:followup\"],\"completion_criteria\":[\"別タスクの完了条件\"]}}]}\n", tid, tid)
+	b.WriteString("```\n")
+	return b.String()
+}
+
+func buildTaskAttemptEffectivePrompt(task store.Task, provider, basePrompt string) string {
+	if strings.EqualFold(strings.TrimSpace(provider), "shell") {
+		return basePrompt
+	}
+	var b strings.Builder
+	b.WriteString(strings.TrimSpace(basePrompt))
+	b.WriteString("\n\n---\n")
+	if tid := strings.TrimSpace(task.ID); tid != "" {
+		fmt.Fprintf(&b, "[Vibe Planet Kanban Task] task_id: %s\n", tid)
+	}
+	criteriaSection := formatCompletionCriteriaSection(task.DecisionBrief.CompletionCriteria)
+	if criteriaSection != "" {
+		b.WriteString(criteriaSection)
+	}
+	b.WriteString(buildTaskStatusUpdateGuide(task.ID, criteriaSection != ""))
+	return b.String()
+}
+
+func buildTaskChatEffectivePrompt(task store.Task, userPrompt string) string {
+	id := strings.TrimSpace(task.ID)
+	title := strings.TrimSpace(task.Title)
+	desc := strings.TrimSpace(task.Description)
+	note := strings.TrimSpace(task.AutomationNote)
+	status := strings.TrimSpace(task.Status)
+	priority := strings.TrimSpace(task.Priority)
+	criteria := sanitizeCompletionCriteria(task.DecisionBrief.CompletionCriteria)
+
+	var labels []string
+	for _, raw := range task.Labels {
+		if l := strings.TrimSpace(raw); l != "" {
+			labels = append(labels, l)
+		}
+	}
+
+	if id == "" && title == "" && desc == "" && note == "" && status == "" && priority == "" && len(labels) == 0 && len(criteria) == 0 {
+		return userPrompt
+	}
+
+	var b strings.Builder
+	b.WriteString("以下は対象のカンバンタスクの情報です。このタスクの文脈を踏まえてユーザーからの依頼に対応してください。\n")
+	if id != "" {
+		b.WriteString("- タスクID: ")
+		b.WriteString(id)
+		b.WriteByte('\n')
+	}
+	if title != "" {
+		b.WriteString("- タイトル: ")
+		b.WriteString(title)
+		b.WriteByte('\n')
+	}
+	if status != "" {
+		b.WriteString("- ステータス: ")
+		b.WriteString(status)
+		b.WriteByte('\n')
+	}
+	if priority != "" {
+		b.WriteString("- 優先度: ")
+		b.WriteString(priority)
+		b.WriteByte('\n')
+	}
+	if len(labels) > 0 {
+		b.WriteString("- ラベル: ")
+		b.WriteString(strings.Join(labels, ", "))
+		b.WriteByte('\n')
+	}
+	if desc != "" {
+		b.WriteString("\n### タスク説明\n")
+		b.WriteString(desc)
+		b.WriteByte('\n')
+	}
+	if len(criteria) > 0 {
+		b.WriteString(formatCompletionCriteriaSection(criteria))
+	}
+	if note != "" {
+		b.WriteString("\n### 自動化・判断メモ\n")
+		b.WriteString(note)
+		b.WriteByte('\n')
+	}
+	b.WriteString(buildTaskStatusUpdateGuide(id, len(criteria) > 0))
+	b.WriteString("\n---\nユーザーからのメッセージ:\n")
+	b.WriteString(userPrompt)
+	return b.String()
+}
+
 func (s *Server) handleCreateSessionAPI(w http.ResponseWriter, r *http.Request) {
 	p, _ := auth.PrincipalFrom(r.Context())
 	var req struct {
@@ -309,15 +524,22 @@ func (s *Server) handleCreateSessionAPI(w http.ResponseWriter, r *http.Request) 
 
 	taskID := strings.TrimSpace(req.TaskID)
 	projectID := strings.TrimSpace(req.ProjectID)
+	var boundTask *store.Task
 	if taskID != "" {
 		task, err := s.resources.GetTask(r.Context(), p.User.ID, taskID)
 		if err != nil {
 			handleStoreErr(w, err)
 			return
 		}
+		boundTask = &task
 		if projectID == "" {
 			projectID = strings.TrimSpace(task.ProjectID)
 		}
+	}
+
+	effectivePrompt := req.Prompt
+	if boundTask != nil && strings.TrimSpace(req.ExternalSessionID) == "" {
+		effectivePrompt = buildTaskChatEffectivePrompt(*boundTask, req.Prompt)
 	}
 
 	if strings.TrimSpace(req.WorkspaceID) != "" {
@@ -325,6 +547,26 @@ func (s *Server) handleCreateSessionAPI(w http.ResponseWriter, r *http.Request) 
 		if err != nil {
 			handleStoreErr(w, err)
 			return
+		}
+		if !s.isAgentOnline(p.User.ID, ws.AgentID) {
+			handleStoreErr(w, hub.ErrAgentOffline)
+			return
+		}
+		if s.hub != nil || s.dirExistsFn != nil {
+			agentName := ws.AgentID
+			if ag, aerr := s.resources.GetAgent(r.Context(), p.User.ID, ws.AgentID); aerr == nil && strings.TrimSpace(ag.Name) != "" {
+				agentName = ag.Name
+			}
+			if verr := validateSessionPromptWorkDir(
+				ws.AgentID,
+				agentName,
+				ws.WorktreePath,
+				strings.TrimSpace(req.ExternalSessionID),
+				func(id, dir string) bool { return s.checkAgentDirExists(r.Context(), p.User.ID, id, dir) },
+			); verr != nil {
+				writeError(w, http.StatusBadRequest, verr.Error())
+				return
+			}
 		}
 		sessProjectID := firstNonEmpty(strings.TrimSpace(ws.ProjectID), projectID)
 		sess, err := s.startAgentSessionEx(r.Context(), p.User.ID, agentSessionStartOpts{
@@ -340,7 +582,7 @@ func (s *Server) handleCreateSessionAPI(w http.ResponseWriter, r *http.Request) 
 			ReasoningEffort:   reqEffort,
 			Title:             req.Title,
 			DisplayPrompt:     req.Prompt,
-			EffectivePrompt:   req.Prompt,
+			EffectivePrompt:   effectivePrompt,
 			Attachments:       req.Attachments,
 			RequirePermission: req.RequirePermission,
 		})
@@ -362,7 +604,7 @@ func (s *Server) handleCreateSessionAPI(w http.ResponseWriter, r *http.Request) 
 		boundProject = &proj
 	}
 
-	binding := resolveSessionProjectBinding(
+	binding, bindErr := resolveSessionProjectBinding(
 		boundProject,
 		req.AgentID,
 		req.WorkDir,
@@ -371,6 +613,10 @@ func (s *Server) handleCreateSessionAPI(w http.ResponseWriter, r *http.Request) 
 		req.Branch,
 		req.CreateWorktree,
 	)
+	if bindErr != nil {
+		writeError(w, http.StatusBadRequest, bindErr.Error())
+		return
+	}
 
 	if boundProject != nil && binding.ProvisionWorkspace {
 		wsName := strings.TrimSpace(req.Title)
@@ -398,7 +644,7 @@ func (s *Server) handleCreateSessionAPI(w http.ResponseWriter, r *http.Request) 
 			ReasoningEffort:   reqEffort,
 			Title:             req.Title,
 			DisplayPrompt:     req.Prompt,
-			EffectivePrompt:   req.Prompt,
+			EffectivePrompt:   effectivePrompt,
 			Attachments:       req.Attachments,
 			RequirePermission: req.RequirePermission,
 		})
@@ -412,34 +658,44 @@ func (s *Server) handleCreateSessionAPI(w http.ResponseWriter, r *http.Request) 
 
 	// Direct Agent Session (optional Project binding without mandatory Git Worktree)
 	agentID := binding.AgentID
-	var targetAgent store.Agent
+	var candidateAgents []store.Agent
 	if agentID != "" {
 		ag, err := s.store.GetAgent(r.Context(), p.User.ID, agentID)
 		if err != nil {
 			handleStoreErr(w, err)
 			return
 		}
-		if ag.Status == "revoked" || !s.hub.IsOnline(p.User.ID, ag.ID) {
-			handleStoreErr(w, hub.ErrAgentOffline)
-			return
-		}
-		targetAgent = ag
+		candidateAgents = []store.Agent{ag}
 	} else {
 		agents, err := s.store.ListAgents(r.Context(), p.User.ID)
 		if err != nil {
 			handleStoreErr(w, err)
 			return
 		}
-		for _, a := range agents {
-			if a.Status != "revoked" && s.hub.IsOnline(p.User.ID, a.ID) {
-				targetAgent = a
-				break
-			}
+		candidateAgents = agents
+	}
+	extID := strings.TrimSpace(req.ExternalSessionID)
+	var dirExists func(string, string) bool
+	if s.hub != nil || s.dirExistsFn != nil {
+		dirExists = func(id, dir string) bool {
+			return s.checkAgentDirExists(r.Context(), p.User.ID, id, dir)
 		}
-		if targetAgent.ID == "" {
-			handleStoreErr(w, hub.ErrAgentOffline)
-			return
+	}
+	targetAgent, targetErr := resolveDirectSessionTargetAgent(
+		agentID,
+		binding.WorkDir,
+		extID != "",
+		candidateAgents,
+		func(id string) bool { return s.isAgentOnline(p.User.ID, id) },
+		dirExists,
+	)
+	if targetErr != nil {
+		if errors.Is(targetErr, hub.ErrAgentOffline) || errors.Is(targetErr, store.ErrNotFound) {
+			handleStoreErr(w, targetErr)
+		} else {
+			writeError(w, http.StatusBadRequest, targetErr.Error())
 		}
+		return
 	}
 
 	workDir := binding.WorkDir
@@ -483,7 +739,6 @@ func (s *Server) handleCreateSessionAPI(w http.ResponseWriter, r *http.Request) 
 		workDir = wtRes.Worktree.Path
 	}
 
-	extID := strings.TrimSpace(req.ExternalSessionID)
 	if extID != "" {
 		if existing, findErr := s.store.FindAgentSessionByExternalID(r.Context(), p.User.ID, targetAgent.ID, extID); findErr == nil {
 			attMeta, err := buildAttachmentEventMeta(req.Attachments)
@@ -580,7 +835,7 @@ func (s *Server) handleCreateSessionAPI(w http.ResponseWriter, r *http.Request) 
 		ReasoningEffort:   reqEffort,
 		Title:             req.Title,
 		DisplayPrompt:     req.Prompt,
-		EffectivePrompt:   req.Prompt,
+		EffectivePrompt:   effectivePrompt,
 		Attachments:       req.Attachments,
 		RequirePermission: req.RequirePermission,
 	})
@@ -671,7 +926,7 @@ func (s *Server) handlePromptSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	agentID := sess.AgentID
-	workDir := sess.WorkDir
+	workDir := strings.TrimSpace(sess.WorkDir)
 	if sess.WorkspaceID != "" {
 		ws, err := s.resources.GetWorkspace(r.Context(), p.User.ID, sess.WorkspaceID)
 		if err != nil {
@@ -679,11 +934,32 @@ func (s *Server) handlePromptSession(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		agentID = ws.AgentID
-		workDir = ws.WorktreePath
+		workDir = strings.TrimSpace(ws.WorktreePath)
 	}
-	if s.hub == nil || !s.hub.IsOnline(p.User.ID, agentID) {
+	if workDir == "" && strings.TrimSpace(sess.ProjectID) != "" {
+		if proj, perr := s.resources.GetProject(r.Context(), p.User.ID, sess.ProjectID); perr == nil {
+			workDir = strings.TrimSpace(proj.RepoPath)
+		}
+	}
+	if !s.isAgentOnline(p.User.ID, agentID) {
 		handleStoreErr(w, hub.ErrAgentOffline)
 		return
+	}
+	if s.hub != nil || s.dirExistsFn != nil {
+		agentName := agentID
+		if ag, aerr := s.resources.GetAgent(r.Context(), p.User.ID, agentID); aerr == nil && strings.TrimSpace(ag.Name) != "" {
+			agentName = ag.Name
+		}
+		if verr := validateSessionPromptWorkDir(
+			agentID,
+			agentName,
+			workDir,
+			sess.ExternalSessionID,
+			func(id, dir string) bool { return s.checkAgentDirExists(r.Context(), p.User.ID, id, dir) },
+		); verr != nil {
+			writeError(w, http.StatusBadRequest, verr.Error())
+			return
+		}
 	}
 	effModel, modelChanged := resolveSessionModelUpdate(sess.Model, req.Model)
 	effEffort, effortChanged := resolveSessionEffortUpdate(sess.ReasoningEffort, req.ReasoningEffort)

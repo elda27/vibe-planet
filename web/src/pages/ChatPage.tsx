@@ -4,6 +4,7 @@ import {
   AlertCircle,
   ArrowLeft,
   Bot,
+  CalendarClock,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
@@ -37,6 +38,7 @@ import {
   Square,
   Terminal as TerminalIcon,
   Trash2,
+  User,
   X,
   XCircle,
   Zap,
@@ -117,8 +119,12 @@ import { parseTimestampMs } from '../utils/projectUsage';
 import { resolveWorkspaceProjects } from '../utils/cel';
 import {
   filterProjectsForAgent,
+  getOfflineAllowedRootsMismatchReason,
   isKanbanWorkspaceCompatibleWithAgent,
   isProjectCompatibleWithAgent,
+  probeAgentDirectoryExists,
+  probeOnlineAgentsForDir,
+  resolveShellAgentForProject,
 } from '../utils/projects';
 import {
   LastChatSettings,
@@ -150,6 +156,15 @@ import { useMediaQuery } from '../utils/mediaQuery';
 import { ScrollDirection, ScrollDirectionTracker } from '../utils/scrollDirection';
 import { extractInferredWriteTargets } from '../utils/reviewInference';
 import { UnreadConversationMap, isUnifiedConversationUnread } from '../utils/unreadConversations';
+import {
+  AutomatedSessionKind,
+  ConversationOrigin,
+  ConversationOriginFilter,
+  getAutomatedOriginMeta,
+  getAutomatedSessionKind,
+  getConversationOrigin,
+  isAutomatedSession,
+} from '../utils/conversationOrigin';
 import {
   ComposerSuggestionItem,
   applyAutocompleteSelection,
@@ -255,6 +270,8 @@ interface UnifiedItem {
   isUnassignedProject: boolean;
   branch?: string;
   messageCount?: number;
+  origin: ConversationOrigin;
+  automatedKind: AutomatedSessionKind | null;
   unread: boolean;
   updatedAt: string;
 }
@@ -509,6 +526,7 @@ export function ChatPage({
   unreadConversations = {},
   onMarkAllRead,
 }: Props) {
+  const [originFilter, setOriginFilter] = useState<ConversationOriginFilter>('user');
   const [statusFilter, setStatusFilter] = useState<'all' | 'unread' | 'active'>('all');
   const [historyViewMode, setHistoryViewMode] = useState<HistoryViewMode>(() => readInitialHistoryViewMode());
   const [collapsedProjects, setCollapsedProjects] = useState<Record<string, boolean>>({});
@@ -710,15 +728,225 @@ export function ChatPage({
   const taskMap = useMemo(() => new Map(tasks.map((t) => [t.id, t])), [tasks]);
   const agentMap = useMemo(() => new Map(agents.map((a) => [a.id, a])), [agents]);
 
+  const selectedProjectObj = useMemo(
+    () => (selectedProjectId ? projectMap.get(selectedProjectId) || null : null),
+    [selectedProjectId, projectMap]
+  );
+
+  const explicitOrAssignedAgentId = selectedAgentId || selectedProjectObj?.agent_id || '';
+  const newChatBaseDir = workDir.trim() || (selectedProjectObj?.repo_path || '').trim();
+  const effectiveNewChatWorkDir =
+    chatExecMode === 'worktree' && worktreeAction === 'existing' && selectedExistingWorktreePath.trim()
+      ? selectedExistingWorktreePath.trim()
+      : newChatBaseDir;
+
+  // Verify explicit work_dir / project directory actually exists on target machine on New Chat
+  const [workDirCheck, setWorkDirCheck] = useState<{
+    mode: 'explicit' | 'auto';
+    agentId: string;
+    path: string;
+    status: 'idle' | 'checking' | 'exists' | 'missing';
+    reason?: string;
+  }>({ mode: 'explicit', agentId: '', path: '', status: 'idle' });
+
+  const onlineAgentsSig = useMemo(
+    () =>
+      agents
+        .filter((a) => a.status === 'online')
+        .map((a) => `${a.id}:${(a.allowed_roots || []).join('|')}`)
+        .join(','),
+    [agents]
+  );
+  const explicitOrAssignedAgent = explicitOrAssignedAgentId
+    ? agentMap.get(explicitOrAssignedAgentId) || null
+    : null;
+
+  useEffect(() => {
+    if (selection !== null || selectedKanbanWorkspaceId || !effectiveNewChatWorkDir) {
+      setWorkDirCheck({ mode: 'explicit', agentId: '', path: '', status: 'idle' });
+      return;
+    }
+    const probePath = effectiveNewChatWorkDir;
+    let cancelled = false;
+
+    if (explicitOrAssignedAgentId) {
+      if (!explicitOrAssignedAgent || explicitOrAssignedAgent.status !== 'online') {
+        setWorkDirCheck({
+          mode: 'explicit',
+          agentId: explicitOrAssignedAgentId,
+          path: probePath,
+          status: 'idle',
+        });
+        return;
+      }
+      const probeAgentId = explicitOrAssignedAgent.id;
+      const probeAgentName = explicitOrAssignedAgent.name;
+      setWorkDirCheck({ mode: 'explicit', agentId: probeAgentId, path: probePath, status: 'checking' });
+      probeAgentDirectoryExists(probeAgentId, probePath).then((res) => {
+        if (cancelled) return;
+        if (res.status === 'missing') {
+          setWorkDirCheck({
+            mode: 'explicit',
+            agentId: probeAgentId,
+            path: probePath,
+            status: 'missing',
+            reason:
+              res.errorMessage ||
+              `選択中のマシン（${probeAgentName}）にディレクトリ「${probePath}」が存在しないため、このマシンでは開けません。`,
+          });
+        } else if (res.status === 'exists') {
+          setWorkDirCheck({ mode: 'explicit', agentId: probeAgentId, path: probePath, status: 'exists' });
+        } else {
+          // Ignore transient proxy/network errors during background existence probe;
+          // server and agent still enforce fail-closed validation on execution.
+          setWorkDirCheck({ mode: 'explicit', agentId: probeAgentId, path: probePath, status: 'idle' });
+        }
+      });
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    const curOnline = agents.filter((a) => a.status === 'online');
+    if (curOnline.length === 0) {
+      setWorkDirCheck({ mode: 'auto', agentId: '', path: probePath, status: 'idle' });
+      return;
+    }
+    setWorkDirCheck({ mode: 'auto', agentId: '', path: probePath, status: 'checking' });
+    probeOnlineAgentsForDir(curOnline, probePath).then((res) => {
+      if (cancelled) return;
+      if (res.status === 'exists' && res.agent) {
+        setWorkDirCheck({ mode: 'auto', agentId: res.agent.id, path: probePath, status: 'exists' });
+      } else if (res.status === 'missing') {
+        setWorkDirCheck({
+          mode: 'auto',
+          agentId: '',
+          path: probePath,
+          status: 'missing',
+          reason: `オンラインのマシンにディレクトリ「${probePath}」が存在しないため、メッセージを送信できません。`,
+        });
+      } else {
+        setWorkDirCheck({ mode: 'auto', agentId: '', path: probePath, status: 'idle' });
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    selection,
+    selectedKanbanWorkspaceId,
+    explicitOrAssignedAgentId,
+    explicitOrAssignedAgent?.name,
+    explicitOrAssignedAgent?.status,
+    onlineAgentsSig,
+    effectiveNewChatWorkDir,
+  ]);
+
   const targetAgent = useMemo(() => {
     if (selectedAgentId) return agentMap.get(selectedAgentId) || null;
+    if (selectedProjectObj?.agent_id) {
+      return agentMap.get(selectedProjectObj.agent_id) || null;
+    }
+    if (
+      effectiveNewChatWorkDir &&
+      workDirCheck.mode === 'auto' &&
+      workDirCheck.status === 'exists' &&
+      workDirCheck.path === effectiveNewChatWorkDir &&
+      workDirCheck.agentId
+    ) {
+      const resolved = agentMap.get(workDirCheck.agentId);
+      if (resolved && resolved.status === 'online') return resolved;
+    }
+    if (selectedProjectObj) {
+      const matched = resolveShellAgentForProject(selectedProjectObj, agents);
+      if (matched) return matched;
+    }
     return agents.find((a) => a.status === 'online') || null;
-  }, [selectedAgentId, agentMap, agents]);
+  }, [selectedAgentId, selectedProjectObj, effectiveNewChatWorkDir, workDirCheck, agentMap, agents]);
+
+  const isNewChatDirCheckPending = useMemo(() => {
+    if (selection !== null || selectedKanbanWorkspaceId || !effectiveNewChatWorkDir) return false;
+    if (explicitOrAssignedAgentId) {
+      const ag = agentMap.get(explicitOrAssignedAgentId);
+      if (!ag || ag.status !== 'online') return false;
+      return (
+        workDirCheck.mode !== 'explicit' ||
+        workDirCheck.agentId !== ag.id ||
+        workDirCheck.path !== effectiveNewChatWorkDir ||
+        workDirCheck.status === 'checking'
+      );
+    }
+    if (!agents.some((a) => a.status === 'online')) return false;
+    return (
+      workDirCheck.mode !== 'auto' ||
+      workDirCheck.path !== effectiveNewChatWorkDir ||
+      workDirCheck.status === 'checking'
+    );
+  }, [
+    selection,
+    selectedKanbanWorkspaceId,
+    effectiveNewChatWorkDir,
+    explicitOrAssignedAgentId,
+    agentMap,
+    agents,
+    workDirCheck,
+  ]);
+
+  const newChatTargetBlockedReason = useMemo<string | null>(() => {
+    if (selection !== null || selectedKanbanWorkspaceId) return null;
+    if (selectedProjectObj?.agent_id) {
+      const assignedId = selectedProjectObj.agent_id;
+      const assignedAgent = agentMap.get(assignedId);
+      if (selectedAgentId && selectedAgentId !== assignedId) {
+        const currentName = agentMap.get(selectedAgentId)?.name || selectedAgentId;
+        return `プロジェクト「${selectedProjectObj.name}」は ${assignedAgent?.name || assignedId} に割り当てられているため、${currentName} では開けません。`;
+      }
+      if (!assignedAgent && agents.length > 0) {
+        return `プロジェクト「${selectedProjectObj.name}」の割り当て先マシンが見つかりません。プロジェクト設定でマシンを更新してください。`;
+      }
+    }
+    if (explicitOrAssignedAgentId && effectiveNewChatWorkDir) {
+      const offlineMismatch = getOfflineAllowedRootsMismatchReason(
+        agentMap.get(explicitOrAssignedAgentId),
+        effectiveNewChatWorkDir
+      );
+      if (offlineMismatch) {
+        return offlineMismatch;
+      }
+    }
+    if (effectiveNewChatWorkDir && workDirCheck.status === 'missing' && workDirCheck.path === effectiveNewChatWorkDir) {
+      if (explicitOrAssignedAgentId && workDirCheck.mode === 'explicit' && workDirCheck.agentId === explicitOrAssignedAgentId) {
+        const agName = agentMap.get(explicitOrAssignedAgentId)?.name || explicitOrAssignedAgentId;
+        return (
+          workDirCheck.reason ||
+          `選択中のマシン（${agName}）にディレクトリ「${effectiveNewChatWorkDir}」が存在しないため、このマシンでは開けません。`
+        );
+      }
+      if (!explicitOrAssignedAgentId && workDirCheck.mode === 'auto') {
+        return (
+          workDirCheck.reason ||
+          `オンラインのマシンにディレクトリ「${effectiveNewChatWorkDir}」が存在しないため、メッセージを送信できません。`
+        );
+      }
+    }
+    return null;
+  }, [
+    selection,
+    selectedKanbanWorkspaceId,
+    selectedProjectObj,
+    selectedAgentId,
+    explicitOrAssignedAgentId,
+    agentMap,
+    agents.length,
+    effectiveNewChatWorkDir,
+    workDirCheck,
+  ]);
 
   const installedProviders = useMemo(() => new Set(targetAgent?.providers || []), [targetAgent]);
 
   // Discover existing git worktrees & branches for the selected repository on New Chat screen
-  const effectiveNewChatRepoProbe = workDir.trim() || targetAgent?.allowed_roots?.[0] || '';
+  const effectiveNewChatRepoProbe = newChatBaseDir || targetAgent?.allowed_roots?.[0] || '';
   useEffect(() => {
     setRepoWorktreesData(null);
     setSelectedExistingWorktreePath('');
@@ -793,7 +1021,7 @@ export function ChatPage({
     };
 
     const selectedProject = selectedProjectId ? projectMap.get(selectedProjectId) || null : null;
-    if (selectedProject) {
+    if (selectedProject && (!targetAgent || isProjectCompatibleWithAgent(selectedProject, targetAgent.id))) {
       const cleanRepo = (selectedProject.repo_path || '').trim().replace(/\/+$/, '');
       const projectWorkspaceIds = new Set<string>();
       add(cleanRepo, selectedProject.name, 'project');
@@ -945,8 +1173,10 @@ export function ChatPage({
       const managedUpdated = linked?.updated_at || linked?.created_at || '';
       const updatedAt = managedUpdated > localUpdated ? managedUpdated : localUpdated;
 
+      const itemOrigin = getConversationOrigin(linked);
+      const itemAutomatedKind = getAutomatedSessionKind(linked);
       const sel: NonNullable<ChatSelection> =
-        linked && (linked.workspace_id || linked.task_id)
+        linked && (linked.workspace_id || linked.task_id || itemOrigin === 'automated')
           ? { source: 'managed', id: linked.id }
           : { source: 'local', agentId: ls.agent_id, id: ls.id };
 
@@ -976,11 +1206,16 @@ export function ChatPage({
         isUnassignedProject: resolvedProj.isUnassigned,
         branch: ws?.branch || ls.branch,
         messageCount: ls.message_count,
-        unread: isUnifiedConversationUnread(unreadConversations, {
-          managed: linked,
-          local: ls,
-          status: linked?.status,
-        }),
+        origin: itemOrigin,
+        automatedKind: itemAutomatedKind,
+        unread:
+          itemOrigin === 'automated'
+            ? false
+            : isUnifiedConversationUnread(unreadConversations, {
+                managed: linked,
+                local: ls,
+                status: linked?.status,
+              }),
         updatedAt,
       });
     }
@@ -1015,6 +1250,8 @@ export function ChatPage({
         task,
         workDir: rawWorkDir,
       });
+      const itemOrigin = getConversationOrigin(s);
+      const itemAutomatedKind = getAutomatedSessionKind(s);
       items.push({
         key: `managed:${s.id}`,
         selection: { source: 'managed', id: s.id },
@@ -1038,10 +1275,15 @@ export function ChatPage({
         isRegisteredProject: resolvedProj.isRegistered,
         isUnassignedProject: resolvedProj.isUnassigned,
         branch: ws?.branch,
-        unread: isUnifiedConversationUnread(unreadConversations, {
-          managed: s,
-          status: s.status || 'idle',
-        }),
+        origin: itemOrigin,
+        automatedKind: itemAutomatedKind,
+        unread:
+          itemOrigin === 'automated'
+            ? false
+            : isUnifiedConversationUnread(unreadConversations, {
+                managed: s,
+                status: s.status || 'idle',
+              }),
         updatedAt: s.updated_at || s.created_at,
       });
     }
@@ -1050,8 +1292,13 @@ export function ChatPage({
     return items;
   }, [sessions, localSessions, projects, workspaceMap, projectMap, taskMap, agentMap, unreadConversations]);
 
+  const originScopedAllItems = useMemo<UnifiedItem[]>(() => {
+    if (originFilter === 'all') return allUnifiedItems;
+    return allUnifiedItems.filter((item) => item.origin === originFilter);
+  }, [allUnifiedItems, originFilter]);
+
   const historyProjectOptions = useMemo<ProjectSelectOption[]>(() => {
-    const groups = groupConversationsByProject(allUnifiedItems);
+    const groups = groupConversationsByProject(originScopedAllItems);
     const projectOrderIdx = new Map<string, number>();
     projects.forEach((p, idx) => projectOrderIdx.set(p.id, idx));
 
@@ -1124,7 +1371,7 @@ export function ChatPage({
     });
 
     return entries.map((e) => e.option);
-  }, [allUnifiedItems, projects, projectMap, agentMap, projectLastUsedMap]);
+  }, [originScopedAllItems, projects, projectMap, agentMap, projectLastUsedMap]);
 
   const newChatProjectOptions = useMemo<ProjectSelectOption[]>(() => {
     const compatibleWorkspaces = selectedAgentId
@@ -1157,20 +1404,37 @@ export function ChatPage({
     return allUnifiedItems.filter((item) => item.projectKey === historyProjectFilter);
   }, [allUnifiedItems, historyProjectFilter]);
 
-  const activeConversationCount = useMemo(
-    () =>
-      projectFilteredItems.filter((it) => it.status === 'running' || it.status === 'waiting_permission').length,
+  const userConversationCount = useMemo(
+    () => projectFilteredItems.filter((it) => it.origin === 'user').length,
     [projectFilteredItems]
   );
 
-  const unreadConversationCount = useMemo(
-    () => projectFilteredItems.filter((it) => it.unread).length,
+  const automatedConversationCount = useMemo(
+    () => projectFilteredItems.filter((it) => it.origin === 'automated').length,
     [projectFilteredItems]
+  );
+
+  const allOriginConversationCount = projectFilteredItems.length;
+
+  const originFilteredItems = useMemo<UnifiedItem[]>(() => {
+    if (originFilter === 'all') return projectFilteredItems;
+    return projectFilteredItems.filter((item) => item.origin === originFilter);
+  }, [projectFilteredItems, originFilter]);
+
+  const activeConversationCount = useMemo(
+    () =>
+      originFilteredItems.filter((it) => it.status === 'running' || it.status === 'waiting_permission').length,
+    [originFilteredItems]
+  );
+
+  const unreadConversationCount = useMemo(
+    () => originFilteredItems.filter((it) => it.unread).length,
+    [originFilteredItems]
   );
 
   const unifiedList = useMemo<UnifiedItem[]>(() => {
     const q = search.trim().toLowerCase();
-    return projectFilteredItems.filter((item) => {
+    return originFilteredItems.filter((item) => {
       if (statusFilter === 'active' && item.status !== 'running' && item.status !== 'waiting_permission') {
         return false;
       }
@@ -1178,6 +1442,7 @@ export function ChatPage({
         return false;
       }
       if (!q) return true;
+      const autoMeta = getAutomatedOriginMeta(item.managed);
       const hay = [
         item.title,
         item.provider,
@@ -1186,12 +1451,13 @@ export function ChatPage({
         item.projectPath || '',
         item.branch || '',
         item.agentName,
+        item.origin === 'automated' ? autoMeta?.badgeLabel || '自動実行' : 'ユーザー',
       ]
         .join(' ')
         .toLowerCase();
       return hay.includes(q);
     });
-  }, [projectFilteredItems, statusFilter, search]);
+  }, [originFilteredItems, statusFilter, search]);
 
   const projectGroups = useMemo<ProjectConversationGroup<UnifiedItem>[]>(
     () => groupConversationsByProject(unifiedList),
@@ -1206,6 +1472,112 @@ export function ChatPage({
   const activeManagedAgent = activeManagedSession
     ? agentMap.get(activeManagedSession.agent_id) || null
     : null;
+
+  // Verify directory exists on machine for an open managed session (non-workspace, non-external CLI resume)
+  const [managedDirCheck, setManagedDirCheck] = useState<{
+    agentId: string;
+    path: string;
+    status: 'idle' | 'checking' | 'exists' | 'missing';
+    reason?: string;
+  }>({ agentId: '', path: '', status: 'idle' });
+
+  const managedSessionCheckDir = useMemo(() => {
+    if (
+      selection?.source !== 'managed' ||
+      !activeManagedSession ||
+      activeManagedSession.kanban_workspace_id ||
+      activeManagedSession.external_session_id
+    ) {
+      return '';
+    }
+    const boundProj = activeManagedSession.project_id
+      ? projectMap.get(activeManagedSession.project_id) || null
+      : null;
+    return (
+      activeWorkspace?.worktree_path ||
+      activeManagedSession.work_dir ||
+      boundProj?.repo_path ||
+      ''
+    ).trim();
+  }, [selection?.source, activeManagedSession, activeWorkspace?.worktree_path, projectMap]);
+
+  useEffect(() => {
+    if (!managedSessionCheckDir || !activeManagedSession) {
+      setManagedDirCheck({ agentId: '', path: '', status: 'idle' });
+      return;
+    }
+    if (!activeManagedAgent || activeManagedAgent.status !== 'online') {
+      setManagedDirCheck({
+        agentId: activeManagedSession.agent_id,
+        path: managedSessionCheckDir,
+        status: 'idle',
+      });
+      return;
+    }
+    let cancelled = false;
+    const probeAgentId = activeManagedAgent.id;
+    const probeAgentName = activeManagedAgent.name;
+    const probePath = managedSessionCheckDir;
+    setManagedDirCheck({ agentId: probeAgentId, path: probePath, status: 'checking' });
+    probeAgentDirectoryExists(probeAgentId, probePath).then((res) => {
+      if (cancelled) return;
+      if (res.status === 'missing') {
+        setManagedDirCheck({
+          agentId: probeAgentId,
+          path: probePath,
+          status: 'missing',
+          reason:
+            res.errorMessage ||
+            `マシン（${probeAgentName}）にディレクトリ「${probePath}」が存在しないため、メッセージを送信できません。`,
+        });
+      } else if (res.status === 'exists') {
+        setManagedDirCheck({ agentId: probeAgentId, path: probePath, status: 'exists' });
+      } else {
+        setManagedDirCheck({ agentId: probeAgentId, path: probePath, status: 'idle' });
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    managedSessionCheckDir,
+    activeManagedSession?.id,
+    activeManagedSession?.agent_id,
+    activeManagedAgent?.id,
+    activeManagedAgent?.name,
+    activeManagedAgent?.status,
+  ]);
+
+  const isManagedDirCheckPending = useMemo(() => {
+    if (!managedSessionCheckDir || !activeManagedAgent || activeManagedAgent.status !== 'online') {
+      return false;
+    }
+    return (
+      managedDirCheck.agentId !== activeManagedAgent.id ||
+      managedDirCheck.path !== managedSessionCheckDir ||
+      managedDirCheck.status === 'checking'
+    );
+  }, [managedSessionCheckDir, activeManagedAgent, managedDirCheck]);
+
+  const existingSessionBlockedReason = useMemo<string | null>(() => {
+    if (!managedSessionCheckDir || !activeManagedSession) return null;
+    const offlineMismatch = getOfflineAllowedRootsMismatchReason(activeManagedAgent, managedSessionCheckDir);
+    if (offlineMismatch) {
+      return offlineMismatch;
+    }
+    if (
+      activeManagedAgent &&
+      managedDirCheck.status === 'missing' &&
+      managedDirCheck.agentId === activeManagedAgent.id &&
+      managedDirCheck.path === managedSessionCheckDir
+    ) {
+      return (
+        managedDirCheck.reason ||
+        `マシン（${activeManagedAgent.name}）にディレクトリ「${managedSessionCheckDir}」が存在しないため、メッセージを送信できません。`
+      );
+    }
+    return null;
+  }, [managedSessionCheckDir, activeManagedSession, activeManagedAgent, managedDirCheck]);
   const activeLinkedTask = activeManagedSession?.task_id
     ? taskMap.get(activeManagedSession.task_id) || null
     : null;
@@ -1540,18 +1912,31 @@ export function ChatPage({
       setLocalEvents([]);
       const saved = lastChatSettingsRef.current;
       if (saved) {
-        const validAgentId =
+        let validAgentId =
           saved.agentId &&
           (agents.length === 0 || agents.some((a) => a.id === saved.agentId && a.status !== 'revoked'))
             ? saved.agentId
             : '';
-        const validProjectId =
-          saved.projectId && (projects.length === 0 || projects.some((p) => p.id === saved.projectId))
+        const savedProj =
+          saved.projectId && projects.length > 0
+            ? projects.find((p) => p.id === saved.projectId) || null
+            : null;
+        let validProjectId =
+          saved.projectId && (projects.length === 0 || Boolean(savedProj))
             ? saved.projectId
             : '';
+        let validWorkDir = saved.workDir;
+        if (savedProj) {
+          if (validAgentId && !isProjectCompatibleWithAgent(savedProj, validAgentId)) {
+            validProjectId = '';
+            if (savedProj.repo_path && validWorkDir.trim() === savedProj.repo_path.trim()) {
+              validWorkDir = '';
+            }
+          }
+        }
         setSelectedAgentId(validAgentId);
         setSelectedProjectId(validProjectId);
-        setWorkDir(saved.workDir);
+        setWorkDir(validWorkDir);
         setProvider(saved.provider);
         setProviderTouched(true);
         setModel(saved.model);
@@ -1577,9 +1962,7 @@ export function ChatPage({
     } else {
       setWorkDir('');
     }
-    if (proj.agent_id) {
-      setSelectedAgentId(proj.agent_id);
-    }
+    setSelectedAgentId('');
     const nextProvider = proj.default_provider || 'agy';
     setProvider(nextProvider);
     setProviderTouched(true);
@@ -1587,7 +1970,7 @@ export function ChatPage({
     setReasoningEffort('');
     setPermissionMode('default');
     const nextSettings: LastChatSettings = {
-      agentId: proj.agent_id || selectedAgentId,
+      agentId: '',
       projectId: proj.id,
       workDir: proj.repo_path || '',
       provider: nextProvider,
@@ -2103,12 +2486,12 @@ export function ChatPage({
       const ag = agentMap.get(selection.agentId);
       return !ag || ag.status !== 'online';
     }
-    if (selectedAgentId) {
-      const ag = agentMap.get(selectedAgentId);
+    if (explicitOrAssignedAgentId) {
+      const ag = agentMap.get(explicitOrAssignedAgentId);
       return !ag || ag.status !== 'online';
     }
     return onlineAgents.length === 0;
-  }, [agents.length, selection, activeManagedSession, agentMap, selectedAgentId, onlineAgents.length]);
+  }, [agents.length, selection, activeManagedSession, agentMap, explicitOrAssignedAgentId, onlineAgents.length]);
 
   const activeUnresolvedAuthError = useMemo(() => {
     // Re-evaluate whenever authClearEpoch updates
@@ -2220,7 +2603,9 @@ export function ChatPage({
       let changed = false;
       const next = prev.map((item) => {
         if (item.reason !== 'agent_offline' && item.reason !== 'send_error') return item;
-        const targetAgentId = (item.target.agentId || '').trim();
+        const targetAgentId =
+          (item.target.agentId || '').trim() ||
+          (item.target.projectId ? (projectMap.get(item.target.projectId)?.agent_id || '').trim() : '');
         const matches = targetAgentId ? newlyOnline.has(targetAgentId) : curOnline.size > 0;
         if (!matches) return item;
         changed = true;
@@ -2233,7 +2618,7 @@ export function ChatPage({
       });
       return changed ? next : prev;
     });
-  }, [agents]);
+  }, [agents, projectMap]);
 
   const buildCurrentQueueTarget = useCallback((): { targetKey: string; target: QueuedPromptTarget } => {
     const useWsChoice = Boolean(activeKanbanWorkspace && selectedWorkspaceModelChoice);
@@ -2400,6 +2785,7 @@ export function ChatPage({
             method: 'POST',
             body: JSON.stringify({
               prompt: text,
+              agent_id: target.agentId || '',
               provider: target.provider || '',
               model: effectiveModel,
               reasoning_effort: effectiveEffort,
@@ -2457,7 +2843,10 @@ export function ChatPage({
           permission_mode: effectiveMode,
           require_permission: target.provider === 'shell' && target.permissionMode === 'ask',
         };
-        if (target.agentId) payload.agent_id = target.agentId;
+        const effectiveAgentId =
+          (target.agentId || '').trim() ||
+          (target.projectId ? (projectMap.get(target.projectId)?.agent_id || '').trim() : '');
+        if (effectiveAgentId) payload.agent_id = effectiveAgentId;
         if (target.projectId) payload.project_id = target.projectId;
         if (target.workDir?.trim()) payload.work_dir = target.workDir.trim();
         if (target.createWorktree) {
@@ -2543,8 +2932,9 @@ export function ChatPage({
           task: linkedTask,
           workDir: managedWorkDir,
         });
+        const preserveAutoAgent = (lastChatSettingsRef.current?.agentId || '') === '';
         persistLastChatSettings({
-          agentId: managedSess?.agent_id || target.agentId || '',
+          agentId: preserveAutoAgent ? '' : managedSess?.agent_id || target.agentId || '',
           projectId:
             resolvedManagedProj.isRegistered && resolvedManagedProj.projectId
               ? resolvedManagedProj.projectId
@@ -2637,8 +3027,9 @@ export function ChatPage({
           projectId: effectiveLocalProjectId || undefined,
           workDir: created?.work_dir || localWorkDir,
         });
+        const preserveAutoAgent = (lastChatSettingsRef.current?.agentId || '') === '';
         persistLastChatSettings({
-          agentId: target.agentId,
+          agentId: preserveAutoAgent ? '' : target.agentId,
           projectId:
             resolvedLocalProj.isRegistered && resolvedLocalProj.projectId
               ? resolvedLocalProj.projectId
@@ -2765,7 +3156,9 @@ export function ChatPage({
       if (item.reason === 'auth_required') return false;
 
       // Verify target agent is online
-      const targetAgentId = (item.target.agentId || '').trim();
+      const targetAgentId =
+        (item.target.agentId || '').trim() ||
+        (item.target.projectId ? (projectMap.get(item.target.projectId)?.agent_id || '').trim() : '');
       if (targetAgentId) {
         const ag = agentMap.get(targetAgentId);
         if (!ag || ag.status !== 'online') return false;
@@ -2815,6 +3208,7 @@ export function ChatPage({
     sendingQueueItemId,
     agents,
     agentMap,
+    projectMap,
     onlineAgents.length,
     sessions,
     sessionTurnEpoch,
@@ -2835,10 +3229,32 @@ export function ChatPage({
           ? 'manual'
           : null;
 
-  const canSend = !busy && (Boolean(prompt.trim()) || attachments.length > 0);
+  const activeTargetBlockedReason =
+    selection === null && !activeKanbanWorkspace
+      ? newChatTargetBlockedReason
+      : selection?.source === 'managed'
+        ? existingSessionBlockedReason
+        : null;
+
+  const isActiveDirCheckPending =
+    selection === null && !activeKanbanWorkspace
+      ? isNewChatDirCheckPending
+      : selection?.source === 'managed'
+        ? isManagedDirCheckPending
+        : false;
+
+  const canSend =
+    !busy &&
+    !activeTargetBlockedReason &&
+    !isActiveDirCheckPending &&
+    (Boolean(prompt.trim()) || attachments.length > 0);
 
   const handleQueueCurrentDraft = useCallback(
     (explicitReason?: QueueReason, reasonDetail?: string) => {
+      if (activeTargetBlockedReason || isActiveDirCheckPending) {
+        if (activeTargetBlockedReason) setErrMsg(activeTargetBlockedReason);
+        return;
+      }
       const text = prompt.trim();
       if (!text && attachments.length === 0) return;
       const { targetKey, target } = buildCurrentQueueTarget();
@@ -2858,7 +3274,15 @@ export function ChatPage({
       setErrMsg('');
       setQueueNotice('');
     },
-    [prompt, attachments, buildCurrentQueueTarget, composerQueueReason, enqueueInstruction]
+    [
+      activeTargetBlockedReason,
+      isActiveDirCheckPending,
+      prompt,
+      attachments,
+      buildCurrentQueueTarget,
+      composerQueueReason,
+      enqueueInstruction,
+    ]
   );
 
   const handleQueueFailedAuthPrompt = useCallback(
@@ -2905,7 +3329,11 @@ export function ChatPage({
 
   const handleSubmitMessage = async (e?: React.FormEvent) => {
     e?.preventDefault();
-    if (!canSend) return;
+    if (activeTargetBlockedReason) {
+      setErrMsg(activeTargetBlockedReason);
+      return;
+    }
+    if (isActiveDirCheckPending || !canSend) return;
 
     const trimmedPrompt = prompt.trim();
     if (attachments.length === 0 && activeProvider !== 'shell') {
@@ -3108,7 +3536,9 @@ export function ChatPage({
       });
       setSelectedProjectId(created.id);
       if (created.repo_path) setWorkDir(created.repo_path);
-      if (created.agent_id) setSelectedAgentId(created.agent_id);
+      if (selectedAgentId && created.agent_id && selectedAgentId !== created.agent_id) {
+        setSelectedAgentId(created.agent_id);
+      }
       setProvider(created.default_provider || 'agy');
       setShowNewProject(false);
       setProjName('');
@@ -3219,7 +3649,7 @@ export function ChatPage({
     }
   };
 
-  const totalConversations = projectFilteredItems.length;
+  const totalConversations = originFilteredItems.length;
 
   const activeModelAgentId =
     selection?.source === 'managed'
@@ -3477,17 +3907,19 @@ export function ChatPage({
     }
   };
 
-  const composerPlaceholder = !selection
-    ? composerQueueReason === 'agent_offline'
-      ? `${activeProvider} への指示をキューに追加...`
-      : `${activeProvider} への指示を入力...`
-    : composerQueueReason === 'auth_required'
-      ? `ログイン後に実行する指示をキューに追加...`
-      : composerQueueReason === 'agent_offline'
-        ? `復帰後に送信する指示をキューに追加...`
-        : composerQueueReason === 'busy'
-          ? `次の指示をキューに追加...`
-          : `${activeProvider} に続けて指示...`;
+  const composerPlaceholder = activeTargetBlockedReason
+    ? '対象マシンにフォルダが存在しないため送信できません'
+    : !selection
+      ? composerQueueReason === 'agent_offline'
+        ? `${activeProvider} への指示をキューに追加...`
+        : `${activeProvider} への指示を入力...`
+      : composerQueueReason === 'auth_required'
+        ? `ログイン後に実行する指示をキューに追加...`
+        : composerQueueReason === 'agent_offline'
+          ? `復帰後に送信する指示をキューに追加...`
+          : composerQueueReason === 'busy'
+            ? `次の指示をキューに追加...`
+            : `${activeProvider} に続けて指示...`;
 
   // Auto-grow composer textarea from 1 line up to ~6 lines
   useEffect(() => {
@@ -3598,11 +4030,6 @@ export function ChatPage({
     [activeReviewEvents, activeReviewWorkDir]
   );
 
-  const selectedProjectObj = useMemo(
-    () => (selectedProjectId ? projectMap.get(selectedProjectId) || null : null),
-    [selectedProjectId, projectMap]
-  );
-
   const newChatShellTarget = useMemo<ChatShellTarget | null>(
     () =>
       resolveNewChatShellTarget({
@@ -3613,6 +4040,7 @@ export function ChatPage({
         worktreeAction,
         selectedExistingWorktreePath,
         repoWorktreesData,
+        blockedReason: newChatTargetBlockedReason,
       }),
     [
       targetAgent,
@@ -3622,6 +4050,7 @@ export function ChatPage({
       worktreeAction,
       selectedExistingWorktreePath,
       repoWorktreesData,
+      newChatTargetBlockedReason,
     ]
   );
 
@@ -3633,8 +4062,9 @@ export function ChatPage({
         agent: activeManagedAgent,
         projects,
         projectMap,
+        blockedReason: existingSessionBlockedReason,
       }),
-    [activeManagedSession, activeWorkspace, activeManagedAgent, projects, projectMap]
+    [activeManagedSession, activeWorkspace, activeManagedAgent, projects, projectMap, existingSessionBlockedReason]
   );
 
   const activeLocalShellTarget = useMemo<ChatShellTarget | null>(
@@ -3811,8 +4241,10 @@ export function ChatPage({
     opts?: { group?: ProjectConversationGroup<UnifiedItem> }
   ) => {
     const isSelected = isUnifiedItemSelected(item);
+    const isAutomated = item.origin === 'automated';
+    const autoMeta = isAutomated ? getAutomatedOriginMeta(item.managed) : null;
     const itemRunning = item.status === 'running' || item.status === 'waiting_permission';
-    const itemUnread = item.unread && !isSelected && !itemRunning;
+    const itemUnread = !isAutomated && item.unread && !isSelected && !itemRunning;
     const itemQueueKey = buildQueueTargetKey(item.selection);
     const itemQueuedCount =
       (queueCountByTargetKey.get(itemQueueKey) || 0) +
@@ -3825,11 +4257,23 @@ export function ChatPage({
       ? subPath || (opts?.group?.isUnassigned ? item.subtitle : '')
       : item.subtitle;
     const hasMetaRow = Boolean(showSubtitleText) || Boolean(item.messageCount && item.messageCount > 0);
+    const AutoKindIcon =
+      item.automatedKind === 'schedule'
+        ? CalendarClock
+        : item.automatedKind === 'hook'
+          ? Zap
+          : Bot;
+    const autoBadgeClass =
+      item.automatedKind === 'autopilot'
+        ? 'bg-violet-500/15 text-violet-300 border-violet-500/35'
+        : 'bg-amber-500/15 text-amber-300 border-amber-500/35';
 
     return (
       <button
         key={item.key}
         type="button"
+        data-origin={item.origin}
+        data-automated-kind={item.automatedKind || undefined}
         data-unread={itemUnread ? 'true' : undefined}
         onClick={() => {
           onSelect(item.selection);
@@ -3839,16 +4283,26 @@ export function ChatPage({
         }}
         className={`w-full text-left px-2.5 ${inGroup ? 'py-2 rounded-lg' : 'py-2.5 rounded-xl'} border transition group ${
           isSelected
-            ? 'bg-indigo-600/20 border-indigo-500/50 text-white'
+            ? isAutomated
+              ? 'bg-amber-500/15 border-amber-400/55 text-white'
+              : 'bg-indigo-600/20 border-indigo-500/50 text-white'
             : itemUnread
               ? 'bg-sky-500/[0.06] border-sky-500/25 hover:bg-slate-900/85 hover:border-sky-500/40 text-slate-100'
-              : 'bg-transparent border-transparent hover:bg-slate-900/80 hover:border-slate-800/80 text-slate-300'
+              : isAutomated
+                ? 'bg-amber-500/[0.04] border-amber-500/25 border-dashed hover:bg-amber-500/[0.09] hover:border-amber-400/45 text-slate-200'
+                : 'bg-transparent border-transparent hover:bg-slate-900/80 hover:border-slate-800/80 text-slate-300'
         }`}
       >
         <div className="flex items-start justify-between gap-2">
           <div className="flex items-center gap-1.5 min-w-0">
             {item.status && (itemRunning || item.status === 'failed') ? (
               <StatusIcon status={item.status} />
+            ) : isAutomated ? (
+              <AutoKindIcon
+                className={`w-3.5 h-3.5 shrink-0 ${
+                  item.automatedKind === 'autopilot' ? 'text-violet-400' : 'text-amber-400'
+                }`}
+              />
             ) : (
               <MessageSquare
                 className={`w-3.5 h-3.5 shrink-0 ${itemUnread ? 'text-sky-400' : 'text-slate-400'}`}
@@ -3875,28 +4329,47 @@ export function ChatPage({
           </div>
         </div>
 
-        <div className="mt-1.5 flex items-center gap-1.5 whitespace-nowrap">
+        <div className="mt-1.5 h-5 flex items-center gap-1.5 whitespace-nowrap overflow-hidden">
+          {isAutomated ? (
+            <span
+              data-testid="conversation-origin-badge"
+              title={autoMeta?.description || '自動実行セッション'}
+              className={`shrink-0 inline-flex items-center gap-0.5 text-[10px] leading-4 px-1.5 rounded border font-medium ${autoBadgeClass}`}
+            >
+              <AutoKindIcon className="w-2.5 h-2.5 shrink-0" />
+              <span>{autoMeta?.badgeLabel || '自動実行'}</span>
+            </span>
+          ) : (
+            <span
+              data-testid="conversation-origin-badge"
+              title="ユーザーが実行した会話"
+              className="shrink-0 inline-flex items-center gap-0.5 text-[10px] leading-4 px-1.5 rounded border bg-slate-800/80 text-slate-300 border-slate-700/70"
+            >
+              <User className="w-2.5 h-2.5 shrink-0 text-sky-400/90" />
+              <span>ユーザー</span>
+            </span>
+          )}
           <span
-            className={`shrink-0 text-[10px] px-1.5 py-0.2 rounded border font-mono ${
+            className={`shrink-0 text-[10px] leading-4 px-1.5 rounded border font-mono ${
               PROVIDER_BADGE[item.provider] || PROVIDER_BADGE.shell
             }`}
           >
             {item.provider}
           </span>
           {item.agentName && (
-            <span title={item.agentName} className="text-[10px] px-1.5 py-0.2 rounded bg-slate-800/90 text-slate-300 border border-slate-700/70 truncate max-w-[120px]">
+            <span title={item.agentName} className="min-w-0 text-[10px] leading-4 px-1.5 rounded bg-slate-800/90 text-slate-300 border border-slate-700/70 truncate max-w-[120px]">
               {item.agentName}
             </span>
           )}
           {item.branch && (
-            <span title={item.branch} className="text-[10px] text-indigo-300/80 font-mono min-w-0 max-w-[140px] inline-flex items-center gap-0.5">
+            <span title={item.branch} className="text-[10px] leading-4 text-indigo-300/80 font-mono min-w-0 max-w-[140px] inline-flex items-center gap-0.5">
               <GitBranch className="w-2.5 h-2.5 shrink-0" />
               <span className="truncate">{item.branch}</span>
             </span>
           )}
           {itemRunning && <StatusBadge status={item.status} />}
           {itemQueuedCount > 0 && (
-            <span className="shrink-0 whitespace-nowrap inline-flex items-center gap-0.5 text-[10px] px-1.5 py-0.2 rounded border bg-amber-500/20 border-amber-400/40 text-amber-200">
+            <span className="shrink-0 whitespace-nowrap inline-flex items-center gap-0.5 text-[10px] leading-4 px-1.5 rounded border bg-amber-500/20 border-amber-400/40 text-amber-200">
               <ListOrdered className="w-2.5 h-2.5" />
               {itemQueuedCount}
             </span>
@@ -4078,6 +4551,59 @@ export function ChatPage({
             </button>
           </div>
 
+          {/* Execution Origin Filter: User (default) vs Automated vs All */}
+          <div
+            role="group"
+            aria-label="実行元の絞り込み"
+            data-testid="chat-origin-filter"
+            className="grid grid-cols-3 gap-1 bg-slate-900/75 p-0.5 rounded-lg border border-slate-800/90 text-[11px]"
+          >
+            <button
+              type="button"
+              data-testid="chat-origin-filter-user"
+              aria-pressed={originFilter === 'user'}
+              onClick={() => setOriginFilter('user')}
+              title="ユーザーが実行した会話のみ表示（デフォルト）"
+              className={`inline-flex items-center justify-center gap-1 py-1 px-1 rounded-md truncate transition ${
+                originFilter === 'user'
+                  ? 'bg-sky-500/20 text-sky-200 border border-sky-500/40 font-medium'
+                  : 'text-slate-400 hover:text-slate-200 border border-transparent'
+              }`}
+            >
+              <User className="w-3 h-3 shrink-0" />
+              <span className="truncate">ユーザー ({userConversationCount})</span>
+            </button>
+            <button
+              type="button"
+              data-testid="chat-origin-filter-automated"
+              aria-pressed={originFilter === 'automated'}
+              onClick={() => setOriginFilter('automated')}
+              title="定期実行・自律実行・Hook などの自動実行ログを表示（通常はカンバン側で管理）"
+              className={`inline-flex items-center justify-center gap-1 py-1 px-1 rounded-md truncate transition ${
+                originFilter === 'automated'
+                  ? 'bg-amber-500/20 text-amber-200 border border-amber-500/40 font-medium'
+                  : 'text-slate-400 hover:text-slate-200 border border-transparent'
+              }`}
+            >
+              <Bot className="w-3 h-3 shrink-0" />
+              <span className="truncate">自動実行 ({automatedConversationCount})</span>
+            </button>
+            <button
+              type="button"
+              data-testid="chat-origin-filter-all"
+              aria-pressed={originFilter === 'all'}
+              onClick={() => setOriginFilter('all')}
+              title="ユーザー実行と自動実行を両方表示"
+              className={`inline-flex items-center justify-center gap-1 py-1 px-1 rounded-md truncate transition ${
+                originFilter === 'all'
+                  ? 'bg-slate-800 text-slate-100 border border-slate-700 font-medium'
+                  : 'text-slate-400 hover:text-slate-200 border border-transparent'
+              }`}
+            >
+              <span className="truncate">すべて ({allOriginConversationCount})</span>
+            </button>
+          </div>
+
           {/* Unified Status Filter Pills */}
           <div className="grid grid-cols-3 gap-1 bg-slate-900/60 p-0.5 rounded-lg border border-slate-800/80 text-[11px]">
             {(
@@ -4221,12 +4747,25 @@ export function ChatPage({
                   ? '実行中の会話はありません'
                   : statusFilter === 'unread'
                     ? '未読の会話はありません'
-                    : onlineAgents.length === 0
-                    ? 'オンラインのエージェントがありません'
-                    : localLoading
-                      ? '会話履歴を取得中...'
-                      : '会話履歴がありません'}
+                    : originFilter === 'automated'
+                      ? '自動実行の会話はありません'
+                      : originFilter === 'user' && automatedConversationCount > 0 && !search.trim()
+                        ? 'ユーザー実行の会話はありません'
+                        : onlineAgents.length === 0
+                          ? 'オンラインのエージェントがありません'
+                          : localLoading
+                            ? '会話履歴を取得中...'
+                            : '会話履歴がありません'}
               </div>
+              {originFilter === 'user' && statusFilter === 'all' && !search.trim() && automatedConversationCount > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setOriginFilter('automated')}
+                  className="text-[11px] text-amber-300 hover:text-amber-200 underline"
+                >
+                  自動実行のログ ({automatedConversationCount} 件) を表示
+                </button>
+              )}
               {statusFilter === 'all' && onlineAgents.length === 0 && (
                 <button
                   type="button"
@@ -4359,7 +4898,7 @@ export function ChatPage({
                     className="w-full sm:w-auto bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-slate-200"
                   >
                     <option value="">
-                      Agent: Auto{onlineAgents[0] ? ` (${onlineAgents[0].name})` : ''}
+                      Agent: Auto{targetAgent ? ` (${targetAgent.name})` : onlineAgents[0] ? ` (${onlineAgents[0].name})` : ''}
                     </option>
                     {agents
                       .filter((a) => a.status !== 'revoked')
@@ -4406,7 +4945,6 @@ export function ChatPage({
                           } else if (prevProject?.repo_path && workDir.trim() === prevProject.repo_path.trim()) {
                             setWorkDir('');
                           }
-                          if (proj.agent_id) setSelectedAgentId(proj.agent_id);
                           if (proj.default_provider) {
                             setProvider(proj.default_provider);
                             setProviderTouched(true);
@@ -4499,6 +5037,31 @@ export function ChatPage({
                     </>
                   )}
                 </div>
+
+                {newChatTargetBlockedReason && (
+                  <div
+                    data-testid="chat-target-unavailable-banner"
+                    role="alert"
+                    className="p-2.5 rounded-xl bg-rose-500/10 border border-rose-500/35 text-rose-200 text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-2"
+                  >
+                    <div className="flex items-start gap-2 min-w-0">
+                      <AlertCircle className="w-4 h-4 shrink-0 text-rose-400 mt-0.5" />
+                      <span className="break-words leading-relaxed">{newChatTargetBlockedReason}</span>
+                    </div>
+                    {selectedProjectObj?.agent_id &&
+                      selectedAgentId &&
+                      selectedProjectObj.agent_id !== selectedAgentId &&
+                      agentMap.has(selectedProjectObj.agent_id) && (
+                        <button
+                          type="button"
+                          onClick={() => setSelectedAgentId(selectedProjectObj.agent_id || '')}
+                          className="px-2.5 py-1 rounded-lg bg-rose-500/20 hover:bg-rose-500/30 border border-rose-400/40 text-rose-100 text-[11px] font-medium shrink-0 self-end sm:self-auto"
+                        >
+                          {agentMap.get(selectedProjectObj.agent_id)?.name || '割り当てマシン'} に切替
+                        </button>
+                      )}
+                  </div>
+                )}
 
                 {activeKanbanWorkspace ? (
                   <div className="space-y-3 pt-2 border-t border-slate-800/80">
@@ -4629,7 +5192,7 @@ export function ChatPage({
                           <span>Shell</span>
                         </button>
                       )}
-                      {targetAgent && effectiveNewChatRepoProbe && repoWorktreesData?.is_git_repo && (
+                      {targetAgent && !newChatTargetBlockedReason && effectiveNewChatRepoProbe && repoWorktreesData?.is_git_repo && (
                         <button
                           type="button"
                           data-testid="newchat-open-worktree-manager"
@@ -4971,6 +5534,41 @@ export function ChatPage({
                     </span>
                   </>
                 )}
+                {activeManagedSession && (() => {
+                  const autoMeta = getAutomatedOriginMeta(activeManagedSession);
+                  if (autoMeta) {
+                    const AutoIcon =
+                      autoMeta.kind === 'schedule'
+                        ? CalendarClock
+                        : autoMeta.kind === 'hook'
+                          ? Zap
+                          : Bot;
+                    return (
+                      <span
+                        data-testid="active-conversation-origin-badge"
+                        title={autoMeta.description}
+                        className={`inline-flex items-center gap-1 h-5 px-2 rounded border text-[10px] font-medium shrink-0 ${
+                          autoMeta.kind === 'autopilot'
+                            ? 'bg-violet-500/15 border-violet-500/40 text-violet-200'
+                            : 'bg-amber-500/15 border-amber-500/40 text-amber-200'
+                        }`}
+                      >
+                        <AutoIcon className="w-3 h-3 shrink-0" />
+                        <span>{autoMeta.headingLabel}</span>
+                      </span>
+                    );
+                  }
+                  return (
+                    <span
+                      data-testid="active-conversation-origin-badge"
+                      title="ユーザーが実行した会話"
+                      className="inline-flex items-center gap-1 h-5 px-2 rounded bg-slate-900 border border-slate-700/80 text-slate-300 text-[10px] shrink-0"
+                    >
+                      <User className="w-3 h-3 text-sky-400 shrink-0" />
+                      <span>ユーザー実行</span>
+                    </span>
+                  );
+                })()}
                 {activeLinkedTask && (
                   <button
                     type="button"
@@ -5113,37 +5711,60 @@ export function ChatPage({
               </div>
             </div>
 
-            {/* Slim Return-to-Chat Banner when viewing a scheduled / autonomous run log */}
-            {activeKanbanWorkspace &&
-              activeManagedSession &&
-              activeManagedSession.session_role &&
-              activeManagedSession.session_role !== 'workspace_chat' &&
+            {/* Slim Banner when viewing an automated run log (routed to Kanban) */}
+            {activeManagedSession &&
+              isAutomatedSession(activeManagedSession) &&
               (() => {
-                const mainChat =
-                  (activeKanbanWorkspace.chat_session_id
-                    ? sessions.find((s) => s.id === activeKanbanWorkspace.chat_session_id)
-                    : undefined) ||
-                  sessions.find(
-                    (s) =>
-                      s.kanban_workspace_id === activeKanbanWorkspace.id &&
-                      s.session_role === 'workspace_chat'
-                  );
-                if (!mainChat) return null;
+                const autoMeta = getAutomatedOriginMeta(activeManagedSession);
+                const mainChat = activeKanbanWorkspace
+                  ? (activeKanbanWorkspace.chat_session_id
+                      ? sessions.find((s) => s.id === activeKanbanWorkspace.chat_session_id)
+                      : undefined) ||
+                    sessions.find(
+                      (s) =>
+                        s.kanban_workspace_id === activeKanbanWorkspace.id &&
+                        s.session_role === 'workspace_chat'
+                    )
+                  : undefined;
                 return (
-                  <div className="shrink-0 px-2.5 sm:px-4 py-1.5 border-b border-indigo-500/25 bg-indigo-950/35 flex items-center justify-between gap-2">
-                    <span className="text-[11px] text-indigo-200/85 truncate min-w-0">
-                      {activeManagedSession.session_role === 'workspace_schedule'
-                        ? '定期実行ログを表示中'
-                        : '自律実行ログを表示中'}
+                  <div
+                    data-testid="automated-session-banner"
+                    className="shrink-0 px-2.5 sm:px-4 py-1.5 border-b border-amber-500/25 bg-amber-950/30 flex items-center justify-between gap-2"
+                  >
+                    <span className="text-[11px] text-amber-200/90 truncate min-w-0 inline-flex items-center gap-1.5">
+                      <Bot className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                      <span className="truncate">
+                        {autoMeta?.bannerLabel || '自動実行ログを表示中'}
+                      </span>
+                      <span className="hidden md:inline text-amber-300/70">
+                        （進捗・確認はカンバン側で管理されます）
+                      </span>
                     </span>
-                    <button
-                      type="button"
-                      data-testid="workspace-return-main-chat-btn"
-                      onClick={() => onSelect({ source: 'managed', id: mainChat.id })}
-                      className="shrink-0 whitespace-nowrap inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-indigo-600/25 hover:bg-indigo-600/40 border border-indigo-500/45 text-[11px] font-medium text-indigo-100 transition"
-                    >
-                      <span>チャットに戻る</span>
-                    </button>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      {onOpenKanban && (
+                        <button
+                          type="button"
+                          data-testid="automated-session-open-kanban-btn"
+                          onClick={() =>
+                            onOpenKanban(activeKanbanWorkspace?.id || '', activeLinkedTask || undefined)
+                          }
+                          className="shrink-0 whitespace-nowrap inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 text-[11px] font-medium text-amber-100 transition"
+                        >
+                          <FolderKanban className="w-3 h-3 shrink-0" />
+                          <span>カンバンで見る</span>
+                        </button>
+                      )}
+                      {mainChat && (
+                        <button
+                          type="button"
+                          data-testid="workspace-return-main-chat-btn"
+                          onClick={() => onSelect({ source: 'managed', id: mainChat.id })}
+                          className="shrink-0 whitespace-nowrap inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-indigo-600/25 hover:bg-indigo-600/40 border border-indigo-500/45 text-[11px] font-medium text-indigo-100 transition"
+                        >
+                          <span>チャットに戻る</span>
+                        </button>
+                      )}
+                    </div>
                   </div>
                 );
               })()}
@@ -5418,6 +6039,17 @@ export function ChatPage({
                 </div>
               )}
 
+              {selection?.source === 'managed' && existingSessionBlockedReason && (
+                <div
+                  data-testid="chat-target-unavailable-banner"
+                  role="alert"
+                  className="px-3 py-2 rounded-lg bg-rose-500/10 border border-rose-500/35 text-rose-200 text-xs flex items-start gap-2"
+                >
+                  <AlertCircle className="w-4 h-4 shrink-0 text-rose-400 mt-0.5" />
+                  <span className="break-words leading-relaxed">{existingSessionBlockedReason}</span>
+                </div>
+              )}
+
               {errMsg && (
                 <div className="px-3 py-2 rounded-lg bg-rose-500/10 border border-rose-500/35 text-rose-200 text-xs flex flex-wrap items-center justify-between gap-2">
                   <span className="break-words">{errMsg}</span>
@@ -5432,7 +6064,7 @@ export function ChatPage({
                         {providerDisplayName(activeProvider)} にログイン
                       </button>
                     )}
-                    {(Boolean(prompt.trim()) || attachments.length > 0) && (
+                    {!activeTargetBlockedReason && (Boolean(prompt.trim()) || attachments.length > 0) && (
                       <button
                         type="button"
                         onClick={() =>
@@ -5802,6 +6434,10 @@ export function ChatPage({
                     type="submit"
                     data-testid="chat-send-btn"
                     disabled={!canSend}
+                    title={
+                      activeTargetBlockedReason ||
+                      (isActiveDirCheckPending ? '対象マシンのディレクトリを確認中...' : undefined)
+                    }
                     aria-label={composerQueueReason !== null ? 'キューに追加' : selection ? 'Send' : 'Start'}
                     className={`inline-flex items-center justify-center gap-1.5 px-2.5 sm:px-3.5 py-1.5 rounded-xl disabled:opacity-40 text-white text-xs font-medium transition shrink-0 ${
                       composerQueueReason !== null
@@ -6040,7 +6676,9 @@ export function ChatPage({
             const first = imported[0];
             setSelectedProjectId(first.id);
             if (first.repo_path) setWorkDir(first.repo_path);
-            if (first.agent_id) setSelectedAgentId(first.agent_id);
+            if (selectedAgentId && first.agent_id && selectedAgentId !== first.agent_id) {
+              setSelectedAgentId(first.agent_id);
+            }
             if (first.default_provider) {
               setProvider(first.default_provider);
               setProviderTouched(true);

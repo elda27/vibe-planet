@@ -14,11 +14,21 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/elda27/vibe-planet/internal/hub"
 )
 
-var errACPAuthRequired = errors.New("acp authentication required")
+var (
+	errACPAuthRequired = errors.New("acp authentication required")
+
+	// Timeouts for ACP handshake/setup calls so a wedged CLI process cannot leave
+	// a session permanently stuck in "running" state. Overridable in unit tests.
+	agyACPInitTimeout   = 30 * time.Second
+	agyACPOpenTimeout   = 90 * time.Second
+	agyACPConfigTimeout = 15 * time.Second
+	agyACPWaitDelay     = 3 * time.Second
+)
 
 func (r *SessionRunner) runAgyDriver(ctx context.Context, ds *driverSession) {
 	resolvedBin, err := resolveProviderBin("agy")
@@ -71,6 +81,8 @@ func runAgyACP(ctx context.Context, ds *driverSession, resolvedBin string) error
 	cmd.Dir = ds.workDir
 	cmd.Env = SanitizedEnv(ds.workDir)
 	hideSubprocessWindow(cmd)
+	configureSubprocessGroup(cmd)
+	cmd.WaitDelay = agyACPWaitDelay
 
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -80,36 +92,22 @@ func runAgyACP(ctx context.Context, ds *driverSession, resolvedBin string) error
 	if err != nil {
 		return err
 	}
-	stderr, err := cmd.StderrPipe()
-	if err != nil {
-		return err
-	}
+	stderrWriter := newLineCallbackWriter(func(line string) {
+		if trimmed := strings.TrimSpace(line); trimmed != "" {
+			ds.appendStderrSample(trimmed)
+		}
+	})
+	cmd.Stderr = stderrWriter
 
 	if err := cmd.Start(); err != nil {
 		return err
 	}
 
-	var stderrWG sync.WaitGroup
-	stderrWG.Add(1)
-	go func() {
-		defer stderrWG.Done()
-		sc := bufio.NewScanner(stderr)
-		sc.Buffer(make([]byte, 0, 32*1024), 512*1024)
-		for sc.Scan() {
-			line := strings.TrimSpace(sc.Text())
-			if line != "" {
-				ds.appendStderrSample(line)
-			}
-		}
-	}()
-
 	runErr := runAgyACPOnIO(ctx, ds, stdout, stdin, cmd.Env)
 	_ = stdin.Close()
-	if cmd.Process != nil {
-		_ = cmd.Process.Kill()
-	}
-	stderrWG.Wait()
+	_ = killSubprocessTree(cmd)
 	_ = cmd.Wait()
+	stderrWriter.Flush()
 	return runErr
 }
 
@@ -139,12 +137,15 @@ func runAgyACPOnIO(ctx context.Context, ds *driverSession, r io.Reader, w io.Wri
 		handleAgyACPUpdate(ds, params)
 	}
 
+	reqCtx, reqCancel := context.WithCancel(ctx)
+	defer reqCancel()
+
 	handleRequest := func(_ context.Context, method string, params json.RawMessage) (any, *rpcError) {
 		switch method {
 		case "session/request_permission":
-			return handleAgyACPPermission(ctx, ds, params), nil
+			return handleAgyACPPermission(reqCtx, ds, params), nil
 		case "elicitation/create":
-			return handleAgyACPElicitation(ctx, ds, params), nil
+			return handleAgyACPElicitation(reqCtx, ds, params), nil
 		default:
 			return nil, &rpcError{Code: -32601, Message: "unsupported client method: " + method}
 		}
@@ -159,7 +160,8 @@ func runAgyACPOnIO(ctx context.Context, ds *driverSession, r io.Reader, w io.Wri
 			ID string `json:"id"`
 		} `json:"authMethods"`
 	}
-	if err := conn.Call(ctx, "initialize", map[string]any{
+	initCtx, initCancel := context.WithTimeout(ctx, agyACPInitTimeout)
+	initErr := conn.Call(initCtx, "initialize", map[string]any{
 		"protocolVersion": 1,
 		"clientCapabilities": map[string]any{
 			"elicitation": map[string]any{
@@ -170,16 +172,20 @@ func runAgyACPOnIO(ctx context.Context, ds *driverSession, r io.Reader, w io.Wri
 			"name":    "vibe-planet",
 			"version": "1.0.0",
 		},
-	}, &initRes); err != nil {
-		return fmt.Errorf("acp initialize: %w", err)
+	}, &initRes)
+	initCancel()
+	if initErr != nil {
+		return fmt.Errorf("acp initialize: %w", initErr)
 	}
 
 	// 2. Open or resume ACP session
 	openSession := func() (acpSessionResult, error) {
+		openCtx, openCancel := context.WithTimeout(ctx, agyACPOpenTimeout)
+		defer openCancel()
 		var res acpSessionResult
 		extID := sanitizeExternalSessionID(ds.params.ExternalSessionID)
 		if extID != "" {
-			if err := conn.Call(ctx, "session/resume", map[string]any{
+			if err := conn.Call(openCtx, "session/resume", map[string]any{
 				"sessionId":  extID,
 				"cwd":        ds.workDir,
 				"mcpServers": []any{},
@@ -191,7 +197,7 @@ func runAgyACPOnIO(ctx context.Context, ds *driverSession, r io.Reader, w io.Wri
 			} else if isACPAuthError(err) {
 				return res, err
 			}
-			if err := conn.Call(ctx, "session/load", map[string]any{
+			if err := conn.Call(openCtx, "session/load", map[string]any{
 				"sessionId":  extID,
 				"cwd":        ds.workDir,
 				"mcpServers": []any{},
@@ -204,7 +210,7 @@ func runAgyACPOnIO(ctx context.Context, ds *driverSession, r io.Reader, w io.Wri
 				return res, err
 			}
 		}
-		err := conn.Call(ctx, "session/new", map[string]any{
+		err := conn.Call(openCtx, "session/new", map[string]any{
 			"cwd":        ds.workDir,
 			"mcpServers": []any{},
 		}, &res)
@@ -215,7 +221,10 @@ func runAgyACPOnIO(ctx context.Context, ds *driverSession, r io.Reader, w io.Wri
 	if err != nil && isACPAuthError(err) {
 		methodID := pickACPAuthMethod(env, initRes.AuthMethods)
 		if methodID != "" {
-			if authErr := conn.Call(ctx, "authenticate", map[string]any{"methodId": methodID}, nil); authErr == nil {
+			authCtx, authCancel := context.WithTimeout(ctx, agyACPInitTimeout)
+			authErr := conn.Call(authCtx, "authenticate", map[string]any{"methodId": methodID}, nil)
+			authCancel()
+			if authErr == nil {
 				sessRes, err = openSession()
 			} else {
 				return errACPAuthRequired
@@ -239,12 +248,17 @@ func runAgyACPOnIO(ctx context.Context, ds *driverSession, r io.Reader, w io.Wri
 		ds.emitExternalSessionID(sessionID)
 	}
 
-	// 3. Apply permission mode, model, and reasoning effort (best-effort)
+	// 3. Apply permission mode, model, and reasoning effort (best-effort with bounded timeouts)
+	callConfig := func(method string, params map[string]any) error {
+		cfgCtx, cfgCancel := context.WithTimeout(ctx, agyACPConfigTimeout)
+		defer cfgCancel()
+		return conn.Call(cfgCtx, method, params, nil)
+	}
 	if modeID := mapAgyACPMode(ds.params.PermissionMode, sessRes.Modes); modeID != "" && sessionID != "" {
-		_ = conn.Call(ctx, "session/set_mode", map[string]any{
+		_ = callConfig("session/set_mode", map[string]any{
 			"sessionId": sessionID,
 			"modeId":    modeID,
-		}, nil)
+		})
 	}
 	modelID := sanitizeModelName(ds.params.Model)
 	effort := sanitizeReasoningEffort(ds.params.ReasoningEffort)
@@ -257,33 +271,33 @@ func runAgyACPOnIO(ctx context.Context, ds *driverSession, r io.Reader, w io.Wri
 	if sessionID != "" {
 		modelSetViaConfig := false
 		if modelID != "" {
-			if err := conn.Call(ctx, "session/set_config_option", map[string]any{
+			if err := callConfig("session/set_config_option", map[string]any{
 				"sessionId": sessionID,
 				"configId":  "model",
 				"value":     modelID,
-			}, nil); err == nil {
+			}); err == nil {
 				modelSetViaConfig = true
 			} else {
 				fallbackModel := modelID
 				if effort != "" {
 					fallbackModel = modelID + "-" + effort
 				}
-				_ = conn.Call(ctx, "session/set_model", map[string]any{
+				_ = callConfig("session/set_model", map[string]any{
 					"sessionId": sessionID,
 					"modelId":   fallbackModel,
-				}, nil)
+				})
 			}
 		}
 		if effort != "" {
-			if err := conn.Call(ctx, "session/set_config_option", map[string]any{
+			if err := callConfig("session/set_config_option", map[string]any{
 				"sessionId": sessionID,
 				"configId":  "thought_level",
 				"value":     effort,
-			}, nil); err != nil && !modelSetViaConfig && modelID != "" {
-				_ = conn.Call(ctx, "session/set_model", map[string]any{
+			}); err != nil && !modelSetViaConfig && modelID != "" {
+				_ = callConfig("session/set_model", map[string]any{
 					"sessionId": sessionID,
 					"modelId":   modelID + "-" + effort,
-				}, nil)
+				})
 			}
 		}
 	}
@@ -802,42 +816,28 @@ func runAgyStreamJSON(ctx context.Context, ds *driverSession, resolvedBin string
 	cmd.Dir = ds.workDir
 	cmd.Env = SanitizedEnv(ds.workDir)
 	hideSubprocessWindow(cmd)
+	configureSubprocessGroup(cmd)
+	cmd.WaitDelay = agyACPWaitDelay
 
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		ds.emitStderr("failed", err.Error())
 		return
 	}
-	stderr, err := cmd.StderrPipe()
-	if err != nil {
-		ds.emitStderr("failed", err.Error())
-		return
-	}
+	stderrWriter := newLineCallbackWriter(func(line string) {
+		if strings.TrimSpace(line) != "" {
+			ds.emitStderr("", line)
+		}
+	})
+	cmd.Stderr = stderrWriter
 	if err := cmd.Start(); err != nil {
 		ds.emitStderr("failed", err.Error())
 		return
 	}
 
-	var wg sync.WaitGroup
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
-		parseAgyStreamJSONReader(ds, stdout)
-	}()
-	go func() {
-		defer wg.Done()
-		sc := bufio.NewScanner(stderr)
-		sc.Buffer(make([]byte, 0, 32*1024), 512*1024)
-		for sc.Scan() {
-			line := sc.Text()
-			if strings.TrimSpace(line) != "" {
-				ds.emitStderr("", line)
-			}
-		}
-	}()
-	wg.Wait()
-
+	parseAgyStreamJSONReader(ds, stdout)
 	waitErr := cmd.Wait()
+	stderrWriter.Flush()
 	if ctx.Err() != nil {
 		ds.emitSystem("cancelled", "Session cancelled by user.", nil)
 		return

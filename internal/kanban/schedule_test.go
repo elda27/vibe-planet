@@ -287,3 +287,24 @@ func TestDefaultVulnScanPromptsEnforceStrictWorkspaceScope(t *testing.T) {
 		}
 	}
 }
+
+func TestDefaultSchedulePromptsIncludeDoneClosureGuidance(t *testing.T) {
+	for _, profile := range []string{"infra_ops", "incident_triage", "dev_flow", "general"} {
+		schedules := DefaultWorkspaceSchedules(profile, true)
+		checked := 0
+		for _, sc := range schedules {
+			if sc.Category != "status_monitor" && sc.Category != "vulnerability" {
+				continue
+			}
+			checked++
+			for _, want := range []string{`"done"`, "完了条件", "別タスク"} {
+				if !strings.Contains(sc.Prompt, want) {
+					t.Errorf("profile %q schedule %q prompt should contain %q, got:\n%s", profile, sc.ID, want, sc.Prompt)
+				}
+			}
+		}
+		if checked == 0 {
+			t.Errorf("expected schedules checked for profile %q", profile)
+		}
+	}
+}

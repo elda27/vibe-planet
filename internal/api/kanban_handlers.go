@@ -215,6 +215,13 @@ func (s *Server) validateTaskReferences(ctx context.Context, userID string, req 
 		if _, err := s.resources.GetAgent(ctx, userID, req.TargetAgentID); err != nil {
 			return "agent not found"
 		}
+		if req.ProjectID != "" {
+			if proj, err := s.resources.GetProject(ctx, userID, req.ProjectID); err == nil {
+				if projAgentID := strings.TrimSpace(proj.AgentID); projAgentID != "" && projAgentID != req.TargetAgentID {
+					return fmt.Sprintf("target_agent_id %s conflicts with project %q assigned agent %s", req.TargetAgentID, proj.Name, projAgentID)
+				}
+			}
+		}
 	}
 	if req.ActiveWorkspaceID != "" && (existing == nil || req.ActiveWorkspaceID != existing.ActiveWorkspaceID) {
 		if _, err := s.resources.GetWorkspace(ctx, userID, req.ActiveWorkspaceID); err != nil {
@@ -521,7 +528,14 @@ func (s *Server) handleStartTaskAttempt(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	agentID := firstNonEmpty(req.AgentID, task.TargetAgentID, proj.AgentID)
+	agentID := strings.TrimSpace(req.AgentID)
+	if agentID == "" {
+		if projAgentID := strings.TrimSpace(proj.AgentID); projAgentID != "" {
+			agentID = projAgentID
+		} else {
+			agentID = strings.TrimSpace(task.TargetAgentID)
+		}
+	}
 	provider := firstNonEmpty(req.Provider, task.TargetProvider, proj.DefaultProvider, "shell")
 	branch := strings.TrimSpace(req.Branch)
 	if branch == "" {
@@ -543,7 +557,21 @@ func (s *Server) handleStartTaskAttempt(w http.ResponseWriter, r *http.Request) 
 		}
 	}
 
-	sess, err := s.startCodingSession(r.Context(), p.User.ID, ws, task.ID, provider, req.Model, hub.NormalizeEffortValue(req.ReasoningEffort), task.Title, prompt, req.RequirePermission)
+	effectivePrompt := buildTaskAttemptEffectivePrompt(task, provider, prompt)
+	sess, err := s.startAgentSessionEx(r.Context(), p.User.ID, agentSessionStartOpts{
+		WorkspaceID:       ws.ID,
+		ProjectID:         ws.ProjectID,
+		AgentID:           ws.AgentID,
+		WorkDir:           ws.WorktreePath,
+		TaskID:            task.ID,
+		Provider:          provider,
+		Model:             req.Model,
+		ReasoningEffort:   hub.NormalizeEffortValue(req.ReasoningEffort),
+		Title:             task.Title,
+		DisplayPrompt:     prompt,
+		EffectivePrompt:   effectivePrompt,
+		RequirePermission: req.RequirePermission,
+	})
 	if err != nil {
 		task.Status = "needs_attention"
 		task.AgentStatus = "failed"

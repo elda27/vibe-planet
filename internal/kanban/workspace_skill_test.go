@@ -184,6 +184,11 @@ func TestRenderWorkspaceSkillIncludesWorkspaceIdentityLabelsAndRules(t *testing.
 		"更新前に必ず review:pre-update で人の承認を得ること。",
 		"本番クラスターへの破壊的変更は必ずメンテ窓内で実施すること。",
 		"update_task",
+		`status: "done"`,
+		"outcome:fixed",
+		"完了条件",
+		"completion_criteria",
+		"route:followup",
 	}
 	for _, needle := range mustContain {
 		if !strings.Contains(rendered.Content, needle) {

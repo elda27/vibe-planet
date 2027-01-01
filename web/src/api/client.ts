@@ -378,6 +378,7 @@ export interface TaskDecisionQuestion {
 
 export interface TaskDecisionBrief {
   summary?: string;
+  completion_criteria?: string[];
   side_effects?: string;
   backup_plan?: string;
   proposed_action?: string;

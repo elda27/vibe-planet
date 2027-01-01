@@ -28,15 +28,16 @@ type TaskDecisionQuestion struct {
 }
 
 type TaskDecisionBrief struct {
-	Summary         string                 `json:"summary,omitempty"`
-	SideEffects     string                 `json:"side_effects,omitempty"`
-	BackupPlan      string                 `json:"backup_plan,omitempty"`
-	ProposedAction  string                 `json:"proposed_action,omitempty"`
-	StopReason      string                 `json:"stop_reason,omitempty"`
-	DetectedEnv     string                 `json:"detected_env,omitempty"` // "prod" | "staging" | "dev" | "unknown" (from code analysis only)
-	EnvEvidence     string                 `json:"env_evidence,omitempty"` // code/config path or rationale for DetectedEnv
-	ChecksCompleted []string               `json:"checks_completed,omitempty"`
-	Questions       []TaskDecisionQuestion `json:"questions,omitempty"`
+	Summary            string                 `json:"summary,omitempty"`
+	CompletionCriteria []string               `json:"completion_criteria,omitempty"`
+	SideEffects        string                 `json:"side_effects,omitempty"`
+	BackupPlan         string                 `json:"backup_plan,omitempty"`
+	ProposedAction     string                 `json:"proposed_action,omitempty"`
+	StopReason         string                 `json:"stop_reason,omitempty"`
+	DetectedEnv        string                 `json:"detected_env,omitempty"` // "prod" | "staging" | "dev" | "unknown" (from code analysis only)
+	EnvEvidence        string                 `json:"env_evidence,omitempty"` // code/config path or rationale for DetectedEnv
+	ChecksCompleted    []string               `json:"checks_completed,omitempty"`
+	Questions          []TaskDecisionQuestion `json:"questions,omitempty"`
 }
 
 type Task struct {

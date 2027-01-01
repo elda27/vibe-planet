@@ -273,6 +273,19 @@ func (r *SessionRunner) Stop(sessionID string) bool {
 	return ok
 }
 
+func (r *SessionRunner) ActiveSessionIDs() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(r.runs) == 0 {
+		return nil
+	}
+	ids := make([]string, 0, len(r.runs))
+	for id := range r.runs {
+		ids = append(ids, id)
+	}
+	return ids
+}
+
 func (r *SessionRunner) StopAll() {
 	r.mu.Lock()
 	for _, ar := range r.runs {

@@ -593,3 +593,59 @@ func TestHookRunLifecycleFollowsSessionStatus(t *testing.T) {
 		t.Fatalf("expected synchronous update_task hook run to succeed immediately, got %+v", runs[0])
 	}
 }
+
+func TestBuildHookSessionStartOptsSetsKanbanHookRole(t *testing.T) {
+	ws := store.Workspace{
+		ID:           "ws-hook-1",
+		ProjectID:    "proj-1",
+		AgentID:      "agent-1",
+		WorktreePath: "/repo/worktrees/review-1",
+	}
+	task := store.Task{
+		ID:    "task-42",
+		Title: "Fix auth redirect",
+	}
+	hook := store.KanbanColumnHook{
+		ID:                "hook-rev",
+		Name:              "Auto Review",
+		Action:            "launch_review",
+		Model:             "claude-sonnet-4",
+		ReasoningEffort:   "HIGH",
+		RequirePermission: true,
+	}
+
+	opts := buildHookSessionStartOpts(ws, task, hook, "claude", "[Auto Review] Fix auth redirect", "Please review")
+	if opts.SessionRole != "kanban_hook" {
+		t.Fatalf("expected SessionRole=kanban_hook, got %q", opts.SessionRole)
+	}
+	if opts.WorkspaceID != ws.ID || opts.ProjectID != ws.ProjectID || opts.AgentID != ws.AgentID || opts.WorkDir != ws.WorktreePath {
+		t.Fatalf("unexpected workspace binding in opts: %+v", opts)
+	}
+	if opts.TaskID != task.ID || opts.Provider != "claude" || opts.Model != "claude-sonnet-4" || opts.ReasoningEffort != "high" || !opts.RequirePermission {
+		t.Fatalf("unexpected task/provider fields in opts: %+v", opts)
+	}
+	if opts.Title != "[Auto Review] Fix auth redirect" || opts.DisplayPrompt != "Please review" || opts.EffectivePrompt != "Please review" {
+		t.Fatalf("unexpected title/prompt in opts: %+v", opts)
+	}
+}
+
+func TestRenderHookPromptIncludesCompletionStatusGuidance(t *testing.T) {
+	task := store.Task{ID: "task-hook-1", Title: "Fix flaky test", Description: "Stabilize CI test"}
+	proj := store.Project{ID: "proj-1", Name: "vibe-planet", RepoPath: "/repo/vibe-planet"}
+	ws := store.KanbanWorkspace{ID: "kw-1", Name: "Dev"}
+	col := store.KanbanColumnConfig{ID: "in_progress", Label: "作業中"}
+
+	agentPrompt := renderHookPrompt("", task, proj, ws, col, "launch_agent")
+	for _, want := range []string{"task-hook-1", `"done"`, "in_review", "完了条件", "別タスク"} {
+		if !strings.Contains(agentPrompt, want) {
+			t.Fatalf("expected default launch_agent hook prompt to contain %q, got:\n%s", want, agentPrompt)
+		}
+	}
+
+	reviewPrompt := renderHookPrompt("", task, proj, ws, col, "launch_review")
+	for _, want := range []string{"task-hook-1", `"done"`, "in_review", "完了条件", "別タスク"} {
+		if !strings.Contains(reviewPrompt, want) {
+			t.Fatalf("expected default launch_review hook prompt to contain %q, got:\n%s", want, reviewPrompt)
+		}
+	}
+}
