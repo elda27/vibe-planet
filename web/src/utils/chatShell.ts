@@ -80,12 +80,14 @@ export function resolveManagedSessionShellTarget({
   agent,
   projects,
   projectMap,
+  blockedReason,
 }: {
   session: AgentSession | null;
   workspace: Workspace | null;
   agent: Agent | null;
   projects: Project[];
   projectMap: Map<string, Project>;
+  blockedReason?: string | null;
 }): ChatShellTarget | null {
   if (!session) return null;
   const workDir = normalizeShellWorkDir(resolveEffectiveWorkDir(workspace?.worktree_path, session.work_dir));
@@ -100,6 +102,7 @@ export function resolveManagedSessionShellTarget({
   const projectName = resolved.isRegistered ? resolved.projectName : undefined;
   const branch = workspace?.branch || undefined;
   const avail = resolveAgentAvailability(agent);
+  const effectiveBlockedReason = (blockedReason || '').trim() || undefined;
   const isWorktree = Boolean(
     workspace || (workDir && (workDir.includes('/worktrees/') || workDir.includes('/.worktrees/')))
   );
@@ -119,8 +122,8 @@ export function resolveManagedSessionShellTarget({
     subtitle: workDir || agent?.allowed_roots?.[0] || agent?.name || '',
     branch,
     isWorktree,
-    agentOnline: avail.online,
-    disabledReason: avail.reason,
+    agentOnline: avail.online && !effectiveBlockedReason,
+    disabledReason: effectiveBlockedReason || avail.reason,
   };
 }
 
@@ -187,6 +190,7 @@ export function resolveNewChatShellTarget({
   worktreeAction,
   selectedExistingWorktreePath,
   repoWorktreesData,
+  blockedReason,
 }: {
   agent: Agent | null;
   selectedProject: Project | null;
@@ -195,6 +199,7 @@ export function resolveNewChatShellTarget({
   worktreeAction: 'create' | 'existing';
   selectedExistingWorktreePath: string;
   repoWorktreesData: GitWorktreeListResult | null;
+  blockedReason?: string | null;
 }): ChatShellTarget | null {
   if (!agent) return null;
   const useExistingWorktree =
@@ -213,6 +218,11 @@ export function resolveNewChatShellTarget({
   );
   const branch = matchedWorktree?.branch || undefined;
   const avail = resolveAgentAvailability(agent);
+  const mismatchReason =
+    selectedProject?.agent_id && selectedProject.agent_id !== agent.id
+      ? `プロジェクト「${selectedProject.name}」は別のマシンに割り当てられているため ${agent.name} では開けません`
+      : undefined;
+  const effectiveBlockedReason = (blockedReason || '').trim() || mismatchReason;
   const isWorktree = Boolean(
     (matchedWorktree && !matchedWorktree.is_main) ||
       (effectiveWorkDir &&
@@ -233,8 +243,8 @@ export function resolveNewChatShellTarget({
     subtitle: effectiveWorkDir || agent.allowed_roots?.[0] || agent.hostname || agent.name,
     branch,
     isWorktree,
-    agentOnline: avail.online,
-    disabledReason: avail.reason,
+    agentOnline: avail.online && !effectiveBlockedReason,
+    disabledReason: effectiveBlockedReason || avail.reason,
   };
 }
 

@@ -297,4 +297,27 @@ func TestResolveProvisionAgentID(t *testing.T) {
 	if gotScratch != "ag-other" {
 		t.Fatalf("expected ag-other (skipping revoked), got %q", gotScratch)
 	}
+
+	// 5. Explicit agent fails when local-only RepoPath (no RepoURL) does not exist on that machine
+	if got, err := resolveProvisionAgentID(
+		store.Project{Name: "k8s-admin", RepoPath: "/home/dev/workspace/k8s-admin"},
+		"ag-other",
+		agents,
+		isOnline,
+		dirExists,
+	); err == nil {
+		t.Fatalf("expected error when explicit agent lacks local RepoPath without RepoURL, got %q", got)
+	}
+
+	// 6. Explicit agent with RepoURL fallback still succeeds even if RepoPath is not yet cloned
+	gotClone, err := resolveProvisionAgentID(
+		store.Project{Name: "k8s-admin", RepoPath: "/home/dev/workspace/k8s-admin", RepoURL: "https://github.com/org/k8s-admin.git"},
+		"ag-other",
+		agents,
+		isOnline,
+		dirExists,
+	)
+	if err != nil || gotClone != "ag-other" {
+		t.Fatalf("expected explicit agent with RepoURL fallback to succeed, got agent=%q err=%v", gotClone, err)
+	}
 }

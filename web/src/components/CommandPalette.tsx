@@ -1,5 +1,7 @@
 import { useEffect, useState } from 'react';
 import {
+  Bot,
+  CalendarClock,
   Command,
   Cpu,
   FolderGit2,
@@ -23,6 +25,12 @@ import {
   isLocalSessionUnread,
   isManagedSessionUnread,
 } from '../utils/unreadConversations';
+import {
+  collectAutomatedExternalKeys,
+  getAutomatedOriginMeta,
+  isAutomatedSession,
+  makeSessionExtKey,
+} from '../utils/conversationOrigin';
 
 interface Props {
   open: boolean;
@@ -75,11 +83,24 @@ export function CommandPalette({
     { id: 'settings:system', label: 'Settings: System & Post-Quantum PKI Info', icon: Server },
   ].filter((n) => !q || n.label.toLowerCase().includes(q));
 
+  const automatedExtKeys = collectAutomatedExternalKeys(sessions);
+
   const matchedSessions = sessions
-    .filter((s) => !q || (s.title || s.prompt).toLowerCase().includes(q) || s.provider.toLowerCase().includes(q))
+    .filter((s) => (q ? true : !isAutomatedSession(s)))
+    .filter(
+      (s) =>
+        !q ||
+        (s.title || s.prompt).toLowerCase().includes(q) ||
+        s.provider.toLowerCase().includes(q) ||
+        (getAutomatedOriginMeta(s)?.badgeLabel || '').toLowerCase().includes(q)
+    )
     .slice(0, 4);
 
   const matchedLocal = localSessions
+    .filter((s) => {
+      const ek = makeSessionExtKey(s.agent_id, s.external_session_id);
+      return q ? true : !(ek && automatedExtKeys.has(ek));
+    })
     .filter(
       (s) =>
         !q ||
@@ -143,6 +164,13 @@ export function CommandPalette({
               <div className="px-2 py-1 text-[10px] uppercase tracking-wider text-slate-500">Conversations</div>
               {matchedSessions.map((s) => {
                 const unread = isManagedSessionUnread(unreadConversations, s);
+                const autoMeta = getAutomatedOriginMeta(s);
+                const AutoIcon =
+                  autoMeta?.kind === 'schedule'
+                    ? CalendarClock
+                    : autoMeta?.kind === 'hook'
+                      ? Zap
+                      : Bot;
                 return (
                   <button
                     key={s.id}
@@ -153,12 +181,21 @@ export function CommandPalette({
                     className="w-full flex items-center justify-between px-3 py-2 rounded-lg text-sm text-slate-200 hover:bg-indigo-600/25"
                   >
                     <span className="truncate inline-flex items-center gap-2">
-                      <MessageSquare className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
+                      {autoMeta ? (
+                        <AutoIcon className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                      ) : (
+                        <MessageSquare className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
+                      )}
                       <span className={`truncate ${unread ? 'font-semibold text-white' : ''}`}>
                         {s.title || s.prompt}
                       </span>
                     </span>
                     <span className="inline-flex items-center gap-1.5 ml-2 shrink-0">
+                      {autoMeta && (
+                        <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-500/15 border border-amber-500/35 text-amber-300">
+                          {autoMeta.badgeLabel}
+                        </span>
+                      )}
                       {unread && (
                         <span
                           className="w-2 h-2 rounded-full bg-sky-400"

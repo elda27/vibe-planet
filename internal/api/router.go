@@ -68,6 +68,8 @@ type Server struct {
 	scheduleRuns          scheduleRunStore
 	scheduleLauncher      scheduleSessionLauncher
 	workspaceChatLauncher workspaceChatLauncherFn
+	isAgentOnlineFn       func(userID, agentID string) bool
+	dirExistsFn           func(userID, agentID, dir string) bool
 	rpc                   agentRPCCaller
 	auth             *auth.Service
 	ca                *vpcrypto.CA

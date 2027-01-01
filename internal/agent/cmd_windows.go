@@ -22,3 +22,14 @@ func hideSubprocessWindow(cmd *exec.Cmd) {
 	cmd.SysProcAttr.HideWindow = true
 	cmd.SysProcAttr.CreationFlags |= windows.CREATE_NO_WINDOW
 }
+
+func configureSubprocessGroup(cmd *exec.Cmd) {
+	hideSubprocessWindow(cmd)
+}
+
+func killSubprocessTree(cmd *exec.Cmd) error {
+	if cmd == nil || cmd.Process == nil {
+		return nil
+	}
+	return cmd.Process.Kill()
+}

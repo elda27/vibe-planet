@@ -103,7 +103,7 @@ func DefaultPlaybooksForProfile(profile string) []store.KanbanPlaybook {
 				Name:        "動作確認・完了",
 				Description: "適用後の動作確認を行い、問題なければ完了へ進めます",
 				Phase:       "verifying",
-				Prompt:      "更新後の動作確認・ヘルスチェックを実施し、問題なければ outcome:fixed で完了してください。",
+				Prompt:      "更新後の動作確認・ヘルスチェックを実施し、タスクの完了条件 (completion_criteria) を満たしていれば outcome:fixed で status=\"done\" に完了してください。スコープ外の残件があれば parent_task_id と route:followup を付けて別タスクで起票してください。",
 				RequiredChecks: []string{
 					"動作確認・ヘルスチェック合格",
 				},
@@ -215,7 +215,7 @@ func DefaultPlaybooksForProfile(profile string) []store.KanbanPlaybook {
 				Name:        "動作確認・クローズ",
 				Description: "疎通・監視メトリクスを確認して完了します",
 				Phase:       "verifying",
-				Prompt:      "適用後の動作確認・監視アラート異常なしを確認し、完了してください。",
+				Prompt:      "適用後の動作確認・監視アラート異常なしを確認し、完了条件 (completion_criteria) を満たしていれば status=\"done\" で完了してください。後続の残件があれば parent_task_id と route:followup を付けて別タスクで起票してください。",
 				RequiredChecks: []string{
 					"適用後ヘルスチェック合格",
 				},

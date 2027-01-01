@@ -1,4 +1,4 @@
-import { DiscoveredProject, Project } from '../api/client';
+import { Agent, DiscoveredProject, Project, apiFetch } from '../api/client';
 import { sortProjectsByUsage } from './projectUsage';
 
 export interface ProjectProviderOption {
@@ -333,6 +333,43 @@ export function isProjectCompatibleWithAgent(project: Project, agentId?: string)
   return !project.agent_id || project.agent_id === agentId;
 }
 
+export function isPathWithinAllowedRoots(rawPath?: string, allowedRoots?: string[]): boolean {
+  const path = (rawPath || '').trim().replace(/\\/g, '/').replace(/\/+$/, '');
+  if (!path || !allowedRoots || allowedRoots.length === 0) return false;
+  const isWinPath = /^[a-zA-Z]:/.test(path);
+  const normPath = isWinPath ? path.toLowerCase() : path;
+  for (const rawRoot of allowedRoots) {
+    const root = (rawRoot || '').trim().replace(/\\/g, '/').replace(/\/+$/, '');
+    if (!root) continue;
+    const normRoot = isWinPath ? root.toLowerCase() : root;
+    if (normRoot === '/') {
+      if (normPath.startsWith('/')) return true;
+      continue;
+    }
+    if (normPath === normRoot || normPath.startsWith(`${normRoot}/`)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function resolveShellAgentForProject(project: Project, agents: Agent[]): Agent | null {
+  const onlineAgents = agents.filter((a) => a.status === 'online');
+  if (project.agent_id) {
+    return onlineAgents.find((a) => a.id === project.agent_id) || null;
+  }
+  const repoPath = (project.repo_path || '').trim();
+  if (repoPath) {
+    const matched = onlineAgents.find((a) => isPathWithinAllowedRoots(repoPath, a.allowed_roots));
+    if (matched) return matched;
+    const anyHasRoots = onlineAgents.some((a) => Array.isArray(a.allowed_roots) && a.allowed_roots.length > 0);
+    if (anyHasRoots) {
+      return null;
+    }
+  }
+  return onlineAgents[0] || null;
+}
+
 export function filterProjectsForAgent(projects: Project[], agentId?: string): Project[] {
   if (!agentId) return projects;
   return projects.filter((p) => isProjectCompatibleWithAgent(p, agentId));
@@ -354,4 +391,82 @@ export function isKanbanWorkspaceCompatibleWithAgent(
     return resolvedProjects.some((p) => p.agent_id === agentId);
   }
   return resolvedProjects.some((p) => isProjectCompatibleWithAgent(p, agentId));
+}
+
+const DEFINITIVE_DIR_MISSING_RE =
+  /forbidden|outside|allowed_roots|does not exist|no such file|not a directory|cannot find the (file|path)|access is denied|permission denied/i;
+
+export function isDefinitiveDirMissingError(err: unknown): boolean {
+  const msg = String((err as { message?: unknown })?.message || err || '').trim();
+  return DEFINITIVE_DIR_MISSING_RE.test(msg);
+}
+
+export function isManagedWorktreePath(rawPath?: string): boolean {
+  const norm = (rawPath || '').trim().replace(/\\/g, '/');
+  return norm.includes('/.vibe-planet/worktrees/') || norm.includes('/.vibe-planet/repos/');
+}
+
+export function isAbsoluteFilePath(rawPath?: string): boolean {
+  const p = (rawPath || '').trim();
+  return p.startsWith('/') || /^[a-zA-Z]:[\\/]/.test(p);
+}
+
+export function getOfflineAllowedRootsMismatchReason(
+  agent: Agent | null | undefined,
+  rawPath?: string
+): string | null {
+  const dir = (rawPath || '').trim();
+  if (!agent || !dir || agent.status === 'online') return null;
+  if (!isAbsoluteFilePath(dir) || isManagedWorktreePath(dir)) return null;
+  if (!Array.isArray(agent.allowed_roots) || agent.allowed_roots.length === 0) return null;
+  if (isPathWithinAllowedRoots(dir, agent.allowed_roots)) return null;
+  return `選択中のマシン（${agent.name}）の許可ディレクトリ外のため、ディレクトリ「${dir}」はこのマシンでは開けません。`;
+}
+
+export interface AgentDirProbeResult {
+  status: 'exists' | 'missing' | 'unknown';
+  errorMessage?: string;
+}
+
+export async function probeAgentDirectoryExists(
+  agentId: string,
+  dirPath: string
+): Promise<AgentDirProbeResult> {
+  try {
+    const res = await apiFetch<{ exists?: boolean }>(
+      `/api/v1/agents/${encodeURIComponent(agentId)}/fs/list?path=${encodeURIComponent(dirPath)}`
+    );
+    if (res && res.exists === false) {
+      return { status: 'missing' };
+    }
+    return { status: 'exists' };
+  } catch (err: unknown) {
+    const msg = String((err as { message?: unknown })?.message || '').trim();
+    if (isDefinitiveDirMissingError(msg)) {
+      return { status: 'missing', errorMessage: msg };
+    }
+    return { status: 'unknown', errorMessage: msg };
+  }
+}
+
+export async function probeOnlineAgentsForDir(
+  onlineAgents: Agent[],
+  dirPath: string
+): Promise<{ status: 'exists' | 'missing' | 'unknown'; agent?: Agent }> {
+  if (onlineAgents.length === 0) return { status: 'unknown' };
+  const prioritized = [
+    ...onlineAgents.filter((a) => isPathWithinAllowedRoots(dirPath, a.allowed_roots)),
+    ...onlineAgents.filter((a) => !isPathWithinAllowedRoots(dirPath, a.allowed_roots)),
+  ];
+  let sawUnknown = false;
+  for (const ag of prioritized) {
+    const res = await probeAgentDirectoryExists(ag.id, dirPath);
+    if (res.status === 'exists') {
+      return { status: 'exists', agent: ag };
+    }
+    if (res.status === 'unknown') {
+      sawUnknown = true;
+    }
+  }
+  return { status: sawUnknown ? 'unknown' : 'missing' };
 }

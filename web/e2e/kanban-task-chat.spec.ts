@@ -318,6 +318,9 @@ test.describe('Kanban direct task chat without launching an attempt', () => {
     await page.getByTestId('task-chat-send-btn').click();
     await expect.poll(() => promptPayload?.prompt).toBe('何秒くらいに設定するのが妥当ですか？');
 
+    const moreBtn = page.getByTestId('task-chat-more-btn');
+    await expect(moreBtn).toBeVisible();
+    await moreBtn.click();
     const openFullBtn = page.getByTestId('task-chat-open-full-btn');
     await expect(openFullBtn).toBeVisible();
     await openFullBtn.click();
@@ -552,19 +555,28 @@ test.describe('Kanban direct task chat without launching an attempt', () => {
     expect(rollbackBox).not.toBeNull();
     expect(closeBox).not.toBeNull();
 
-    // Left edge of header actions, chat panel, and composer card align symmetrically
-    expect(Math.abs(rollbackBox!.x - historyBox!.x)).toBeLessThanOrEqual(2);
-    expect(Math.abs(composerCardBox!.x - historyBox!.x)).toBeLessThanOrEqual(2);
-    // Right edge of close button, chat panel, and composer card align symmetrically
-    const historyRight = historyBox!.x + historyBox!.width;
+    // Left edge of header actions and composer card align symmetrically
+    expect(Math.abs(rollbackBox!.x - composerCardBox!.x)).toBeLessThanOrEqual(2);
+    // Right edge of close button and composer card align symmetrically
     const composerCardRight = composerCardBox!.x + composerCardBox!.width;
     const closeRight = closeBox!.x + closeBox!.width;
-    expect(Math.abs(closeRight - historyRight)).toBeLessThanOrEqual(2);
-    expect(Math.abs(composerCardRight - historyRight)).toBeLessThanOrEqual(2);
-    // Symmetric left and right outer margins (no scrollbar-gutter leftward shift)
-    const leftMargin = historyBox!.x - drawerBox!.x;
-    const rightMargin = drawerBox!.x + drawerBox!.width - historyRight;
-    expect(Math.abs(leftMargin - rightMargin)).toBeLessThanOrEqual(2);
+    expect(Math.abs(closeRight - composerCardRight)).toBeLessThanOrEqual(2);
+
+    // Chat container spans full drawer width cleanly without a nested card border/radius
+    const historyRight = historyBox!.x + historyBox!.width;
+    expect(Math.abs(historyBox!.x - drawerBox!.x)).toBeLessThanOrEqual(2);
+    expect(Math.abs(historyRight - (drawerBox!.x + drawerBox!.width))).toBeLessThanOrEqual(2);
+    const historyStyles = await historyPanel.evaluate((el) => {
+      const s = window.getComputedStyle(el);
+      return {
+        borderLeftWidth: s.borderLeftWidth,
+        borderRightWidth: s.borderRightWidth,
+        borderRadius: s.borderRadius,
+      };
+    });
+    expect(historyStyles.borderLeftWidth).toBe('0px');
+    expect(historyStyles.borderRightWidth).toBe('0px');
+    expect(historyStyles.borderRadius).toBe('0px');
 
     // Bottom overlay composer sits flush at drawer bottom (no gap where text peeks underneath)
     expect(Math.abs(composerBox!.y + composerBox!.height - (drawerBox!.y + drawerBox!.height))).toBeLessThanOrEqual(2);
@@ -738,5 +750,260 @@ test.describe('Kanban direct task chat without launching an attempt', () => {
     await expect(page.getByTestId('task-review-summary-card')).toHaveCount(0);
     await expect(page.getByTestId('task-chat-pane')).toBeVisible();
     await expect(page.getByTestId('task-chat-pane')).toContainText('task/783e25f1');
+  });
+
+  test('shows task-dedicated chat instead of originating schedule session, starts task-only chat on send, and jumps to originating chat via 3-dot menu', async ({
+    page,
+  }) => {
+    const taskTitle = '[Security] uv 脆弱性 CVE-2026-9999 対応';
+    const originSid = 'sess-sched-origin-1';
+    const newTaskSid = 'sess-task-dedicated-1';
+    let originPromptCalled = false;
+    let createdPayload: Record<string, unknown> | null = null;
+
+    const originSession = {
+      id: originSid,
+      agent_id: 'agent-1',
+      kanban_workspace_id: 'kw-1',
+      session_role: 'workspace_schedule',
+      task_id: '',
+      work_dir: '/workspace/vibe-planet',
+      provider: 'claude',
+      title: '[Schedule] 定期セキュリティスキャン',
+      status: 'completed',
+      prompt: '依存関係の脆弱性を一括点検してください',
+      created_at: '2026-12-29T00:00:00Z',
+      updated_at: '2026-12-29T00:05:00Z',
+    };
+    const taskSessionsStore: Array<Record<string, unknown>> = [];
+    const eventsStore: Record<string, Array<Record<string, unknown>>> = {
+      [originSid]: [
+        {
+          id: 1,
+          session_id: originSid,
+          kind: 'user_prompt',
+          payload: { text: '依存関係の脆弱性を一括点検してください' },
+          created_at: '2026-12-29T00:00:01Z',
+        },
+        {
+          id: 2,
+          session_id: originSid,
+          kind: 'assistant_message',
+          payload: { text: '他のタスクのログ: nginx 更新チェック完了。uv についても別途タスク起票しました。' },
+          created_at: '2026-12-29T00:03:00Z',
+        },
+      ],
+    };
+
+    await setupBaseRoutes(page, [
+      {
+        id: 'task-from-schedule-1',
+        project_id: 'proj-1',
+        title: taskTitle,
+        description: 'Dockerfile の uv 0.5.0 に CVE-2026-9999 が検出されたためパッチ版へ更新する',
+        automation_note: '定期スキャンで自動起票されました',
+        status: 'in_review',
+        priority: 'high',
+        position: 0,
+        labels: ['kind:vuln', 'env:dev'],
+        target_provider: 'claude',
+        active_session_id: originSid,
+        agent_status: 'completed',
+        created_at: '2026-12-29T00:03:10Z',
+        updated_at: '2026-12-29T00:03:10Z',
+      },
+    ]);
+
+    await page.route('**/api/v1/tasks/*/attempts', (route) =>
+      route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ attempts: [] }) })
+    );
+    await page.route('**/api/v1/sessions**', async (route) => {
+      if (route.request().method() === 'POST') {
+        createdPayload = route.request().postDataJSON();
+        const sess = {
+          id: newTaskSid,
+          agent_id: 'agent-1',
+          task_id: String(createdPayload?.task_id || ''),
+          work_dir: '/workspace/vibe-planet',
+          provider: 'claude',
+          title: taskTitle,
+          status: 'completed',
+          prompt: String(createdPayload?.prompt || ''),
+          created_at: '2026-12-29T01:00:00Z',
+          updated_at: '2026-12-29T01:00:10Z',
+        };
+        taskSessionsStore.unshift(sess);
+        eventsStore[newTaskSid] = [
+          {
+            id: 1,
+            session_id: newTaskSid,
+            kind: 'user_prompt',
+            payload: { text: String(createdPayload?.prompt || '') },
+            created_at: '2026-12-29T01:00:01Z',
+          },
+          {
+            id: 2,
+            session_id: newTaskSid,
+            kind: 'assistant_message',
+            payload: { text: 'このタスク専用セッションで uv 0.5.x の影響範囲を確認しました。' },
+            created_at: '2026-12-29T01:00:08Z',
+          },
+        ];
+        return route.fulfill({ status: 201, contentType: 'application/json', body: JSON.stringify(sess) });
+      }
+      const url = new URL(route.request().url());
+      const taskId = url.searchParams.get('task_id') || '';
+      if (taskId) {
+        return route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({ sessions: taskSessionsStore.filter((s) => s.task_id === taskId) }),
+        });
+      }
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ sessions: [originSession, ...taskSessionsStore] }),
+      });
+    });
+    await page.route('**/api/v1/sessions/*/prompt', async (route) => {
+      if (route.request().url().includes(originSid)) {
+        originPromptCalled = true;
+      }
+      return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ ok: true }) });
+    });
+    await page.route('**/api/v1/sessions/*/events**', (route) => {
+      const url = new URL(route.request().url());
+      const match = url.pathname.match(/\/api\/v1\/sessions\/([^/]+)\/events/);
+      const sid = match?.[1] || '';
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ events: eventsStore[sid] || [] }),
+      });
+    });
+
+    await page.goto('/#kanban');
+    await page.getByText(taskTitle).first().click();
+
+    const drawer = page.getByTestId('task-detail-drawer');
+    await expect(drawer).toBeVisible();
+
+    // 1. Must NOT display the parent schedule session's unrelated conversation inside the task chat
+    await expect(drawer).not.toContainText('他のタスクのログ: nginx 更新チェック完了');
+
+    // 2. Displays the task's own context (description & automation note) inside the task chat pane
+    const contextCard = drawer.getByTestId('task-chat-context-card');
+    await expect(contextCard).toBeVisible();
+    await expect(contextCard).toContainText('CVE-2026-9999');
+    await expect(contextCard).toContainText('定期スキャンで自動起票されました');
+
+    // 3. Before starting a task chat, the 3-dot menu already offers jumping to the originating session
+    await drawer.getByTestId('task-chat-more-btn').click();
+    await expect(drawer.getByTestId('task-chat-more-menu')).toBeVisible();
+    await expect(drawer.getByTestId('task-chat-open-origin-btn')).toBeVisible();
+    await expect(drawer.getByTestId('task-chat-open-origin-btn')).toContainText('定期セキュリティスキャン');
+    // Close menu before sending message
+    await drawer.getByTestId('task-chat-more-btn').click();
+
+    // 4. Sending a message starts a NEW task-dedicated session instead of appending to the parent schedule session
+    await drawer.getByTestId('task-chat-input').fill('この脆弱性の影響範囲と修正案を教えてください');
+    await drawer.getByTestId('task-chat-send-btn').click();
+
+    await expect(drawer.getByTestId('task-session-history')).toContainText(
+      'このタスク専用セッションで uv 0.5.x の影響範囲を確認しました。'
+    );
+    expect(originPromptCalled).toBe(false);
+    expect(createdPayload).not.toBeNull();
+    expect(createdPayload!.task_id).toBe('task-from-schedule-1');
+
+    // 5. After task chat exists, 3-dot menu lets the user jump to either the task's full chat or the originating chat
+    await drawer.getByTestId('task-chat-more-btn').click();
+    await expect(drawer.getByTestId('task-chat-open-full-btn')).toBeVisible();
+    await expect(drawer.getByTestId('task-chat-open-origin-btn')).toBeVisible();
+    await drawer.getByTestId('task-chat-open-origin-btn').click();
+    await expect(page).toHaveURL(new RegExp(`#chat/s/${originSid}$`));
+  });
+
+  test('renders task chat and task description flatly without nested bordered boxes on mobile', async ({ page }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    const taskTitle = '[Security] Semaphore UI (v2.19.17) の既知脆弱性対応';
+
+    await setupBaseRoutes(page, [
+      {
+        id: 'task-flat-mobile-1',
+        project_id: 'proj-1',
+        title: taskTitle,
+        description:
+          '22_semaphore.yaml (roles/k8s-semaphore/) でデプロイ・ビルドされる Semaphore UI に既知脆弱性を検出。\n\n1. Semaphore UI: CVE-2026-149989 (Medium, CVSS 5.3)',
+        status: 'needs_attention',
+        priority: 'high',
+        position: 0,
+        labels: ['security', 'vulnerability'],
+        target_provider: 'claude',
+        agent_status: 'idle',
+        created_at: '2026-12-30T00:00:00Z',
+        updated_at: '2026-12-30T00:00:00Z',
+      },
+    ]);
+
+    await page.route('**/api/v1/tasks/*/attempts', (route) =>
+      route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ attempts: [] }) })
+    );
+    await page.route('**/api/v1/sessions**', (route) =>
+      route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ sessions: [] }) })
+    );
+
+    await page.goto('/#kanban');
+    await page.getByText(taskTitle).first().click();
+
+    const drawer = page.getByTestId('task-detail-drawer');
+    const chatContainer = drawer.getByTestId('task-chat-container');
+    const contextSection = drawer.getByTestId('task-chat-context-card');
+
+    await expect(chatContainer).toBeVisible();
+    await expect(contextSection).toBeVisible();
+
+    const drawerBox = await drawer.boundingBox();
+    const containerBox = await chatContainer.boundingBox();
+    const contextBox = await contextSection.boundingBox();
+    expect(drawerBox).not.toBeNull();
+    expect(containerBox).not.toBeNull();
+    expect(contextBox).not.toBeNull();
+
+    // Outer task chat container is full-bleed (no boxed outer card framing)
+    expect(Math.abs(containerBox!.x - drawerBox!.x)).toBeLessThanOrEqual(2);
+    expect(Math.abs(containerBox!.width - drawerBox!.width)).toBeLessThanOrEqual(2);
+    const containerStyles = await chatContainer.evaluate((el) => {
+      const s = window.getComputedStyle(el);
+      return {
+        borderTopWidth: s.borderTopWidth,
+        borderLeftWidth: s.borderLeftWidth,
+        borderRightWidth: s.borderRightWidth,
+        borderRadius: s.borderRadius,
+      };
+    });
+    expect(containerStyles.borderTopWidth).toBe('0px');
+    expect(containerStyles.borderLeftWidth).toBe('0px');
+    expect(containerStyles.borderRightWidth).toBe('0px');
+    expect(containerStyles.borderRadius).toBe('0px');
+
+    // Task description section is NOT wrapped in a nested bordered box and gets full readable mobile width
+    const contextStyles = await contextSection.evaluate((el) => {
+      const s = window.getComputedStyle(el);
+      return {
+        borderTopWidth: s.borderTopWidth,
+        borderLeftWidth: s.borderLeftWidth,
+        borderRightWidth: s.borderRightWidth,
+        borderBottomWidth: s.borderBottomWidth,
+        borderRadius: s.borderRadius,
+      };
+    });
+    expect(contextStyles.borderTopWidth).toBe('0px');
+    expect(contextStyles.borderLeftWidth).toBe('0px');
+    expect(contextStyles.borderRightWidth).toBe('0px');
+    expect(contextStyles.borderBottomWidth).toBe('0px');
+    expect(contextStyles.borderRadius).toBe('0px');
+    expect(contextBox!.width).toBeGreaterThanOrEqual(drawerBox!.width - 40);
   });
 });

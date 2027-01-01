@@ -347,6 +347,8 @@ func discoverAgyCommands(ctx context.Context, workDir string) ([]hub.ProviderCom
 	}
 	cmd.Env = SanitizedEnv(workDir)
 	hideSubprocessWindow(cmd)
+	configureSubprocessGroup(cmd)
+	cmd.WaitDelay = 2 * time.Second
 
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -363,9 +365,7 @@ func discoverAgyCommands(ctx context.Context, workDir string) ([]hub.ProviderCom
 	}
 	cmds, runErr := discoverAgyCommandsOnIO(ctx, stdout, stdin, workDir, cmd.Env)
 	_ = stdin.Close()
-	if cmd.Process != nil {
-		_ = cmd.Process.Kill()
-	}
+	_ = killSubprocessTree(cmd)
 	_ = cmd.Wait()
 	return cmds, runErr
 }

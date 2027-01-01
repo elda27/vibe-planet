@@ -223,9 +223,9 @@ func renderHookPrompt(template string, task store.Task, proj store.Project, ws s
 	if tmpl == "" {
 		switch action {
 		case "launch_review":
-			tmpl = "以下のタスクについて現在のワークツリーの差分 (git diff) をレビューし、問題点・バグ・セキュリティリスク・改善案を簡潔に報告してください。\n\nタスク: {{task.title}}\n説明:\n{{task.description}}"
+			tmpl = "以下のタスクについて現在のワークツリーの差分 (git diff) と設定された完了条件を照合してレビューし、問題点・バグ・セキュリティリスク・改善案を簡潔に報告してください。\n完了条件をすべて満たしており人の追加承認が不要であればタスク (task_id: {{task.id}}) の status を \"done\" に更新し、スコープ外の残件・追加改善があれば元タスクを抱え込まず別タスク（parent_task_id: {{task.id}}, labels: [\"route:followup\"]）として起票してください。\n完了条件が未達・人の確認や修正が必要な場合のみ status を \"in_review\"（重大な異常時は \"needs_attention\"）のまま所見を記録してください。\n\nタスクID: {{task.id}}\nタスク: {{task.title}}\n説明:\n{{task.description}}"
 		default:
-			tmpl = "Task: {{task.title}}\n\n{{task.description}}"
+			tmpl = "Task (task_id: {{task.id}}): {{task.title}}\n\n{{task.description}}\n\n最初にこのタスクの完了条件 (completion_criteria) を明確に設定（未設定の場合）してから着手してください。完了条件をすべて満たし人の追加確認が不要であれば status を \"done\" に更新し、スコープ外の残件や後続作業は別タスク（parent_task_id: {{task.id}}, labels: [\"route:followup\"]）で起票してください。人の確認・承認が必要な場合のみ \"in_review\"、異常時は \"needs_attention\" にしてください。"
 		}
 	}
 	replacer := strings.NewReplacer(
@@ -580,6 +580,24 @@ func resolveHookTargetAgentID(proj store.Project, task store.Task, hook store.Ka
 	return firstNonEmpty(hookAgentID, taskAgentID), nil
 }
 
+func buildHookSessionStartOpts(ws store.Workspace, task store.Task, hook store.KanbanColumnHook, provider, sessionTitle, prompt string) agentSessionStartOpts {
+	return agentSessionStartOpts{
+		WorkspaceID:       ws.ID,
+		ProjectID:         ws.ProjectID,
+		SessionRole:       "kanban_hook",
+		AgentID:           ws.AgentID,
+		WorkDir:           ws.WorktreePath,
+		TaskID:            task.ID,
+		Provider:          provider,
+		Model:             hook.Model,
+		ReasoningEffort:   hub.NormalizeEffortValue(hook.ReasoningEffort),
+		Title:             sessionTitle,
+		DisplayPrompt:     prompt,
+		EffectivePrompt:   prompt,
+		RequirePermission: hook.RequirePermission,
+	}
+}
+
 func (s *Server) launchTaskSessionForHook(ctx context.Context, userID string, task store.Task, proj store.Project, hook store.KanbanColumnHook, prompt string) (string, string, error) {
 	if s.store == nil {
 		return "", "", fmt.Errorf("store unavailable for hook session launch")
@@ -617,7 +635,9 @@ func (s *Server) launchTaskSessionForHook(ctx context.Context, userID string, ta
 		sessionTitle = "[" + hook.Name + "] " + task.Title
 	}
 
-	sess, err := s.startCodingSession(ctx, userID, ws, task.ID, provider, hook.Model, hub.NormalizeEffortValue(hook.ReasoningEffort), sessionTitle, prompt, hook.RequirePermission)
+	startOpts := buildHookSessionStartOpts(ws, task, hook, provider, sessionTitle, prompt)
+	startOpts.EffectivePrompt = buildTaskAttemptEffectivePrompt(task, provider, prompt)
+	sess, err := s.startAgentSessionEx(ctx, userID, startOpts)
 	if err != nil {
 		task.AgentStatus = "failed"
 		task.AutomationNote = store.SanitizeAutomationNote("Hook「" + hook.Name + "」起動に失敗: " + err.Error())

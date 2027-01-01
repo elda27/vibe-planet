@@ -54,6 +54,7 @@ import {
   formatRepoURLDisplay,
   isKanbanWorkspaceCompatibleWithAgent,
   parseImportSources,
+  resolveShellAgentForProject,
   safeExternalRepoURL,
 } from '../utils/projects';
 
@@ -258,13 +259,7 @@ export function ProjectsPage({
     setProjectCEL('');
   };
 
-  const resolveShellAgent = (p: Project): Agent | null => {
-    if (p.agent_id) {
-      const assigned = agentMap.get(p.agent_id);
-      return assigned && assigned.status === 'online' ? assigned : null;
-    }
-    return firstOnlineAgent;
-  };
+  const resolveShellAgent = (p: Project): Agent | null => resolveShellAgentForProject(p, agents);
 
   const handleCopyPath = async (p: Project) => {
     if (!p.repo_path) return;
@@ -951,7 +946,11 @@ export function ProjectsPage({
                       title={
                         shellAgent
                           ? `${shellAgent.name} でシェルを開く`
-                          : 'オンラインのエージェントがないためシェルを開けません'
+                          : p.agent_id
+                            ? '割り当て先のマシンがオフラインのためシェルを開けません'
+                            : p.repo_path
+                              ? 'このプロジェクトのパスにアクセス可能なオンラインマシンがありません'
+                              : 'オンラインのエージェントがないためシェルを開けません'
                       }
                     >
                       <Terminal className="w-3 h-3" />

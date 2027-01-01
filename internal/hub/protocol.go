@@ -12,6 +12,7 @@ const (
 	FrameRPCRequest     = "rpc_request"
 	FrameRPCResponse    = "rpc_response"
 	FrameSessionEvent   = "session_event"
+	FrameSessionSync    = "session_sync"
 	FrameTerminalOutput = "terminal_output"
 	FrameTerminalExit   = "terminal_exit"
 )
@@ -63,6 +64,10 @@ type SessionEventFrame struct {
 	Kind              string          `json:"kind"`
 	Status            string          `json:"status,omitempty"`
 	Payload           json.RawMessage `json:"payload"`
+}
+
+type SessionSyncFrame struct {
+	ActiveSessionIDs []string `json:"active_session_ids"`
 }
 
 type TerminalOutputFrame struct {
