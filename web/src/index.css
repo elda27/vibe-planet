@@ -1,5 +1,6 @@
 @import "tailwindcss";
 @import "@xterm/xterm/css/xterm.css";
+@import "katex/dist/katex.min.css";
 
 :root {
   color-scheme: dark;
@@ -135,6 +136,28 @@
   color: inherit;
   word-break: normal;
   white-space: pre;
+}
+
+/* KaTeX math rendering inside Markdown */
+.markdown-body .katex {
+  font-size: 1.05em;
+  color: #f8fafc;
+}
+.markdown-body .katex-display {
+  margin: 0.75rem 0;
+  padding: 0.35rem 0.25rem;
+  overflow-x: auto;
+  overflow-y: hidden;
+  max-width: 100%;
+}
+.markdown-body .katex-display > .katex {
+  display: inline-block;
+  min-width: min-content;
+}
+.markdown-body .katex-error {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
+  font-size: 0.85em;
+  word-break: break-word;
 }
 
 /* Syntax highlighting palette (dark slate / GitHub Dark inspired) */
