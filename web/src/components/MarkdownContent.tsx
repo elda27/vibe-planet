@@ -1,16 +1,29 @@
-import { memo, useState, isValidElement, type ReactNode } from 'react';
+import { memo, useMemo, useState, isValidElement, type ReactNode } from 'react';
 import ReactMarkdown, { type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
+import remarkMath from 'remark-math';
+import rehypeKatex from 'rehype-katex';
 import rehypeHighlight from 'rehype-highlight';
 import { Check, Copy } from 'lucide-react';
+import { preprocessLatexMarkdown } from '../utils/latexMarkdown';
 
 interface MarkdownContentProps {
   content: string;
   className?: string;
 }
 
-const REMARK_PLUGINS = [remarkGfm];
+const REMARK_PLUGINS: any[] = [remarkGfm, remarkMath];
 const REHYPE_PLUGINS: any[] = [
+  [
+    rehypeKatex,
+    {
+      strict: 'ignore',
+      trust: false,
+      errorColor: '#f87171',
+      maxSize: 100,
+      maxExpand: 1000,
+    },
+  ],
   [
     rehypeHighlight,
     {
@@ -193,6 +206,8 @@ const MARKDOWN_COMPONENTS: Components = {
 };
 
 export const MarkdownContent = memo(function MarkdownContent({ content, className = '' }: MarkdownContentProps) {
+  const normalizedContent = useMemo(() => preprocessLatexMarkdown(content), [content]);
+
   return (
     <div className={`markdown-body min-w-0 break-words leading-relaxed text-[13.5px] text-slate-100 ${className}`}>
       <ReactMarkdown
@@ -200,7 +215,7 @@ export const MarkdownContent = memo(function MarkdownContent({ content, classNam
         rehypePlugins={REHYPE_PLUGINS}
         components={MARKDOWN_COMPONENTS}
       >
-        {content}
+        {normalizedContent}
       </ReactMarkdown>
     </div>
   );
